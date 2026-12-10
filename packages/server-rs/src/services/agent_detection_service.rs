@@ -10,6 +10,7 @@ use tokio::process::Command;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+use crate::agent::agy::AGY_MODEL_FAMILIES;
 use crate::agent::api_client::{
     list_minimax_models, minimax_display_name, minimax_effort_levels, MINIMAX_FALLBACK_MODELS,
 };
@@ -169,18 +170,20 @@ fn strip_json_comments(text: &str) -> String {
 // Claude Code
 // ============================================================================
 
-/// Claude Code models, as CLI aliases that always resolve to the latest model of
-/// each family. Descriptions intentionally name no versions.
+/// Claude Code models, by full model ID so the version that runs is the one shown
+/// (`claude --model` takes aliases or full names). Every model takes all five
+/// `--effort` levels; the default is the model's own default effort.
+/// Source: Anthropic model docs (claude-api skill, cached 2026-11-03).
 fn claude_code_models() -> Vec<AgentModel> {
     const LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
     [
-        ("opus", "Opus", "For complex coding and agentic tasks"),
-        ("sonnet", "Sonnet", "Balanced speed and intelligence"),
-        ("fable", "Fable", "Uses plan limits much faster than other models"),
-        ("haiku", "Haiku", "Fastest and lowest cost"),
+        ("claude-opus-5-5", "Claude Opus 5.5", "For complex coding and agentic tasks", "medium"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5", "Balanced speed and intelligence", "high"),
+        ("claude-fable-5-2", "Claude Fable 5.2", "Most capable; uses plan limits much faster than other models", "high"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5", "Fastest and lowest cost", "medium"),
     ]
     .into_iter()
-    .map(|(id, name, desc)| AgentModel::new(id, name, Some(desc)).with_effort(LEVELS, Some("medium")))
+    .map(|(id, name, desc, default)| AgentModel::new(id, name, Some(desc)).with_effort(LEVELS, Some(default)))
     .collect()
 }
 
@@ -398,47 +401,17 @@ async fn codex_home_has_auth() -> bool {
 }
 
 // ============================================================================
-// Gemini CLI
+// Gemini (runs Antigravity CLI)
 // ============================================================================
 
-const GEMINI_PERSONAL_ACCOUNT_NOTICE: &str = "Gemini CLI stopped supporting personal Google accounts in June 2026. Use a Gemini API key or a Code Assist Standard/Enterprise license, or switch to Antigravity CLI.";
-
-/// Gemini CLI model aliases. Gemini CLI has no reasoning-effort flag.
+/// Models offered under "Gemini". The agent runs Antigravity CLI (`agy`); each
+/// entry is a model family and the runner appends the chosen effort to build the
+/// slug agy expects (`gemini-4-neon-high`), see `agent::agy`.
 fn gemini_models() -> Vec<AgentModel> {
-    vec![
-        AgentModel::new("auto", "Auto", Some("Recommended: Gemini CLI picks the model for each request")),
-        AgentModel::new("pro", "Pro", Some("Latest Pro model, for complex reasoning")),
-        AgentModel::new("flash", "Flash", Some("Latest Flash model, fast and balanced")),
-        AgentModel::new("flash-lite", "Flash Lite", Some("Latest Flash Lite model, fastest and lightest")),
-    ]
-}
-
-/// Auth type from Gemini CLI `settings.json`: `security.auth.selectedType`
-/// (newer) or top-level `selectedAuthType` (older).
-fn gemini_selected_auth_type(settings_text: &str) -> Option<String> {
-    let settings: Value = serde_json::from_str(&strip_json_comments(settings_text)).ok()?;
-    settings
-        .pointer("/security/auth/selectedType")
-        .and_then(Value::as_str)
-        .or_else(|| settings.get("selectedAuthType").and_then(Value::as_str))
-        .map(str::to_string)
-}
-
-fn gemini_notice_from_settings(settings_text: &str) -> Option<String> {
-    (gemini_selected_auth_type(settings_text).as_deref() == Some("oauth-personal"))
-        .then(|| GEMINI_PERSONAL_ACCOUNT_NOTICE.to_string())
-}
-
-/// Reads only `~/.gemini/settings.json`; credential files are never opened.
-async fn gemini_notice_in(home: &Path) -> Option<String> {
-    let text = tokio::fs::read_to_string(home.join(".gemini").join("settings.json"))
-        .await
-        .ok()?;
-    gemini_notice_from_settings(&text)
-}
-
-async fn detect_gemini_notice() -> Option<String> {
-    gemini_notice_in(&dirs_home()?).await
+    AGY_MODEL_FAMILIES
+        .iter()
+        .map(|f| AgentModel::new(f.id, f.name, Some(f.description)).with_effort(f.efforts, Some(f.default_effort)))
+        .collect()
 }
 
 // ============================================================================
@@ -624,14 +597,19 @@ fn get_cli_configs() -> Vec<CLIConfig> {
             auth_env_vars: &["OPENAI_API_KEY"],
         },
         CLIConfig {
+            // Keeps the "gemini" id (stored tasks use it) but runs Antigravity CLI.
             id: "gemini",
             name: "Gemini",
-            command: "gemini",
+            command: "agy",
             version_args: &["--version"],
             models: gemini_models(),
-            login_file: Some(".gemini/oauth_creds.json"),
-            install_indicator_files: &[".gemini/settings.json", ".gemini/installation_id"],
-            auth_env_vars: &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
+            // agy keeps its sign-in outside these files (only names are checked).
+            login_file: None,
+            install_indicator_files: &[
+                ".gemini/antigravity-cli/settings.json",
+                ".gemini/antigravity-cli/installation_id",
+            ],
+            auth_env_vars: &["GEMINI_API_KEY", "AGY_ADC_AUTH"],
         },
         CLIConfig {
             id: "copilot",
@@ -805,10 +783,6 @@ async fn detect_agent_extras(config: &CLIConfig, exec_path: &str) -> AgentExtras
                 authenticated,
             }
         }
-        "gemini" => AgentExtras {
-            notice: detect_gemini_notice().await,
-            ..Default::default()
-        },
         "copilot" => {
             let (help, authenticated) = tokio::join!(get_help_output(exec_path), detect_copilot_login());
             let (models, notice) = apply_copilot_help(config.models.clone(), help.as_deref());
@@ -1326,17 +1300,21 @@ mod tests {
     // ---- Claude Code ----
 
     #[test]
-    fn claude_code_uses_aliases_with_effort() {
+    fn claude_code_lists_current_models_by_full_id() {
         let models = claude_code_models();
-        assert_eq!(ids(&models), vec!["opus", "sonnet", "fable", "haiku"]);
+        assert_eq!(
+            ids(&models),
+            vec!["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"]
+        );
+        assert_eq!(find(&models, "claude-opus-5-5").name, "Claude Opus 5.5");
         for m in &models {
             assert_eq!(m.effort_levels, strings(&["low", "medium", "high", "xhigh", "max"]));
-            assert_eq!(m.default_effort.as_deref(), Some("medium"));
-            let desc = m.description.as_deref().unwrap();
-            assert!(!desc.chars().any(|c| c.is_ascii_digit()), "description names a version: {desc}");
+            assert!(crate::utils::agent_validation::is_valid_model_id(&m.id));
         }
-        assert!(find(&models, "fable").description.as_deref().unwrap().contains("plan limits much faster"));
-        assert!(!models.iter().any(|m| m.id.starts_with("claude-")));
+        assert_eq!(find(&models, "claude-opus-5-5").default_effort.as_deref(), Some("medium"));
+        assert_eq!(find(&models, "claude-sonnet-5-5").default_effort.as_deref(), Some("high"));
+        assert_eq!(find(&models, "claude-haiku-5-5").default_effort.as_deref(), Some("medium"));
+        assert!(find(&models, "claude-fable-5-2").description.as_deref().unwrap().contains("plan limits much faster"));
     }
 
     // ---- Codex ----
@@ -1472,41 +1450,22 @@ mod tests {
     // ---- Gemini ----
 
     #[test]
-    fn gemini_lists_aliases_without_effort() {
+    fn gemini_lists_agy_families_with_effort() {
         let models = gemini_models();
-        assert_eq!(ids(&models), vec!["auto", "pro", "flash", "flash-lite"]);
-        assert!(models.iter().all(|m| m.effort_levels.is_empty() && m.default_effort.is_none()));
+        assert_eq!(ids(&models), vec!["gemini-4-neon", "gemini-4-hydrogen"]);
+        assert_eq!(find(&models, "gemini-4-neon").name, "Gemini 4 Neon");
+        for m in &models {
+            assert_eq!(m.effort_levels, strings(&["low", "medium", "high", "xhigh"]));
+            assert_eq!(m.default_effort.as_deref(), Some("high"));
+        }
     }
 
     #[test]
-    fn gemini_notice_for_personal_oauth_in_both_shapes() {
-        let legacy = r#"{ "theme": "Default", "selectedAuthType": "oauth-personal" }"#;
-        let nested = r#"{ "security": { "auth": { "selectedType": "oauth-personal" } } }"#;
-        assert_eq!(gemini_notice_from_settings(legacy).as_deref(), Some(GEMINI_PERSONAL_ACCOUNT_NOTICE));
-        assert_eq!(gemini_notice_from_settings(nested).as_deref(), Some(GEMINI_PERSONAL_ACCOUNT_NOTICE));
-
-        // JSON with comments, as Gemini CLI allows.
-        let commented = "{\n // auth\n \"selectedAuthType\": \"oauth-personal\"\n}";
-        assert!(gemini_notice_from_settings(commented).is_some());
-    }
-
-    #[test]
-    fn gemini_no_notice_for_other_auth() {
-        assert_eq!(gemini_notice_from_settings(r#"{ "selectedAuthType": "gemini-api-key" }"#), None);
-        assert_eq!(gemini_notice_from_settings(r#"{ "security": { "auth": { "selectedType": "vertex-ai" } } }"#), None);
-        assert_eq!(gemini_notice_from_settings("{}"), None);
-        assert_eq!(gemini_notice_from_settings("not json"), None);
-        // Newer key wins over a stale legacy key.
-        let both = r#"{ "selectedAuthType": "oauth-personal", "security": { "auth": { "selectedType": "gemini-api-key" } } }"#;
-        assert_eq!(gemini_notice_from_settings(both), None);
-    }
-
-    #[tokio::test]
-    async fn gemini_notice_reads_settings_file() {
-        let home = TempDir::new();
-        assert_eq!(gemini_notice_in(&home.0).await, None);
-        home.write(".gemini/settings.json", r#"{ "security": { "auth": { "selectedType": "oauth-personal" } } }"#);
-        assert!(gemini_notice_in(&home.0).await.is_some());
+    fn gemini_agent_runs_agy() {
+        let configs = get_cli_configs();
+        let gemini = configs.iter().find(|c| c.id == "gemini").unwrap();
+        assert_eq!(gemini.name, "Gemini");
+        assert_eq!(gemini.command, "agy");
     }
 
     // ---- Copilot ----

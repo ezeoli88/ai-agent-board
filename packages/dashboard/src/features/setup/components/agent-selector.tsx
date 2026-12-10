@@ -168,7 +168,7 @@ export function AgentSelector({ onAgentSelected, compact = false }: AgentSelecto
     return (
       <div className="flex items-center gap-2 rounded-lg border border-yellow-500/50 bg-yellow-50 dark:bg-yellow-950/20 p-4 text-sm text-muted-foreground">
         <AlertCircle className="size-4 shrink-0 text-yellow-500" />
-        <span>No se detectaron agentes instalados. Instala Claude Code, Codex, Gemini CLI, GitHub Copilot o conecta OpenRouter para continuar.</span>
+        <span>No se detectaron agentes instalados. Instala Claude Code, Codex, Antigravity CLI (Gemini), GitHub Copilot o conecta OpenRouter para continuar.</span>
       </div>
     )
   }

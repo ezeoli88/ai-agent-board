@@ -82,8 +82,12 @@ pub struct CLICommand {
     /// agent sees EOF and starts processing. This is needed for agents like Claude
     /// Code whose `-p` flag reads stdin until EOF as the full prompt. When false
     /// and `use_stdin` is true, stdin is kept open for interactive feedback
-    /// (e.g., Gemini, Copilot).
+    /// (e.g., Copilot).
     pub close_stdin_after_prompt: bool,
+    /// What to write to stdin instead of the raw prompt, when the CLI expects
+    /// the prompt wrapped (e.g. agy's stream-json input message). A newline is
+    /// appended either way. Only used when `use_stdin` is true.
+    pub stdin_payload: Option<String>,
 }
 
 /// Options for constructing and running a CLI agent.

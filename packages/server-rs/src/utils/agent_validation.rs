@@ -6,7 +6,7 @@
 //!   create/update and again right before spawning any agent process. The
 //!   model ID whitelist is a security boundary: on Windows the model string is
 //!   embedded in a PowerShell `-Command` string (Codex) and a `cmd /C` string
-//!   (Gemini/Copilot), so shell metacharacters must never reach it.
+//!   (Copilot), so shell metacharacters must never reach it.
 //! - **Catalog sanitization** (`sanitize_against_catalog`): at run time, a
 //!   stored model/effort that the detected agent no longer offers is dropped
 //!   (with a warning) so the CLI falls back to its own defaults instead of

@@ -182,8 +182,21 @@ fn interpret_models_response(status: u16, body: &str) -> ModelsResponse {
     }
 }
 
-/// Extracts `MiniMax-M*` model IDs from a `/v1/models` body, newest first.
-/// Entries without `created` sort last; duplicates are dropped.
+/// True for IDs of retired MiniMax text families: M1 and the M2.x family
+/// (M2, M2.1, M2.5, M2.7 and their `-highspeed` variants). `/v1/models` can still
+/// list them, but requests to them fail. Newer families (M3 and up) are kept,
+/// so a future model shows up without a code change.
+fn is_retired_minimax_model(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("MiniMax-M") else {
+        return false;
+    };
+    let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    major.parse::<u32>().is_ok_and(|n| n < 3)
+}
+
+/// Extracts current `MiniMax-M*` model IDs from a `/v1/models` body, newest
+/// first. Retired families are skipped, entries without `created` sort last and
+/// duplicates are dropped.
 fn parse_models_list(json: &Value) -> Vec<String> {
     let mut entries: Vec<(i64, String)> = json
         .get("data")
@@ -193,7 +206,7 @@ fn parse_models_list(json: &Value) -> Vec<String> {
                 .iter()
                 .filter_map(|item| {
                     let id = item.get("id")?.as_str()?.trim();
-                    if !id.starts_with("MiniMax-M") {
+                    if !id.starts_with("MiniMax-M") || is_retired_minimax_model(id) {
                         return None;
                     }
                     let created = item.get("created").and_then(Value::as_i64).unwrap_or(0);
@@ -855,6 +868,11 @@ mod tests {
                 { "id": "MiniMax-M3.1-Flash", "object": "model", "created": 1789556118, "owned_by": "minimax" },
                 { "id": "MiniMax-M-NoDate", "object": "model", "owned_by": "minimax" },
                 { "id": "MiniMax-M4", "object": "model", "created": 1795848530, "owned_by": "minimax" },
+                // Retired families, still listed by the API: must be skipped.
+                { "id": "MiniMax-M2.7-highspeed", "object": "model", "created": 1799000000, "owned_by": "minimax" },
+                { "id": "MiniMax-M2.5", "object": "model", "created": 1770000000, "owned_by": "minimax" },
+                { "id": "MiniMax-M2", "object": "model", "created": 1760000000, "owned_by": "minimax" },
+                { "id": "MiniMax-M1", "object": "model", "created": 1750000000, "owned_by": "minimax" },
                 { "object": "model", "created": 1 }
             ]
         })
@@ -866,6 +884,19 @@ mod tests {
             parse_models_list(&models_body()),
             vec!["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M-NoDate"]
         );
+    }
+
+    #[test]
+    fn retired_minimax_families_are_recognized() {
+        for id in ["MiniMax-M1", "MiniMax-M2", "MiniMax-M2.1", "MiniMax-M2.5-highspeed", "MiniMax-M2.7"] {
+            assert!(is_retired_minimax_model(id), "{id}");
+        }
+        for id in ["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M5-Preview", "MiniMax-M-NoDate", "MiniMax-M10"] {
+            assert!(!is_retired_minimax_model(id), "{id}");
+        }
+        // Only retired models listed: the caller falls back to the known list.
+        let body = json!({"data": [{ "id": "MiniMax-M2.5", "created": 1 }]});
+        assert!(parse_models_list(&body).is_empty());
     }
 
     #[test]

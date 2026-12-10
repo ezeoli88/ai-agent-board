@@ -108,24 +108,25 @@ fn get_auth_error_rules() -> HashMap<&'static str, Vec<AuthErrorRule>> {
         }],
     );
 
+    // "gemini" runs Antigravity CLI (agy).
     rules.insert(
         "gemini",
         vec![
             AuthErrorRule {
                 pattern: regex_lite::Regex::new(
-                    r"(?i)must specify the GEMINI_API_KEY|GEMINI_API_KEY environment variable",
+                    r"(?i)not (signed|logged) in|agy login|authentication.{0,10}(failed|error|required)|unauthorized",
                 )
                 .unwrap(),
-                message: "The Gemini CLI requires the GEMINI_API_KEY environment variable. Set it via `export GEMINI_API_KEY=your-key` or authenticate with `gemini auth login`.",
-                help_url: "https://aistudio.google.com/app/apikey",
+                message: "Antigravity CLI is not signed in. Run `agy login` (or set GEMINI_API_KEY) and try again.",
+                help_url: "https://antigravity.google/docs/cli/",
             },
             AuthErrorRule {
                 pattern: regex_lite::Regex::new(
-                    r"(?i)api.?key.{0,10}not valid|PERMISSION_DENIED|RESOURCE_EXHAUSTED|authentication.{0,10}(failed|error)|unauthorized",
+                    r"(?i)api.?key.{0,10}not valid|PERMISSION_DENIED|RESOURCE_EXHAUSTED|exhausted your quota|usage limit reached",
                 )
                 .unwrap(),
-                message: "Your Google API key may be invalid or your quota may have been exceeded.",
-                help_url: "https://aistudio.google.com/app/apikey",
+                message: "Antigravity CLI was refused: the Gemini API key may be invalid or the model quota is used up. Check `agy usage`.",
+                help_url: "https://antigravity.google/docs/cli/",
             },
         ],
     );
@@ -196,6 +197,7 @@ pub fn build_cli_command(
                 // Claude Code's `-p` reads stdin until EOF as the entire prompt.
                 // We must close stdin so the agent sees EOF and starts processing.
                 close_stdin_after_prompt: true,
+                stdin_payload: None,
             }
         }
 
@@ -223,32 +225,39 @@ pub fn build_cli_command(
                 args,
                 use_stdin: false,
                 close_stdin_after_prompt: false,
+                stdin_payload: None,
             }
         }
 
         AgentType::Gemini => {
-            // Gemini: prompt via stdin, -p '.' as placeholder.
-            // The Gemini CLI has no reasoning-effort flag: `effort` is ignored.
-            let _ = effort;
+            // "Gemini" runs Antigravity CLI (`agy`, a native binary). agy's `-p`
+            // does not read stdin and a long prompt may not fit on a Windows
+            // command line, so the prompt goes in as one stream-json message on
+            // stdin. Closing stdin ends the session after that turn.
+            //
+            // agy encodes effort in the model slug (`gemini-4-neon-high`); with
+            // no model, agy uses its own configured model and effort.
             let mut args = vec![
-                "-p".to_string(),
-                ".".to_string(),
+                "--input-format".to_string(),
+                "stream-json".to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
-                "--yolo".to_string(),
             ];
+            if !plan_only {
+                // Without it, headless agy soft-denies edits and risky commands,
+                // which is what the read-only (plan_only) runs want.
+                args.push("--dangerously-skip-permissions".to_string());
+            }
             if let Some(m) = model {
                 args.push("--model".to_string());
-                args.push(m.to_string());
+                args.push(super::agy::agy_model_slug(m, effort));
             }
             CLICommand {
-                command: "gemini".to_string(),
+                command: "agy".to_string(),
                 args,
                 use_stdin: true,
-                // Gemini requires EOF to know the prompt is complete and start
-                // processing. Unlike Copilot, it does NOT support interactive
-                // stdin feedback — close stdin immediately after prompt delivery.
                 close_stdin_after_prompt: true,
+                stdin_payload: Some(super::agy::agy_stdin_message(prompt)),
             }
         }
 
@@ -275,6 +284,7 @@ pub fn build_cli_command(
                 // Copilot uses `-p ""` as a placeholder; stdin stays open for
                 // interactive feedback.
                 close_stdin_after_prompt: false,
+                stdin_payload: None,
             }
         }
 
@@ -402,7 +412,7 @@ impl CLIAgentRunner {
         sse_emitter: &SSEEmitter,
     ) -> Result<AgentRunResult, AppError> {
         // Defense in depth: model/effort end up inside shell command strings on
-        // Windows (PowerShell for Codex, cmd /C for Gemini/Copilot). Refuse to
+        // Windows (PowerShell for Codex, cmd /C for Copilot). Refuse to
         // spawn anything if they don't pass validation.
         if let Err(e) = crate::utils::agent_validation::validate_agent_config(
             self.options.model.as_deref(),
@@ -433,19 +443,16 @@ impl CLIAgentRunner {
             "Spawning CLI process"
         );
 
-        // On Windows, npm-installed CLIs (codex, gemini, copilot) are .cmd wrappers
-        // that need special shell handling. Claude Code is a native .exe and works directly.
+        // On Windows, npm-installed CLIs (codex, copilot) are .cmd wrappers
+        // that need special shell handling. Claude Code and agy are native .exe
+        // files and work directly.
         //
         // For Codex on Windows, cmd.exe can't handle multi-line prompts as arguments.
         // Workaround (matching the TS server): write prompt to a temp file and use
         // PowerShell to read it and pipe it via stdin.
         let needs_powershell_workaround = cfg!(windows)
             && self.options.agent_type == AgentType::Codex;
-        let needs_shell = cfg!(windows)
-            && matches!(
-                cli_command.command.as_str(),
-                "gemini" | "copilot"
-            );
+        let needs_shell = cfg!(windows) && cli_command.command == "copilot";
 
         // Track temp file for cleanup
         let mut prompt_file_path: Option<std::path::PathBuf> = None;
@@ -522,7 +529,7 @@ impl CLIAgentRunner {
                 }
             }
         } else if needs_shell {
-            // Gemini and Copilot: use shell: true equivalent (cmd /C on Windows)
+            // Copilot: use shell: true equivalent (cmd /C on Windows)
             #[cfg(windows)]
             {
                 let full_cmd = format!(
@@ -567,7 +574,7 @@ impl CLIAgentRunner {
                 }
             }
         } else {
-            // Claude Code (native .exe) — direct spawn, no shell wrapper needed
+            // Claude Code and agy (native .exe) — direct spawn, no shell wrapper needed
             cmd = Command::new(&cli_command.command);
             cmd.args(&cli_command.args)
                 .current_dir(&self.options.cwd)
@@ -613,16 +620,20 @@ impl CLIAgentRunner {
         );
 
         // Write prompt to stdin if needed.
-        // For agents that need EOF to start processing (e.g. Claude Code), close stdin.
-        // For agents that accept interactive input (Gemini, Copilot), keep stdin open
+        // For agents that need EOF to start processing (e.g. Claude Code, agy), close stdin.
+        // For agents that accept interactive input (Copilot), keep stdin open
         // so the feedback handler can write to it later.
         let stdin_handle: Option<Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>> =
             if cli_command.use_stdin {
                 if let Some(mut stdin) = child.stdin.take() {
                     let task_id_stdin = self.options.entity_id.clone();
 
-                    // Write prompt followed by newline
-                    if let Err(e) = stdin.write_all(self.options.prompt.as_bytes()).await {
+                    // Write prompt (or the CLI-specific wrapped prompt) followed by newline
+                    let payload = cli_command
+                        .stdin_payload
+                        .as_deref()
+                        .unwrap_or(&self.options.prompt);
+                    if let Err(e) = stdin.write_all(payload.as_bytes()).await {
                         warn!(task_id = %task_id_stdin, "Failed to write prompt to stdin: {e}");
                     }
                     if let Err(e) = stdin.write_all(b"\n").await {
@@ -639,7 +650,7 @@ impl CLIAgentRunner {
                         }
                         None
                     } else {
-                        // Keep stdin open for interactive feedback (Gemini, Copilot)
+                        // Keep stdin open for interactive feedback (Copilot)
                         Some(Arc::new(tokio::sync::Mutex::new(stdin)))
                     }
                 } else {
@@ -718,8 +729,8 @@ impl CLIAgentRunner {
         });
 
         // Spawn feedback writer task.
-        // When stdin_handle is Some (Gemini, Copilot), feedback messages are written
-        // to the child's stdin. When None (Claude Code, Codex), feedback is logged
+        // When stdin_handle is Some (Copilot), feedback messages are written
+        // to the child's stdin. When None (Claude Code, Codex, agy), feedback is logged
         // but cannot be delivered to the process.
         let task_id_feedback = task_id.clone();
         let stdin_for_feedback = stdin_handle.clone();
@@ -758,6 +769,16 @@ impl CLIAgentRunner {
                                 success: false,
                                 pr_url: None,
                                 error: Some("Agent was cancelled".to_string()),
+                                summary: None,
+                                changes_data: None,
+                            })
+                        } else if let Some(agy_error) = self.agy_failed_turn().await {
+                            // agy can exit 0 even when its turn failed.
+                            sse_emitter.emit_log(&task_id, "error", &agy_error, None).await;
+                            Ok(AgentRunResult {
+                                success: false,
+                                pr_url: None,
+                                error: Some(agy_error),
                                 summary: None,
                                 changes_data: None,
                             })
@@ -873,8 +894,24 @@ impl CLIAgentRunner {
     ///
     /// For Claude Code, tries to find the `result` JSON event. Falls back to
     /// the last meaningful lines of output.
+    /// For agy ("Gemini"), the error of a turn its final `result` event reports as
+    /// failed. `None` for other agents.
+    async fn agy_failed_turn(&self) -> Option<String> {
+        if self.options.agent_type != AgentType::Gemini {
+            return None;
+        }
+        super::agy::agy_failed_result(&self.output.lock().await)
+    }
+
     async fn extract_summary(&self) -> String {
         let output = self.output.lock().await;
+
+        // agy ("Gemini"): the final response of the turn.
+        if self.options.agent_type == AgentType::Gemini {
+            if let Some(response) = super::agy::agy_final_response(&output) {
+                return response;
+            }
+        }
 
         // For Claude Code, try to find the result message in JSON output
         if self.options.agent_type == AgentType::ClaudeCode {
@@ -972,12 +1009,44 @@ mod tests {
     }
 
     #[test]
-    fn gemini_ignores_effort() {
-        let with = args_of(AgentType::Gemini, Some("gemini-2.5-pro"), Some("high"));
-        let without = args_of(AgentType::Gemini, Some("gemini-2.5-pro"), None);
-        assert_eq!(with, without);
-        assert!(!with.iter().any(|a| a.contains("effort") || a == "high"));
-        assert_eq!(flag_value(&with, "--model"), Some("gemini-2.5-pro"));
+    fn gemini_runs_agy_with_stream_json_stdin() {
+        let cmd = build_cli_command(&AgentType::Gemini, "fix\nthe \"bug\"", Some("gemini-4-neon"), Some("xhigh"), false);
+        assert_eq!(cmd.command, "agy");
+        assert_eq!(flag_value(&cmd.args, "--input-format"), Some("stream-json"));
+        assert_eq!(flag_value(&cmd.args, "--output-format"), Some("stream-json"));
+        assert!(cmd.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        // Effort goes into the model slug; agy's --effort flag is not used.
+        assert_eq!(flag_value(&cmd.args, "--model"), Some("gemini-4-neon-xhigh"));
+        assert!(!cmd.args.iter().any(|a| a == "--effort"));
+        // The prompt never appears in the arguments; it goes in as one JSON line.
+        assert!(!cmd.args.iter().any(|a| a.contains("fix")));
+        assert!(cmd.use_stdin && cmd.close_stdin_after_prompt);
+        let payload: serde_json::Value = serde_json::from_str(cmd.stdin_payload.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["event"], "user");
+        assert_eq!(payload["message"]["content"], "fix\nthe \"bug\"");
+    }
+
+    #[test]
+    fn gemini_model_and_effort_defaults() {
+        // No effort: family default.
+        let args = args_of(AgentType::Gemini, Some("gemini-4-hydrogen"), None);
+        assert_eq!(flag_value(&args, "--model"), Some("gemini-4-hydrogen-high"));
+        // No model: agy's own default, and no effort either.
+        let args = args_of(AgentType::Gemini, None, Some("low"));
+        assert!(!args.iter().any(|a| a == "--model" || a == "--effort" || a.contains("low")));
+    }
+
+    #[test]
+    fn gemini_plan_only_keeps_permission_prompts() {
+        let cmd = build_cli_command(&AgentType::Gemini, "plan it", None, None, true);
+        assert!(!cmd.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+    }
+
+    #[test]
+    fn only_gemini_wraps_stdin() {
+        for agent in [AgentType::ClaudeCode, AgentType::Codex, AgentType::Copilot] {
+            assert!(build_cli_command(&agent, "do it", None, None, false).stdin_payload.is_none());
+        }
     }
 
     #[test]
@@ -989,6 +1058,8 @@ mod tests {
         assert!(!codex.iter().any(|a| a == "--effort"));
         let copilot = args_of(AgentType::Copilot, None, Some("high"));
         assert!(!copilot.iter().any(|a| a == "-c"));
+        let gemini = args_of(AgentType::Gemini, Some("gemini-4-neon"), Some("low"));
+        assert!(!gemini.iter().any(|a| a == "-c" || a == "--effort"));
     }
 
     // tokio's `test-util` feature (time::pause) is not enabled, so these use

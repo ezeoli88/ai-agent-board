@@ -1,184 +1,213 @@
+//! Parses the output of the "Gemini" agent, which runs Antigravity CLI (`agy`)
+//! with `--output-format stream-json`.
+//!
+//! Each line is `{"event": <name>, <name>: {...}}` (agy 1.5.28,
+//! https://antigravity.google/docs/cli/headless/):
+//! - `init`: once at start; `{model, cwd, tools, ...}`.
+//! - `step_update`: `{conversation_id, step_index, state: ACTIVE|DONE, step_type,
+//!   text_delta?, tool_name?, tool_info?, usage?}`. `agent_response` text arrives
+//!   as `text_delta` chunks of one step; `tool` steps go ACTIVE → DONE with
+//!   `tool_info: {name, parameters, output?, error?}`.
+//! - `result`: once per turn; `{status, response, error?, usage}`.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use serde_json::Value;
 use tracing::debug;
 
 use crate::utils::{SSEEmitter, SSEEvent, SSEEventType};
 
-/// Parses a single line of Gemini CLI `stream-json` output.
-///
-/// Gemini emits JSON lines with a `type` field:
-/// - `init`: session metadata (model, session_id)
-/// - `tool_use`: tool invocation with name and parameters
-/// - `tool_result`: tool output with status and content
-/// - `result`: final result with status and optional stats/error
-/// - Plain text (non-JSON): agent messages and summaries
+/// Response text of the step currently streaming, per task.
+#[derive(Debug, Default)]
+struct PendingText {
+    step: i64,
+    text: String,
+}
+
+static PENDING_TEXT: LazyLock<Mutex<HashMap<String, PendingText>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Adds a `text_delta` of `step` for `task_id` and returns the messages that are
+/// now complete: a previous step's text when a new step starts, and this step's
+/// text once it is `done`. Whitespace-only text is dropped.
+fn push_text(
+    pending: &mut HashMap<String, PendingText>,
+    task_id: &str,
+    step: i64,
+    delta: &str,
+    done: bool,
+) -> Vec<String> {
+    let mut finished = Vec::new();
+    if pending.get(task_id).is_some_and(|p| p.step != step) {
+        finished.extend(take_text(pending, task_id));
+    }
+    let entry = pending
+        .entry(task_id.to_string())
+        .or_insert_with(|| PendingText { step, text: String::new() });
+    entry.text.push_str(delta);
+    if done {
+        finished.extend(take_text(pending, task_id));
+    }
+    finished
+}
+
+/// Removes and returns the buffered text of `task_id`, if not blank.
+fn take_text(pending: &mut HashMap<String, PendingText>, task_id: &str) -> Option<String> {
+    pending
+        .remove(task_id)
+        .map(|p| p.text.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+fn with_pending<T>(f: impl FnOnce(&mut HashMap<String, PendingText>) -> T) -> T {
+    let mut pending = PENDING_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut pending)
+}
+
+/// Parses a single line of agy `stream-json` output.
 pub async fn parse(line: &str, emitter: &SSEEmitter, task_id: &str) {
-    let parsed: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(_) => {
-            // Not JSON -- plain text agent message
-            emit_log(emitter, task_id, "info", &format!("Agent: {}", truncate(line, 1000))).await;
-            emit_chat_message(emitter, task_id, "assistant", line).await;
-            return;
-        }
+    let Ok(parsed) = serde_json::from_str::<Value>(line) else {
+        // stdout should only carry JSON in stream-json mode; keep anything else as a log.
+        emit_log(emitter, task_id, "info", &format!("Agent: {}", truncate(line, 1000))).await;
+        return;
     };
 
-    let event_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
-    let timestamp = parsed
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .map(String::from);
+    let event = parsed.get("event").and_then(Value::as_str).unwrap_or("");
+    let payload = parsed.get(event).unwrap_or(&Value::Null);
 
-    match event_type {
+    match event {
         "init" => {
-            // Session initialization -- extract model and session info
-            let model = parsed.get("model").and_then(Value::as_str);
-            let session_id = parsed.get("session_id").and_then(Value::as_str);
-
+            with_pending(|p| p.remove(task_id));
             let mut parts = Vec::new();
-            if let Some(m) = model {
-                parts.push(format!("model={m}"));
+            if let Some(model) = payload.get("model").and_then(Value::as_str) {
+                parts.push(format!("model={model}"));
             }
-            if let Some(s) = session_id {
-                parts.push(format!("session={}", truncate(s, 8)));
+            if let Some(id) = parsed.get("conversation_id").and_then(Value::as_str) {
+                parts.push(format!("conversation={}", truncate(id, 8)));
             }
-
-            let info_msg = if parts.is_empty() {
-                "Gemini initialized".to_string()
+            let msg = if parts.is_empty() {
+                "Antigravity CLI started".to_string()
             } else {
-                format!("Gemini initialized: {}", parts.join(", "))
+                format!("Antigravity CLI started: {}", parts.join(", "))
             };
-
-            emit_log(emitter, task_id, "info", &info_msg).await;
-            emit_chat_message_with_ts(emitter, task_id, "system", &info_msg, timestamp.as_deref()).await;
+            emit_log(emitter, task_id, "info", &msg).await;
+            emit_chat_message(emitter, task_id, "system", &msg).await;
         }
 
-        "tool_use" => {
-            // Tool invocation -- emit tool activity with "running" status
-            let tool_name = parsed
-                .get("tool_name")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let tool_id = parsed
-                .get("tool_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let parameters = parsed.get("parameters");
-
-            let summary = extract_tool_summary(parameters);
-
-            let log_detail = if summary.is_empty() {
-                String::new()
-            } else {
-                format!(": {summary}")
-            };
-            emit_log(emitter, task_id, "info", &format!("Tool: {tool_name}{log_detail}")).await;
-            emit_tool_activity_with_ts(emitter, task_id, tool_id, tool_name, &summary, "running", timestamp.as_deref()).await;
-        }
-
-        "tool_result" => {
-            // Tool result -- emit tool activity with completed/error status
-            let tool_id = parsed
-                .get("tool_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let status_str = parsed.get("status").and_then(Value::as_str).unwrap_or("");
-            let status = if status_str == "success" { "completed" } else { "error" };
-            let output = parsed.get("output").and_then(Value::as_str);
-
-            let summary_text = if status == "error" {
-                output
-                    .map(|o| truncate(o, 200).to_string())
-                    .unwrap_or_else(|| "error".to_string())
-            } else {
-                "done".to_string()
-            };
-
-            if status == "error" {
-                if let Some(out) = output {
-                    emit_log(emitter, task_id, "warn", &format!("Tool error: {}", truncate(out, 500))).await;
-                }
-            } else {
-                debug!(task_id, "Tool result ({} chars)", output.map(|o| o.len()).unwrap_or(0));
-            }
-
-            emit_tool_activity_with_ts(emitter, task_id, tool_id, "", &summary_text, status, timestamp.as_deref()).await;
-        }
+        "step_update" => parse_step(payload, emitter, task_id).await,
 
         "result" => {
-            // Final result -- completion or error
-            let result_status = parsed.get("status").and_then(Value::as_str);
-            let error = parsed.get("error");
-            let stats = parsed.get("stats");
-
-            let mut meta_parts = Vec::new();
-            if let Some(s) = stats {
-                if let Some(tokens_in) = s.get("input_tokens").and_then(Value::as_i64) {
-                    meta_parts.push(format!("in={tokens_in}"));
-                }
-                if let Some(tokens_out) = s.get("output_tokens").and_then(Value::as_i64) {
-                    meta_parts.push(format!("out={tokens_out}"));
-                }
+            if let Some(text) = with_pending(|p| take_text(p, task_id)) {
+                emit_agent_text(emitter, task_id, &text).await;
             }
 
-            let msg = if result_status == Some("error") {
-                let error_msg = error
-                    .and_then(|e| {
-                        e.get("message")
-                            .or_else(|| e.get("error"))
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or("unknown error");
-                let m = format!("Result: error -- {error_msg}");
-                emit_log(emitter, task_id, "error", &m).await;
-                m
+            let status = payload.get("status").and_then(Value::as_str).unwrap_or("UNKNOWN");
+            let msg = if status.eq_ignore_ascii_case("SUCCESS") {
+                match usage_summary(payload.get("usage")) {
+                    Some(usage) => format!("Result: {status} ({usage})"),
+                    None => format!("Result: {status}"),
+                }
             } else {
-                let base = format!("Result: {}", result_status.unwrap_or("completed"));
-                let m = if meta_parts.is_empty() {
-                    base
-                } else {
-                    format!("{base} ({})", meta_parts.join(", "))
-                };
-                emit_log(emitter, task_id, "info", &m).await;
-                m
+                let error = payload
+                    .get("error")
+                    .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+                    .unwrap_or("no error message");
+                format!("Result: {status} -- {}", truncate(error, 1000))
             };
-
-            emit_chat_message_with_ts(emitter, task_id, "system", &msg, timestamp.as_deref()).await;
+            let level = if status.eq_ignore_ascii_case("SUCCESS") { "info" } else { "error" };
+            emit_log(emitter, task_id, level, &msg).await;
+            emit_chat_message(emitter, task_id, "system", &msg).await;
         }
 
-        _ => {
-            // Unknown JSON event type -- check for message/content fields
-            let message_text = parsed
-                .get("message")
-                .or_else(|| parsed.get("content"))
-                .or_else(|| parsed.get("text"))
-                .and_then(Value::as_str);
-
-            if let Some(msg) = message_text {
-                emit_log(emitter, task_id, "info", &format!("Agent: {}", truncate(msg, 1000))).await;
-                emit_chat_message_with_ts(emitter, task_id, "assistant", msg, timestamp.as_deref()).await;
-            } else {
-                debug!(
-                    task_id,
-                    "Gemini event ({event_type}): {}",
-                    truncate(line, 200)
-                );
-            }
-        }
+        _ => debug!(task_id, "agy event ({event}): {}", truncate(line, 200)),
     }
 }
 
-/// Extracts a human-readable summary from tool parameters.
+async fn parse_step(step: &Value, emitter: &SSEEmitter, task_id: &str) {
+    let step_type = step.get("step_type").and_then(Value::as_str).unwrap_or("");
+    let done = step.get("state").and_then(Value::as_str) == Some("DONE");
+    let index = step.get("step_index").and_then(Value::as_i64).unwrap_or(-1);
+
+    match step_type {
+        "agent_response" => {
+            let delta = step.get("text_delta").and_then(Value::as_str).unwrap_or("");
+            let finished = with_pending(|p| push_text(p, task_id, index, delta, done));
+            for text in finished {
+                emit_agent_text(emitter, task_id, &text).await;
+            }
+        }
+
+        "tool" => {
+            // A tool step means the text before it is complete.
+            if let Some(text) = with_pending(|p| take_text(p, task_id)) {
+                emit_agent_text(emitter, task_id, &text).await;
+            }
+
+            let info = step.get("tool_info");
+            let name = step
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .or_else(|| info.and_then(|i| i.get("name")).and_then(Value::as_str))
+                .unwrap_or("tool");
+            let summary = extract_tool_summary(info.and_then(|i| i.get("parameters")));
+            // Same id for ACTIVE and DONE so the UI updates one entry.
+            let id = match step.get("conversation_id").and_then(Value::as_str) {
+                Some(conversation) if index >= 0 => format!("{conversation}:{index}"),
+                _ => String::new(),
+            };
+
+            if !done {
+                let detail = if summary.is_empty() { String::new() } else { format!(": {summary}") };
+                emit_log(emitter, task_id, "info", &format!("Tool: {name}{detail}")).await;
+                emit_tool_activity(emitter, task_id, &id, name, &summary, "running").await;
+            } else if let Some(error) = info.and_then(|i| i.get("error")).filter(|e| !e.is_null()) {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| error.as_str())
+                    .unwrap_or("tool failed");
+                emit_log(emitter, task_id, "warn", &format!("Tool error ({name}): {}", truncate(message, 500))).await;
+                emit_tool_activity(emitter, task_id, &id, name, truncate(message, 200), "error").await;
+            } else {
+                emit_tool_activity(emitter, task_id, &id, name, &summary, "completed").await;
+            }
+        }
+
+        // user_input, checkpoint and anything newer.
+        _ => debug!(task_id, step_type, done, "agy step"),
+    }
+}
+
+/// `in=…, out=…, thinking=…` from a `usage` object.
+fn usage_summary(usage: Option<&Value>) -> Option<String> {
+    let usage = usage?;
+    let parts: Vec<String> = [("input_tokens", "in"), ("output_tokens", "out"), ("thinking_tokens", "thinking")]
+        .iter()
+        .filter_map(|(key, label)| usage.get(*key).and_then(Value::as_i64).map(|n| format!("{label}={n}")))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// A short description of a tool call from its parameters. agy uses PascalCase
+/// keys (`CommandLine`, `TargetFile`, ...), so keys are matched case-insensitively.
 fn extract_tool_summary(parameters: Option<&Value>) -> String {
-    let Some(params) = parameters else {
+    let Some(params) = parameters.and_then(Value::as_object) else {
         return String::new();
     };
-
-    for key in &["command", "file_path", "path", "pattern", "query", "file", "url"] {
-        if let Some(val) = params.get(key).and_then(Value::as_str) {
-            return truncate(val, 200).to_string();
+    const KEYS: &[&str] = &[
+        "commandline", "command", "targetfile", "absolutepath", "file_path", "filepath", "path",
+        "directorypath", "searchpath", "pattern", "query", "url",
+    ];
+    for wanted in KEYS {
+        let value = params
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
+            .and_then(|(_, v)| v.as_str());
+        if let Some(value) = value {
+            return truncate(value, 200).to_string();
         }
     }
-
     String::new()
 }
 
@@ -194,30 +223,21 @@ fn truncate(s: &str, max_len: usize) -> &str {
     }
 }
 
+async fn emit_agent_text(emitter: &SSEEmitter, task_id: &str, text: &str) {
+    emit_log(emitter, task_id, "info", &format!("Agent: {}", truncate(text, 1000))).await;
+    emit_chat_message(emitter, task_id, "assistant", text).await;
+}
+
 async fn emit_log(emitter: &SSEEmitter, task_id: &str, level: &str, message: &str) {
     emitter.emit_log(task_id, level, message, None).await;
 }
 
 async fn emit_chat_message(emitter: &SSEEmitter, task_id: &str, role: &str, content: &str) {
-    emit_chat_message_with_ts(emitter, task_id, role, content, None).await;
-}
-
-async fn emit_chat_message_with_ts(
-    emitter: &SSEEmitter,
-    task_id: &str,
-    role: &str,
-    content: &str,
-    timestamp: Option<&str>,
-) {
-    let ts = timestamp
-        .map(String::from)
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-
     let data = serde_json::json!({
         "id": uuid::Uuid::new_v4().to_string(),
         "role": role,
         "content": content,
-        "timestamp": ts,
+        "timestamp": chrono::Utc::now().to_rfc3339(),
     });
     emitter
         .emit(
@@ -230,30 +250,25 @@ async fn emit_chat_message_with_ts(
         .await;
 }
 
-async fn emit_tool_activity_with_ts(
+async fn emit_tool_activity(
     emitter: &SSEEmitter,
     task_id: &str,
     id: &str,
     name: &str,
     summary: &str,
     status: &str,
-    timestamp: Option<&str>,
 ) {
     let tool_id = if id.is_empty() {
         uuid::Uuid::new_v4().to_string()
     } else {
         id.to_string()
     };
-    let ts = timestamp
-        .map(String::from)
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-
     let data = serde_json::json!({
         "id": tool_id,
         "name": name,
         "summary": summary,
         "status": status,
-        "timestamp": ts,
+        "timestamp": chrono::Utc::now().to_rfc3339(),
     });
     emitter
         .emit(
@@ -264,4 +279,53 @@ async fn emit_tool_activity_with_ts(
             },
         )
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn text_deltas_join_into_one_message_per_step() {
+        let mut pending = HashMap::new();
+        assert!(push_text(&mut pending, "t", 3, "Hel", false).is_empty());
+        assert!(push_text(&mut pending, "t", 3, "lo", false).is_empty());
+        assert_eq!(push_text(&mut pending, "t", 3, "\n", true), vec!["Hello".to_string()]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn new_step_flushes_previous_text_and_tasks_stay_apart() {
+        let mut pending = HashMap::new();
+        push_text(&mut pending, "a", 1, "first", false);
+        push_text(&mut pending, "b", 7, "other task", false);
+        assert_eq!(push_text(&mut pending, "a", 2, "second", false), vec!["first".to_string()]);
+        assert_eq!(take_text(&mut pending, "a").as_deref(), Some("second"));
+        assert_eq!(take_text(&mut pending, "b").as_deref(), Some("other task"));
+    }
+
+    #[test]
+    fn blank_text_is_dropped() {
+        let mut pending = HashMap::new();
+        assert!(push_text(&mut pending, "t", 1, " \n", true).is_empty());
+        assert_eq!(take_text(&mut pending, "missing"), None);
+    }
+
+    #[test]
+    fn tool_summary_reads_pascal_case_keys() {
+        assert_eq!(extract_tool_summary(Some(&json!({"CommandLine": "Get-ChildItem"}))), "Get-ChildItem");
+        assert_eq!(extract_tool_summary(Some(&json!({"Overwrite": true, "TargetFile": "C:\\x\\a.rs"}))), "C:\\x\\a.rs");
+        assert_eq!(extract_tool_summary(Some(&json!({"query": "fn main"}))), "fn main");
+        assert_eq!(extract_tool_summary(Some(&json!({"Other": 1}))), "");
+        assert_eq!(extract_tool_summary(None), "");
+    }
+
+    #[test]
+    fn usage_summary_formats_known_counts() {
+        let usage = json!({"input_tokens": 26006, "output_tokens": 108, "thinking_tokens": 63, "total_tokens": 26114});
+        assert_eq!(usage_summary(Some(&usage)).as_deref(), Some("in=26006, out=108, thinking=63"));
+        assert_eq!(usage_summary(Some(&json!({}))), None);
+        assert_eq!(usage_summary(None), None);
+    }
 }

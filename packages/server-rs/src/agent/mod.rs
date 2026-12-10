@@ -1,3 +1,4 @@
+pub mod agy;
 pub mod api_client;
 pub mod api_runner;
 pub mod cli_prompts;
