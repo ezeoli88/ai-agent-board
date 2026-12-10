@@ -21,6 +21,7 @@ import { useSpec } from '../hooks/use-spec'
 import { useSpecUIStore } from '../stores/spec-ui-store'
 import { SpecStatusBadge } from './spec-status-badge'
 import { SpecChat } from './spec-chat'
+import { CancelSpecButton } from './cancel-spec-button'
 
 /**
  * SpecDrawer - A right-side Sheet that shows a quick preview of a spec.
@@ -113,8 +114,12 @@ export function SpecDrawer() {
           <>
             {/* Header */}
             <SheetHeader className="px-4 pt-4 pb-3 border-b space-y-2 flex-shrink-0">
-              <div className="flex items-center justify-between pr-8">
+              <div className="flex items-center justify-between gap-2 pr-8">
                 <SpecStatusBadge status={spec.status} />
+                {/* Gated on the server status, not on the SSE `isAgentRunning`
+                    flag: a stuck run whose SSE stream never connects must
+                    still be stoppable. */}
+                {spec.status === 'generating' && <CancelSpecButton specId={spec.id} />}
               </div>
               <VisuallyHidden.Root>
                 <SheetTitle>{spec.title}</SheetTitle>

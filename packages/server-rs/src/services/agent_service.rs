@@ -431,12 +431,8 @@ async fn handle_spec_completion(
                 .and_then(extract_spec_from_output)
                 .or_else(|| res.summary.clone());
 
-            if let Some(ref db) = db {
-                if let Err(e) = spec_service::update_spec_status(
-                    db, spec_id, SpecStatus::Ready, spec_content, None,
-                ).await {
-                    error!(spec_id = %spec_id, error = %e, "Failed to update spec status to ready");
-                }
+            if !record_spec_outcome(db, spec_id, SpecStatus::Ready, spec_content, None).await {
+                return;
             }
 
             sse.emit_status(spec_id, "ready").await;
@@ -446,12 +442,8 @@ async fn handle_spec_completion(
             let err = res.error.as_deref().unwrap_or("Unknown error");
             warn!(spec_id = %spec_id, error = err, "Spec agent failed");
 
-            if let Some(ref db) = db {
-                if let Err(e) = spec_service::update_spec_status(
-                    db, spec_id, SpecStatus::Failed, None, Some(err.to_string()),
-                ).await {
-                    error!(spec_id = %spec_id, error = %e, "Failed to update spec status to failed");
-                }
+            if !record_spec_outcome(db, spec_id, SpecStatus::Failed, None, Some(err.to_string())).await {
+                return;
             }
 
             sse.emit_error(spec_id, err).await;
@@ -460,16 +452,41 @@ async fn handle_spec_completion(
         Err(e) => {
             error!(spec_id = %spec_id, error = %e, "Spec agent error");
 
-            if let Some(ref db) = db {
-                if let Err(err) = spec_service::update_spec_status(
-                    db, spec_id, SpecStatus::Failed, None, Some(e.to_string()),
-                ).await {
-                    error!(spec_id = %spec_id, error = %err, "Failed to update spec status to failed");
-                }
+            if !record_spec_outcome(db, spec_id, SpecStatus::Failed, None, Some(e.to_string())).await {
+                return;
             }
 
             sse.emit_error(spec_id, &e.to_string()).await;
             sse.emit_status(spec_id, "failed").await;
+        }
+    }
+}
+
+/// Writes the final status of a spec run. Returns `false` when the user
+/// cancelled the spec first (or deleted it): the status stays as the user
+/// left it and the caller must not emit completion events, which would
+/// otherwise follow the `cancelled` status with a spurious error + `failed`.
+///
+/// With no database, or if the write fails, returns `true` so the events
+/// are still emitted, as before.
+async fn record_spec_outcome(
+    db: &Option<Database>,
+    spec_id: &str,
+    status: SpecStatus,
+    draft_spec: Option<String>,
+    error_msg: Option<String>,
+) -> bool {
+    let Some(db) = db else { return true };
+    let status_name = status.as_str();
+    match spec_service::update_spec_status(db, spec_id, status, draft_spec, error_msg).await {
+        Ok(true) => true,
+        Ok(false) => {
+            info!(spec_id = %spec_id, "Spec was cancelled, ignoring agent completion");
+            false
+        }
+        Err(e) => {
+            error!(spec_id = %spec_id, error = %e, "Failed to update spec status to {status_name}");
+            true
         }
     }
 }

@@ -538,7 +538,10 @@ async fn send_feedback(
 
 /// POST /api/specs/:id/cancel - Cancel spec refinement.
 ///
-/// Cancels the running agent and sets status to canceled.
+/// Only a `generating` spec can be cancelled: sets status to cancelled
+/// atomically, then cancels the running agent. Returns 404 if the spec does
+/// not exist and 409 if it is in any other status (e.g. the run just
+/// finished); in those cases nothing else happens.
 async fn cancel_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -546,17 +549,23 @@ async fn cancel_spec(
     info!(id = %id, "POST /specs/:id/cancel");
 
     let spec_id = id.clone();
-    let update = UpdateSpecInput {
-        status: Some(SpecStatus::Cancelled),
-        ..Default::default()
-    };
-
     state
         .db
-        .call(move |conn| spec_service::update_spec(conn, &spec_id, &update))
+        .call(move |conn| {
+            if spec_service::cancel_if_generating(conn, &spec_id)? {
+                return Ok(());
+            }
+            // Not cancelled: 404 if missing, otherwise report its status.
+            let spec = spec_service::get_spec_by_id(conn, &spec_id)?;
+            Err(AppError::Conflict(format!(
+                "Spec is not generating (status: {})",
+                spec.status
+            )))
+        })
         .await?;
 
-    // Cancel the running agent if any
+    // Cancel the running agent if any. A spec left `generating` by a killed
+    // server has no agent; it is still cancelled, so the error is ignored.
     let _ = state.agent_service.cancel_agent(&id).await;
 
     // Emit SSE events

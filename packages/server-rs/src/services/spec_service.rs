@@ -316,6 +316,20 @@ pub fn delete_spec(conn: &Connection, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Marks a spec `cancelled`, but only if it is still `generating`, in one
+/// guarded UPDATE so a cancel arriving after the run finished cannot
+/// overwrite `ready` or `failed`. Returns whether the spec was cancelled
+/// (`false` if it is in another status or does not exist).
+pub fn cancel_if_generating(conn: &Connection, id: &str) -> Result<bool, AppError> {
+    let changes = conn
+        .execute(
+            "UPDATE specs SET status = ?1, updated_at = datetime('now') WHERE id = ?2 AND status = ?3",
+            rusqlite::params![SpecStatus::Cancelled.as_str(), id, SpecStatus::Generating.as_str()],
+        )
+        .map_err(AppError::Database)?;
+    Ok(changes > 0)
+}
+
 // ============================================================================
 // Async helpers (used from agent_service completion logic)
 // ============================================================================
@@ -324,24 +338,39 @@ pub fn delete_spec(conn: &Connection, id: &str) -> Result<(), AppError> {
 ///
 /// This is an async function that uses `Database.call()` for use from
 /// the agent service completion handler.
+///
+/// Returns `false` when no row was updated: the user cancelled the spec (a
+/// cancelled spec is never overwritten) or it no longer exists.
 pub async fn update_spec_status(
     db: &Database,
     spec_id: &str,
     status: SpecStatus,
     draft_spec: Option<String>,
     _error_msg: Option<String>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let spec_id = spec_id.to_string();
-    let status_str = status.to_string();
-    info!(spec_id = %spec_id, status = %status_str, "Updating spec status");
-    db.call(move |conn| {
-        conn.execute(
-            "UPDATE specs SET status = ?1, draft_spec = COALESCE(?2, draft_spec), updated_at = datetime('now') WHERE id = ?3",
-            rusqlite::params![status_str, draft_spec, spec_id],
-        ).map_err(AppError::Database)?;
-        Ok(())
-    })
-    .await
+    info!(spec_id = %spec_id, status = %status, "Updating spec status");
+    db.call(move |conn| set_status_unless_cancelled(conn, &spec_id, status, draft_spec))
+        .await
+}
+
+/// Sets a spec's status (and draft, if given) unless it is `cancelled`, in
+/// one guarded UPDATE so a completion racing a user cancel cannot win.
+/// Returns whether a row was updated.
+fn set_status_unless_cancelled(
+    conn: &Connection,
+    spec_id: &str,
+    status: SpecStatus,
+    draft_spec: Option<String>,
+) -> Result<bool, AppError> {
+    let changes = conn
+        .execute(
+            "UPDATE specs SET status = ?1, draft_spec = COALESCE(?2, draft_spec), updated_at = datetime('now') \
+             WHERE id = ?3 AND status <> ?4",
+            rusqlite::params![status.as_str(), draft_spec, spec_id, SpecStatus::Cancelled.as_str()],
+        )
+        .map_err(AppError::Database)?;
+    Ok(changes > 0)
 }
 
 // ============================================================================
@@ -659,5 +688,80 @@ mod tests {
         let result = delete_spec(&conn, "nonexistent");
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), AppError::NotFound(_)));
+    }
+
+    fn spec_with_status(conn: &Connection, status: SpecStatus) -> Spec {
+        let input = CreateSpecInput {
+            repository_id: "repo-1".to_string(),
+            user_input: "idea".to_string(),
+            title: None,
+            agent_type: None,
+            agent_model: None,
+            agent_effort: None,
+        };
+        let spec = create_spec(conn, &input).unwrap();
+        let update = UpdateSpecInput {
+            status: Some(status),
+            ..Default::default()
+        };
+        update_spec(conn, &spec.id, &update).unwrap()
+    }
+
+    #[test]
+    fn test_completion_status_does_not_overwrite_cancel() {
+        let conn = setup_db();
+        let spec = spec_with_status(&conn, SpecStatus::Cancelled);
+
+        for status in [SpecStatus::Failed, SpecStatus::Ready] {
+            let updated =
+                set_status_unless_cancelled(&conn, &spec.id, status, Some("late draft".into())).unwrap();
+            assert!(!updated);
+        }
+        let after = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(after.status, SpecStatus::Cancelled);
+        assert_eq!(after.draft_spec, None);
+    }
+
+    #[test]
+    fn test_completion_status_updates_generating_spec() {
+        let conn = setup_db();
+        let spec = spec_with_status(&conn, SpecStatus::Generating);
+
+        let updated =
+            set_status_unless_cancelled(&conn, &spec.id, SpecStatus::Ready, Some("# Spec".into())).unwrap();
+        assert!(updated);
+        let after = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(after.status, SpecStatus::Ready);
+        assert_eq!(after.draft_spec.as_deref(), Some("# Spec"));
+    }
+
+    #[test]
+    fn test_cancel_if_generating_cancels_generating_spec() {
+        let conn = setup_db();
+        let spec = spec_with_status(&conn, SpecStatus::Generating);
+
+        assert!(cancel_if_generating(&conn, &spec.id).unwrap());
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().status, SpecStatus::Cancelled);
+    }
+
+    #[test]
+    fn test_cancel_if_generating_leaves_finished_spec_alone() {
+        let conn = setup_db();
+        let spec = spec_with_status(&conn, SpecStatus::Ready);
+
+        assert!(!cancel_if_generating(&conn, &spec.id).unwrap());
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().status, SpecStatus::Ready);
+    }
+
+    #[test]
+    fn test_cancel_if_generating_missing_spec() {
+        let conn = setup_db();
+        assert!(!cancel_if_generating(&conn, "nonexistent").unwrap());
+    }
+
+    #[test]
+    fn test_completion_status_missing_spec_updates_nothing() {
+        let conn = setup_db();
+        assert!(!set_status_unless_cancelled(&conn, "nonexistent", SpecStatus::Failed, None).unwrap());
     }
 }

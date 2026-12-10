@@ -19,8 +19,47 @@ use super::types::{AgentRunResult, AgentType, CLICommand, CLIRunnerOptions};
 /// Silence timeout: warn if no stdout output after this duration.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum silence before considering the agent stuck (5 minutes).
+/// Maximum silence before considering the agent stuck (5 minutes): no line
+/// on stdout or stderr for this long kills the process.
 const MAX_SILENCE: Duration = Duration::from_secs(300);
+
+/// Hard cap on the total runtime of one CLI run (60 minutes), even while the
+/// agent keeps producing output.
+const MAX_RUNTIME: Duration = Duration::from_secs(60 * 60);
+
+/// When a CLI process last wrote a non-empty line to stdout or stderr.
+/// Shared between the reader tasks and the silence timeout.
+#[derive(Clone)]
+struct ActivityTracker(Arc<std::sync::Mutex<tokio::time::Instant>>);
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())))
+    }
+
+    /// Records activity now.
+    fn touch(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+    }
+
+    fn last(&self) -> tokio::time::Instant {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Resolves once `max_silence` has passed with no recorded activity.
+///
+/// Sleeps until `last_activity + max_silence`, then re-checks: activity in the
+/// meantime moves the deadline forward instead of firing.
+async fn wait_for_silence(activity: &ActivityTracker, max_silence: Duration) {
+    loop {
+        let deadline = activity.last() + max_silence;
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep_until(deadline).await;
+    }
+}
 
 /// Auth/subscription error rules keyed by agent type.
 struct AuthErrorRule {
@@ -625,11 +664,16 @@ impl CLIAgentRunner {
         // Take feedback receiver
         let mut feedback_rx = self.feedback_rx.take();
 
+        // Every non-empty stdout/stderr line counts as activity for the silence
+        // timeout, including heartbeat lines (they mean the CLI is alive).
+        let activity = ActivityTracker::new();
+
         // Spawn stdout reader task
         let sse_stdout = sse_emitter.clone();
         let task_id_stdout = task_id.clone();
         let agent_type_stdout = agent_type.clone();
         let output_stdout = Arc::clone(&output_buf);
+        let activity_stdout = activity.clone();
         let stdout_handle = tokio::spawn(async move {
             let Some(stdout) = stdout else { return };
             let reader = BufReader::new(stdout);
@@ -639,6 +683,7 @@ impl CLIAgentRunner {
                 if trimmed.is_empty() {
                     continue;
                 }
+                activity_stdout.touch();
                 {
                     let mut buf = output_stdout.lock().await;
                     buf.push_str(&line);
@@ -651,6 +696,7 @@ impl CLIAgentRunner {
         // Spawn stderr reader task
         let sse_stderr = sse_emitter.clone();
         let task_id_stderr = task_id.clone();
+        let activity_stderr = activity.clone();
         let stderr_handle = tokio::spawn(async move {
             let mut collected_lines = Vec::new();
             let Some(stderr) = stderr else {
@@ -661,6 +707,7 @@ impl CLIAgentRunner {
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim().to_string();
                 if !trimmed.is_empty() {
+                    activity_stderr.touch();
                     sse_stderr
                         .emit_log(&task_id_stderr, "warn", &format!("CLI stderr: {trimmed}"), None)
                         .await;
@@ -694,7 +741,7 @@ impl CLIAgentRunner {
             }
         });
 
-        // Wait for process exit, cancellation, or silence timeout
+        // Wait for process exit, cancellation, silence timeout, or runtime cap
         let result = tokio::select! {
             status = child.wait() => {
                 match status {
@@ -772,20 +819,37 @@ impl CLIAgentRunner {
                 })
             }
 
-            _ = tokio::time::sleep(MAX_SILENCE) => {
+            _ = wait_for_silence(&activity, MAX_SILENCE) => {
+                let msg = format!(
+                    "Agent timed out: no output for {} minutes",
+                    MAX_SILENCE.as_secs() / 60
+                );
                 warn!(task_id = %task_id, "Agent silence timeout reached, killing process");
-                sse_emitter.emit_log(
-                    &task_id,
-                    "error",
-                    "Agent timed out due to prolonged silence (5 minutes without output)",
-                    None,
-                ).await;
+                sse_emitter.emit_log(&task_id, "error", &msg, None).await;
                 kill_process_tree(child_pid);
                 let _ = child.kill().await;
                 Ok(AgentRunResult {
                     success: false,
                     pr_url: None,
-                    error: Some("Agent timed out due to silence".to_string()),
+                    error: Some(msg),
+                    summary: None,
+                    changes_data: None,
+                })
+            }
+
+            _ = tokio::time::sleep(MAX_RUNTIME) => {
+                let msg = format!(
+                    "Agent exceeded maximum runtime ({} minutes)",
+                    MAX_RUNTIME.as_secs() / 60
+                );
+                warn!(task_id = %task_id, "Agent runtime cap reached, killing process");
+                sse_emitter.emit_log(&task_id, "error", &msg, None).await;
+                kill_process_tree(child_pid);
+                let _ = child.kill().await;
+                Ok(AgentRunResult {
+                    success: false,
+                    pr_url: None,
+                    error: Some(msg),
                     summary: None,
                     changes_data: None,
                 })
@@ -925,5 +989,50 @@ mod tests {
         assert!(!codex.iter().any(|a| a == "--effort"));
         let copilot = args_of(AgentType::Copilot, None, Some("high"));
         assert!(!copilot.iter().any(|a| a == "-c"));
+    }
+
+    // tokio's `test-util` feature (time::pause) is not enabled, so these use
+    // short real durations. `sleep_until` never fires early, so the lower
+    // bounds are exact.
+
+    #[tokio::test]
+    async fn silence_timeout_fires_without_activity() {
+        let max_silence = Duration::from_millis(100);
+        let activity = ActivityTracker::new();
+        let started = activity.last();
+
+        tokio::time::timeout(Duration::from_secs(5), wait_for_silence(&activity, max_silence))
+            .await
+            .expect("silence timeout should fire");
+        assert!(tokio::time::Instant::now() >= started + max_silence);
+    }
+
+    #[tokio::test]
+    async fn activity_before_deadline_postpones_silence_timeout() {
+        let max_silence = Duration::from_millis(500);
+        let activity = ActivityTracker::new();
+        let started = activity.last();
+
+        let waiter = tokio::spawn({
+            let activity = activity.clone();
+            async move {
+                wait_for_silence(&activity, max_silence).await;
+                tokio::time::Instant::now()
+            }
+        });
+
+        // Output arrives before the original deadline.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        activity.touch();
+        let touched_at = activity.last();
+        assert!(touched_at < started + max_silence);
+
+        let fired_at = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("silence timeout should still fire")
+            .unwrap();
+        // It waited a full `max_silence` after the last activity, not after start.
+        assert!(fired_at >= touched_at + max_silence);
+        assert!(fired_at > started + max_silence);
     }
 }

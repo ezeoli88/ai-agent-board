@@ -12,6 +12,7 @@ import { useApproveSpec, useRefineSpec } from '../hooks/use-spec-actions'
 import { useRepos } from '@/features/repos/hooks/use-repos'
 import { SpecStatusBadge } from './spec-status-badge'
 import { SpecEditor } from './spec-editor'
+import { CancelSpecButton } from './cancel-spec-button'
 import { InlineEdit } from '@/features/tasks/components/inline-edit'
 import { useSpecUIStore } from '../stores/spec-ui-store'
 import { ApiClientError } from '@/lib/api-client'
@@ -169,10 +170,13 @@ function SpecDetailContent({ spec }: SpecDetailContentProps) {
           <SpecStatusBadge status={spec.status} />
           <span className="text-sm text-muted-foreground">{repoName}</span>
           {isGenerating && (
-            <span className="inline-flex items-center gap-1.5 text-sm text-blue-500">
-              <Loader2 className="size-3.5 animate-spin" />
-              Agent is generating...
-            </span>
+            <>
+              <span className="inline-flex items-center gap-1.5 text-sm text-blue-500">
+                <Loader2 className="size-3.5 animate-spin" />
+                Agent is generating...
+              </span>
+              <CancelSpecButton specId={spec.id} className="ml-auto" />
+            </>
           )}
         </div>
       </div>
