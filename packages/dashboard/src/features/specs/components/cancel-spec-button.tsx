@@ -78,11 +78,9 @@ export function CancelSpecButton({ specId, className }: CancelSpecButtonProps) {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Keep running</AlertDialogCancel>
-          <AlertDialogAction
-            onClick={handleConfirm}
-            disabled={isPending}
-            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-          >
+          {/* Use the variant prop, not a bg-destructive className: the default variant's
+              unlayered .bg-gradient-primary rule beats Tailwind utilities and stays purple. */}
+          <AlertDialogAction onClick={handleConfirm} disabled={isPending} variant="destructive">
             Stop agent
           </AlertDialogAction>
         </AlertDialogFooter>

@@ -16,13 +16,13 @@ use axum::{
     http::{HeaderValue, Method, Request, StatusCode},
     middleware,
     response::{IntoResponse, Json, Response},
-    routing::get,
+    routing::{any, get},
     Router,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -237,11 +237,23 @@ fn cors_layer() -> tower_http::cors::CorsLayer {
         .allow_credentials(false)
 }
 
-/// Builds the application router.
-fn build_router(state: AppState) -> Router {
+/// JSON 404 for paths that match no route.
+async fn not_found_handler() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": "Not Found", "message": "The requested resource does not exist"})),
+    )
+}
+
+/// Builds the application router. With a `public_dir`, paths outside `/api`
+/// that match no file are served the SPA's `index.html`.
+fn build_router(state: AppState, public_dir: Option<&std::path::Path>) -> Router {
     let mut api = Router::new()
         .route("/api/health", get(health_handler))
         .merge(routes::api_router())
+        // Unknown API paths get a JSON 404, never the SPA's index.html.
+        // Real routes win: static and `{param}` segments outrank a catch-all.
+        .route("/api/{*rest}", any(not_found_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             api_headers_middleware,
@@ -258,23 +270,18 @@ fn build_router(state: AppState) -> Router {
     api = api.layer(cors_layer());
 
     // Static file serving for frontend
-    let public_dir = find_public_dir(state.config.is_binary_mode);
-
-    let app = if let Some(ref dir) = public_dir {
-        // SPA fallback: serve index.html for any path that doesn't match a real file
+    let app = if let Some(dir) = public_dir {
+        // SPA fallback: any path that is not a real file gets index.html with
+        // status 200, so client-side routes (/specs, /board, ...) load
+        // normally. `not_found_service` would serve it with a 404 instead.
         let index_html = dir.join("index.html");
         api.fallback_service(
             ServeDir::new(dir)
                 .append_index_html_on_directories(true)
-                .not_found_service(ServeFile::new(index_html)),
+                .fallback(ServeFile::new(index_html)),
         )
     } else {
-        api.fallback(|| async {
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "Not Found", "message": "The requested resource does not exist"})),
-            )
-        })
+        api.fallback(not_found_handler)
     };
 
     app.with_state(state)
@@ -346,6 +353,15 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
     })
     .await?;
 
+    // No agent survives a restart: specs a crashed or killed server left
+    // `generating` would show "Generating" forever. Put them back to a status
+    // they can be retried from. Not fatal if it fails.
+    match db.call(services::spec_service::reset_interrupted_specs).await {
+        Ok(0) => {}
+        Ok(count) => warn!(count, "Reset specs interrupted by a server restart to draft/ready"),
+        Err(e) => error!(error = %e, "Failed to reset specs interrupted by a server restart"),
+    }
+
     // Auth token
     let auth_token = if config.auth_enabled {
         let token = generate_startup_token();
@@ -378,7 +394,8 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
         git_service,
     };
 
-    let app = build_router(state);
+    let public_dir = find_public_dir(config.is_binary_mode);
+    let app = build_router(state, public_dir.as_deref());
 
     // Find available port
     let port = find_available_port(config.port, 10).await?;
@@ -447,4 +464,122 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
     info!("SSE event persistence flushed");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod router_tests {
+    //! Router-level checks for the SPA fallback and the API 404. They only
+    //! request static files and unknown paths: no handler that touches a
+    //! repository, git or an agent is reached.
+
+    use super::*;
+    use axum::body::Body;
+    use std::path::{Path, PathBuf};
+    use tower::ServiceExt;
+
+    const INDEX_HTML: &str = "<!doctype html><title>agent-board</title>";
+
+    /// Minimal state: in-memory DB, no auth, no SSE persistence.
+    fn test_state(data_dir: &Path) -> AppState {
+        let config = Arc::new(Config {
+            port: 0,
+            database_path: data_dir.join("unused.db"),
+            repos_base_dir: data_dir.join("repos"),
+            worktrees_dir: data_dir.join("worktrees"),
+            log_level: "error".to_string(),
+            auth_enabled: false,
+            is_binary_mode: false,
+        });
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let sse_emitter = Arc::new(SSEEmitter::new());
+        let data_emitter = Arc::new(DataEventEmitter::new());
+        let agent_service = Arc::new(AgentService::new(
+            Arc::clone(&sse_emitter),
+            Arc::clone(&data_emitter),
+        ));
+        AppState {
+            db,
+            config: Arc::clone(&config),
+            auth_token: None,
+            startup_id: "test".to_string(),
+            sse_emitter,
+            data_emitter,
+            agent_service,
+            git_service: Arc::new(GitService::new(config)),
+        }
+    }
+
+    /// A temporary `public/` dir with an index.html and one asset.
+    fn temp_public_dir() -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("agent-board-router-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("index.html"), INDEX_HTML).unwrap();
+        std::fs::write(dir.join("assets").join("app.js"), "console.log(1)").unwrap();
+        dir
+    }
+
+    async fn fetch(router: &Router, path: &str) -> (StatusCode, String) {
+        let response = router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn assert_json_404(path: &str, (status, body): (StatusCode, String)) {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        let json: serde_json::Value = serde_json::from_str(&body)
+            .unwrap_or_else(|_| panic!("{path} should return JSON, got: {body}"));
+        assert_eq!(json["error"], "Not Found", "{path}");
+    }
+
+    #[tokio::test]
+    async fn spa_routes_get_index_html_with_200() {
+        let dir = temp_public_dir();
+        let router = build_router(test_state(&dir), Some(&dir));
+
+        for path in ["/", "/specs", "/board", "/specs/some-id/detail"] {
+            let (status, body) = fetch(&router, path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(body, INDEX_HTML, "{path}");
+        }
+
+        let (status, body) = fetch(&router, "/assets/app.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "console.log(1)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unknown_api_paths_get_json_404_not_index_html() {
+        let dir = temp_public_dir();
+        let router = build_router(test_state(&dir), Some(&dir));
+
+        for path in [
+            "/api/does-not-exist",
+            "/api/tasks/some-id/no-such-action",
+            "/api/specs/some-id/no/such/path",
+        ] {
+            assert_json_404(path, fetch(&router, path).await);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_public_dir_everything_unknown_is_json_404() {
+        let dir = std::env::temp_dir();
+        let router = build_router(test_state(&dir), None);
+
+        for path in ["/specs", "/api/does-not-exist"] {
+            assert_json_404(path, fetch(&router, path).await);
+        }
+    }
 }

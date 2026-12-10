@@ -9,6 +9,8 @@ use tracing::{debug, info, warn};
 use crate::db::Database;
 use crate::error::AppError;
 use crate::models::spec::{CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
+use crate::services::task_event_service::{self, PersistEvent};
+use crate::utils::{SSEEvent, SSEEventType};
 
 // ============================================================================
 // Column list
@@ -330,6 +332,77 @@ pub fn cancel_if_generating(conn: &Connection, id: &str) -> Result<bool, AppErro
     Ok(changes > 0)
 }
 
+/// Log message persisted for each spec whose run a restart interrupted.
+pub const INTERRUPTED_RUN_MESSAGE: &str =
+    "Spec agent run was interrupted (server restarted). Send feedback or refine to run it again.";
+
+/// Resets every spec still `generating` to a status the user can retry from.
+/// Called once at startup, before serving: no agent survives a restart, so a
+/// `generating` spec was interrupted (crash, kill) and would otherwise show
+/// "Generating" forever.
+///
+/// - `ready` if it has a non-empty draft (from its last successful run; ready
+///   without a task is refinable) or a task (it was approved: ready with a
+///   task is its approved state, while `draft` would let it be approved into
+///   a second task);
+/// - `draft` otherwise.
+///
+/// Also persists one `warn` log event per reset spec through the same
+/// `event_logs` insert the SSE emitter uses, so the spec's log says why the
+/// run stopped. Status changes and events are one transaction. Returns how
+/// many specs were reset.
+pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+
+    let ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "UPDATE specs SET status = CASE \
+                     WHEN task_id IS NOT NULL OR TRIM(COALESCE(draft_spec, '')) <> '' THEN ?1 \
+                     ELSE ?2 END, \
+                 updated_at = ?3 \
+                 WHERE status = ?4 \
+                 RETURNING id",
+            )
+            .map_err(AppError::Database)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    SpecStatus::Ready.as_str(),
+                    SpecStatus::Draft.as_str(),
+                    now,
+                    SpecStatus::Generating.as_str(),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(AppError::Database)?;
+        rows.collect::<Result<_, _>>().map_err(AppError::Database)?
+    };
+
+    // Same shape as `SSEEmitter::emit_log`, so the spec log replays it.
+    let events: Vec<PersistEvent> = ids
+        .iter()
+        .map(|id| PersistEvent {
+            entity_id: id.clone(),
+            entity_type: "spec".to_string(),
+            event: SSEEvent {
+                event_type: SSEEventType::Log,
+                data: serde_json::json!({
+                    "timestamp": now,
+                    "level": "warn",
+                    "message": INTERRUPTED_RUN_MESSAGE,
+                }),
+            },
+            timestamp: now.clone(),
+        })
+        .collect();
+    task_event_service::insert_events(&tx, &events)?;
+
+    tx.commit().map_err(AppError::Database)?;
+    Ok(ids.len())
+}
+
 // ============================================================================
 // Async helpers (used from agent_service completion logic)
 // ============================================================================
@@ -459,7 +532,18 @@ mod tests {
                 FOREIGN KEY (task_id) REFERENCES tasks(id)
             );
             CREATE INDEX idx_specs_repository_id ON specs(repository_id);
-            CREATE INDEX idx_specs_status ON specs(status);",
+            CREATE INDEX idx_specs_status ON specs(status);
+
+            CREATE TABLE event_logs (
+                id TEXT PRIMARY KEY,
+                entity_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL DEFAULT 'task',
+                timestamp TEXT NOT NULL,
+                level TEXT NOT NULL DEFAULT 'info',
+                message TEXT NOT NULL DEFAULT '',
+                event_type TEXT DEFAULT 'log',
+                event_data TEXT
+            );",
         )
         .unwrap();
         conn
@@ -763,5 +847,89 @@ mod tests {
     fn test_completion_status_missing_spec_updates_nothing() {
         let conn = setup_db();
         assert!(!set_status_unless_cancelled(&conn, "nonexistent", SpecStatus::Failed, None).unwrap());
+    }
+
+    /// A `generating` spec with the given draft and task link.
+    fn generating_spec(conn: &Connection, draft: Option<&str>, task_id: Option<&str>) -> Spec {
+        let spec = spec_with_status(conn, SpecStatus::Generating);
+        let update = UpdateSpecInput {
+            draft_spec: Some(draft.map(String::from)),
+            task_id: Some(task_id.map(String::from)),
+            ..Default::default()
+        };
+        update_spec(conn, &spec.id, &update).unwrap()
+    }
+
+    fn status_of(conn: &Connection, id: &str) -> SpecStatus {
+        get_spec_by_id(conn, id).unwrap().status
+    }
+
+    #[test]
+    fn test_reset_interrupted_spec_with_draft_becomes_ready() {
+        let conn = setup_db();
+        let spec = generating_spec(&conn, Some("# Spec from the last run"), None);
+
+        assert_eq!(reset_interrupted_specs(&conn).unwrap(), 1);
+        let after = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(after.status, SpecStatus::Ready);
+        assert_eq!(after.draft_spec.as_deref(), Some("# Spec from the last run"));
+    }
+
+    #[test]
+    fn test_reset_interrupted_spec_without_draft_becomes_draft() {
+        let conn = setup_db();
+        let no_draft = generating_spec(&conn, None, None);
+        let blank_draft = generating_spec(&conn, Some("   "), None);
+
+        assert_eq!(reset_interrupted_specs(&conn).unwrap(), 2);
+        assert_eq!(status_of(&conn, &no_draft.id), SpecStatus::Draft);
+        assert_eq!(status_of(&conn, &blank_draft.id), SpecStatus::Draft);
+    }
+
+    #[test]
+    fn test_reset_interrupted_spec_with_task_becomes_ready() {
+        let conn = setup_db();
+        conn.execute(
+            "INSERT INTO tasks (id, title, description, repo_url) VALUES ('task-1', 't', 'd', 'u')",
+            [],
+        )
+        .unwrap();
+        let spec = generating_spec(&conn, None, Some("task-1"));
+
+        assert_eq!(reset_interrupted_specs(&conn).unwrap(), 1);
+        assert_eq!(status_of(&conn, &spec.id), SpecStatus::Ready);
+    }
+
+    #[test]
+    fn test_reset_interrupted_specs_leaves_other_statuses_alone() {
+        let conn = setup_db();
+        let others: Vec<(String, SpecStatus)> = [
+            SpecStatus::Draft,
+            SpecStatus::Ready,
+            SpecStatus::Failed,
+            SpecStatus::Cancelled,
+        ]
+        .into_iter()
+        .map(|status| (spec_with_status(&conn, status.clone()).id, status))
+        .collect();
+
+        assert_eq!(reset_interrupted_specs(&conn).unwrap(), 0);
+        for (id, status) in &others {
+            assert_eq!(&status_of(&conn, id), status);
+            assert!(task_event_service::get_events_for_entity(&conn, id).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_reset_interrupted_specs_logs_a_warning_per_spec() {
+        let conn = setup_db();
+        let spec = generating_spec(&conn, Some("# Spec"), None);
+
+        reset_interrupted_specs(&conn).unwrap();
+        let events = task_event_service::get_events_for_entity(&conn, &spec.id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, SSEEventType::Log);
+        assert_eq!(events[0].data["level"], "warn");
+        assert_eq!(events[0].data["message"], INTERRUPTED_RUN_MESSAGE);
     }
 }

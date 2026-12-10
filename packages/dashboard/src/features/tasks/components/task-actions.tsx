@@ -629,7 +629,7 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
                 <AlertDialogAction
                   onClick={handler}
                   disabled={isPending}
-                  className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                  variant="destructive"
                 >
                   {isPending ? (
                     <>

@@ -200,8 +200,10 @@ async fn delete_spec(
 
 /// POST /api/specs/:id/refine - Start or continue refining a spec.
 ///
-/// Validates status (draft or refining), sets status to refining,
-/// resolves workspace, builds prompt, and starts agent.
+/// Validates status (draft, generating, or ready without a task), resolves
+/// the workspace, builds the prompt and runner options, and only then sets
+/// the status to generating and starts the agent. A failed lookup therefore
+/// leaves the spec as it was.
 async fn refine_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -225,6 +227,13 @@ async fn refine_spec(
         )));
     }
 
+    // start_agent would reject a second run, but only after the status flip.
+    if state.agent_service.is_running(&id).await {
+        return Err(AppError::Conflict(format!(
+            "Agent is already running for spec {id}"
+        )));
+    }
+
     // Parse agent type
     let agent_type = spec
         .agent_type
@@ -243,24 +252,6 @@ async fn refine_spec(
         spec.agent_effort.as_deref(),
     )
     .await?;
-
-    // Update status to refining
-    let spec_id = id.clone();
-    state
-        .db
-        .call(move |conn| {
-            spec_service::update_spec(
-                conn,
-                &spec_id,
-                &UpdateSpecInput {
-                    status: Some(SpecStatus::Generating),
-                    ..Default::default()
-                },
-            )
-        })
-        .await?;
-
-    state.sse_emitter.emit_status(&id, "generating").await;
 
     // Resolve workspace: get repo, find local path, build repo context
     let repo_id = spec.repository_id.clone();
@@ -346,11 +337,19 @@ async fn refine_spec(
         })
     };
 
+    // Everything that can fail has been resolved: mark the spec generating.
+    let previous_status = spec.status.clone();
+    set_generating(&state, &id).await?;
+
     // Start agent
-    state
+    if let Err(e) = state
         .agent_service
         .start_agent(AgentEntityContext::Spec { spec_id: id.clone() }, runner_options)
-        .await?;
+        .await
+    {
+        restore_status_after_failed_start(&state, &id, previous_status).await;
+        return Err(e);
+    }
 
     state
         .data_emitter
@@ -434,27 +433,6 @@ async fn send_feedback(
     )
     .await?;
 
-    // Store user message
-    state.sse_emitter.store_event(&id, user_chat_event).await;
-
-    // Update status to refining
-    let spec_id = id.clone();
-    state
-        .db
-        .call(move |conn| {
-            spec_service::update_spec(
-                conn,
-                &spec_id,
-                &UpdateSpecInput {
-                    status: Some(SpecStatus::Generating),
-                    ..Default::default()
-                },
-            )
-        })
-        .await?;
-
-    state.sse_emitter.emit_status(&id, "generating").await;
-
     // Resolve workspace
     let repo_id = spec.repository_id.clone();
     let repo = state
@@ -521,10 +499,21 @@ async fn send_feedback(
         })
     };
 
-    state
+    // Everything that can fail has been resolved: store the user message and
+    // mark the spec generating.
+    state.sse_emitter.store_event(&id, user_chat_event).await;
+
+    let previous_status = spec.status.clone();
+    set_generating(&state, &id).await?;
+
+    if let Err(e) = state
         .agent_service
         .start_agent(AgentEntityContext::Spec { spec_id: id.clone() }, runner_options)
-        .await?;
+        .await
+    {
+        restore_status_after_failed_start(&state, &id, previous_status).await;
+        return Err(e);
+    }
 
     state
         .data_emitter
@@ -826,6 +815,59 @@ async fn spec_logs_stream(
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/// Marks a spec `generating` and tells its log stream. Called only once
+/// every lookup a run needs has succeeded.
+async fn set_generating(state: &AppState, id: &str) -> Result<(), AppError> {
+    let spec_id = id.to_string();
+    state
+        .db
+        .call(move |conn| {
+            spec_service::update_spec(
+                conn,
+                &spec_id,
+                &UpdateSpecInput {
+                    status: Some(SpecStatus::Generating),
+                    ..Default::default()
+                },
+            )
+        })
+        .await?;
+
+    state.sse_emitter.emit_status(id, "generating").await;
+    Ok(())
+}
+
+/// Undoes [`set_generating`] after `start_agent` failed, putting the spec
+/// back to `previous` (draft, or ready if it had a draft) so the user can
+/// retry. If an agent is running for the spec, a concurrent request started
+/// it and `generating` is accurate, so nothing changes. Best effort: the
+/// caller returns the start error either way.
+async fn restore_status_after_failed_start(state: &AppState, id: &str, previous: SpecStatus) {
+    if state.agent_service.is_running(id).await {
+        return;
+    }
+
+    let spec_id = id.to_string();
+    let status_name = previous.as_str();
+    let update = UpdateSpecInput {
+        status: Some(previous),
+        ..Default::default()
+    };
+    match state
+        .db
+        .call(move |conn| spec_service::update_spec(conn, &spec_id, &update))
+        .await
+    {
+        Ok(_) => {
+            state.sse_emitter.emit_status(id, status_name).await;
+            state.data_emitter.emit_change("spec", "updated", Some(id));
+        }
+        Err(e) => {
+            warn!(spec_id = %id, error = %e, "Failed to restore spec status after the agent failed to start");
+        }
+    }
+}
 
 /// Builds a repository context string from a Repository model.
 ///

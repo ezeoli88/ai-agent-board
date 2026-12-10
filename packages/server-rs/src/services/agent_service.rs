@@ -9,9 +9,10 @@ use tracing::{error, info, warn};
 use crate::agent::{AgentEntityContext, APIAgentRunner, APIRunnerOptions, CLIAgentRunner, CLIRunnerOptions};
 use crate::db::Database;
 use crate::error::AppError;
-use crate::models::task::{TaskStatus, UpdateTaskInput};
+use crate::models::task::TaskStatus;
 use crate::models::spec::SpecStatus;
 use crate::services::git_service::GitService;
+use crate::services::task_service::AgentOutcome;
 use crate::services::{task_service, spec_service};
 use crate::utils::{DataEventEmitter, SSEEmitter};
 
@@ -322,6 +323,10 @@ impl AgentService {
 }
 
 /// Handles completion of a task agent run.
+///
+/// The final status is written with a guarded UPDATE that never overwrites a
+/// `canceled` task. When the user canceled (or deleted) the task first, the
+/// run's outcome is dropped: no DB write, no SSE events, no failure log.
 async fn handle_task_completion(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     task_id: &str,
@@ -332,18 +337,27 @@ async fn handle_task_completion(
     match result {
         Ok(res) if res.success => {
             info!(task_id = %task_id, "Agent completed successfully");
-            sse.emit_log(task_id, "info", "Agent completed successfully", None).await;
 
-            sse.emit_log(task_id, "info", "Extracting changes from workspace...", None).await;
-            let base_commit = if let Some(ref db) = db {
+            let task = if let Some(ref db) = db {
                 let tid = task_id.to_string();
                 db.call(move |conn| task_service::get_task_by_id(conn, &tid))
                     .await
                     .ok()
-                    .and_then(|t| t.base_commit)
             } else {
                 None
             };
+            // Already canceled: skip the change extraction (and its progress
+            // logs) for a run whose outcome would be discarded anyway. The
+            // guarded write below still settles a cancel that lands later.
+            if task.as_ref().is_some_and(|t| t.status == TaskStatus::Canceled) {
+                info!(task_id = %task_id, "Task was canceled, ignoring agent completion");
+                return;
+            }
+
+            sse.emit_log(task_id, "info", "Agent completed successfully", None).await;
+
+            sse.emit_log(task_id, "info", "Extracting changes from workspace...", None).await;
+            let base_commit = task.and_then(|t| t.base_commit);
             let changes_data = extract_changes_data(workspace_path, base_commit.as_deref()).await;
             if changes_data.is_some() {
                 sse.emit_log(task_id, "info", "Changes data extracted successfully", None).await;
@@ -351,19 +365,14 @@ async fn handle_task_completion(
                 sse.emit_log(task_id, "warn", "No changes detected in workspace", None).await;
             }
 
-            if let Some(ref db) = db {
-                let tid = task_id.to_string();
-                let pr_url = res.pr_url.clone();
-                let _ = db
-                    .call(move |conn| {
-                        task_service::update_task(conn, &tid, &UpdateTaskInput {
-                            status: Some(TaskStatus::AwaitingReview),
-                            changes_data: changes_data.map(Some),
-                            pr_url: pr_url.map(Some),
-                            ..Default::default()
-                        })
-                    })
-                    .await;
+            let outcome = AgentOutcome {
+                status: TaskStatus::AwaitingReview,
+                error: None,
+                changes_data,
+                pr_url: res.pr_url.clone(),
+            };
+            if !record_task_outcome(db, task_id, outcome).await {
+                return;
             }
 
             sse.emit_status(task_id, "awaiting_review").await;
@@ -371,46 +380,64 @@ async fn handle_task_completion(
         }
         Ok(res) => {
             let err = res.error.as_deref().unwrap_or("Unknown error");
-            warn!(task_id = %task_id, error = err, "Agent failed");
 
-            if let Some(ref db) = db {
-                let tid = task_id.to_string();
-                let err_msg = err.to_string();
-                let changes = res.changes_data.clone();
-                let _ = db
-                    .call(move |conn| {
-                        task_service::update_task(conn, &tid, &UpdateTaskInput {
-                            status: Some(TaskStatus::Failed),
-                            error: Some(Some(err_msg)),
-                            changes_data: changes.map(Some),
-                            ..Default::default()
-                        })
-                    })
-                    .await;
+            let outcome = AgentOutcome {
+                status: TaskStatus::Failed,
+                error: Some(err.to_string()),
+                changes_data: res.changes_data.clone(),
+                pr_url: None,
+            };
+            if !record_task_outcome(db, task_id, outcome).await {
+                return;
             }
+            // Logged after the write so a user cancel (which ends the run
+            // with "Agent was cancelled") logs only the info line above.
+            warn!(task_id = %task_id, error = err, "Agent failed");
 
             sse.emit_error(task_id, err).await;
             sse.emit_status(task_id, "failed").await;
         }
         Err(e) => {
-            error!(task_id = %task_id, error = %e, "Agent error");
-
-            if let Some(ref db) = db {
-                let tid = task_id.to_string();
-                let err_msg = e.to_string();
-                let _ = db
-                    .call(move |conn| {
-                        task_service::update_task(conn, &tid, &UpdateTaskInput {
-                            status: Some(TaskStatus::Failed),
-                            error: Some(Some(err_msg)),
-                            ..Default::default()
-                        })
-                    })
-                    .await;
+            let outcome = AgentOutcome {
+                status: TaskStatus::Failed,
+                error: Some(e.to_string()),
+                changes_data: None,
+                pr_url: None,
+            };
+            if !record_task_outcome(db, task_id, outcome).await {
+                return;
             }
+            error!(task_id = %task_id, error = %e, "Agent error");
 
             sse.emit_error(task_id, &e.to_string()).await;
             sse.emit_status(task_id, "failed").await;
+        }
+    }
+}
+
+/// Writes the final status of a task run. Returns `false` when the user
+/// canceled the task first (or deleted it): the status stays as the user
+/// left it and the caller must not emit completion events, which would
+/// otherwise follow the `canceled` status with a spurious error + `failed`.
+///
+/// With no database, or if the write fails, returns `true` so the events
+/// are still emitted, as before.
+async fn record_task_outcome(db: &Option<Database>, task_id: &str, outcome: AgentOutcome) -> bool {
+    let Some(db) = db else { return true };
+    let status_name = outcome.status.as_str();
+    let tid = task_id.to_string();
+    match db
+        .call(move |conn| task_service::record_agent_outcome(conn, &tid, &outcome))
+        .await
+    {
+        Ok(true) => true,
+        Ok(false) => {
+            info!(task_id = %task_id, "Task was canceled, ignoring agent completion");
+            false
+        }
+        Err(e) => {
+            error!(task_id = %task_id, error = %e, "Failed to update task status to {status_name}");
+            true
         }
     }
 }
@@ -440,21 +467,22 @@ async fn handle_spec_completion(
         }
         Ok(res) => {
             let err = res.error.as_deref().unwrap_or("Unknown error");
-            warn!(spec_id = %spec_id, error = err, "Spec agent failed");
 
             if !record_spec_outcome(db, spec_id, SpecStatus::Failed, None, Some(err.to_string())).await {
                 return;
             }
+            // Logged after the write so a user cancel (which ends the run
+            // with "Agent was cancelled") logs only the info line.
+            warn!(spec_id = %spec_id, error = err, "Spec agent failed");
 
             sse.emit_error(spec_id, err).await;
             sse.emit_status(spec_id, "failed").await;
         }
         Err(e) => {
-            error!(spec_id = %spec_id, error = %e, "Spec agent error");
-
             if !record_spec_outcome(db, spec_id, SpecStatus::Failed, None, Some(e.to_string())).await {
                 return;
             }
+            error!(spec_id = %spec_id, error = %e, "Spec agent error");
 
             sse.emit_error(spec_id, &e.to_string()).await;
             sse.emit_status(spec_id, "failed").await;

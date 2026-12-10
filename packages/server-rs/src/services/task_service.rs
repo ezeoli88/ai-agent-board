@@ -507,6 +507,51 @@ pub fn update_task(
     Ok(updated_task)
 }
 
+/// Final state of an agent run, written by [`record_agent_outcome`].
+///
+/// `None` fields are left unchanged, as with [`update_task`].
+#[derive(Debug, Clone)]
+pub struct AgentOutcome {
+    pub status: TaskStatus,
+    pub error: Option<String>,
+    pub changes_data: Option<String>,
+    pub pr_url: Option<String>,
+}
+
+/// Writes the outcome of an agent run unless the task is `canceled`, in one
+/// guarded UPDATE so a completion racing a user cancel cannot overwrite it.
+///
+/// Used only by the agent completion handler; [`update_task`] keeps its
+/// unconditional semantics for every other caller. Returns whether a row was
+/// updated (`false` if the task was canceled or no longer exists).
+pub fn record_agent_outcome(
+    conn: &Connection,
+    id: &str,
+    outcome: &AgentOutcome,
+) -> Result<bool, AppError> {
+    info!(id = id, status = outcome.status.as_str(), "Recording agent outcome");
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let changes = conn
+        .execute(
+            "UPDATE tasks SET status = ?1, error = COALESCE(?2, error), \
+             changes_data = COALESCE(?3, changes_data), pr_url = COALESCE(?4, pr_url), \
+             updated_at = ?5 \
+             WHERE id = ?6 AND status <> ?7",
+            rusqlite::params![
+                outcome.status.as_str(),
+                outcome.error,
+                outcome.changes_data,
+                outcome.pr_url,
+                now,
+                id,
+                TaskStatus::Canceled.as_str(),
+            ],
+        )
+        .map_err(AppError::Database)?;
+    Ok(changes > 0)
+}
+
 /// Deletes a task by its ID.
 ///
 /// Returns `AppError::NotFound` if 0 rows were affected (task didn't exist).
@@ -1043,5 +1088,89 @@ mod tests {
         };
         let task = update_task(&conn, &task.id, &update).unwrap();
         assert_eq!(task.agent_effort.as_deref(), Some("xhigh"));
+    }
+
+    fn task_with_status(conn: &Connection, status: TaskStatus, error: Option<&str>) -> Task {
+        let input = CreateTaskServiceInput {
+            repository_id: Some("repo-1".to_string()),
+            user_input: Some("Do something".to_string()),
+            ..Default::default()
+        };
+        let task = create_task(conn, &input).unwrap();
+        let update = UpdateTaskInput {
+            status: Some(status),
+            error: error.map(|e| Some(e.to_string())),
+            ..Default::default()
+        };
+        update_task(conn, &task.id, &update).unwrap()
+    }
+
+    fn outcome(status: TaskStatus) -> AgentOutcome {
+        AgentOutcome {
+            status,
+            error: None,
+            changes_data: None,
+            pr_url: None,
+        }
+    }
+
+    #[test]
+    fn test_agent_outcome_does_not_overwrite_cancel() {
+        let conn = setup_db();
+        let task = task_with_status(&conn, TaskStatus::Canceled, Some("Task canceled by user"));
+
+        let failed = AgentOutcome {
+            error: Some("Agent was cancelled".to_string()),
+            changes_data: Some("{\"files\":[]}".to_string()),
+            ..outcome(TaskStatus::Failed)
+        };
+        assert!(!record_agent_outcome(&conn, &task.id, &failed).unwrap());
+        assert!(!record_agent_outcome(&conn, &task.id, &outcome(TaskStatus::AwaitingReview)).unwrap());
+
+        let after = get_task_by_id(&conn, &task.id).unwrap();
+        assert_eq!(after.status, TaskStatus::Canceled);
+        assert_eq!(after.error.as_deref(), Some("Task canceled by user"));
+        assert_eq!(after.changes_data, None);
+    }
+
+    #[test]
+    fn test_agent_outcome_failure_updates_running_task() {
+        let conn = setup_db();
+        let task = task_with_status(&conn, TaskStatus::Planning, None);
+
+        let failed = AgentOutcome {
+            error: Some("CLI process exited with code 1".to_string()),
+            ..outcome(TaskStatus::Failed)
+        };
+        assert!(record_agent_outcome(&conn, &task.id, &failed).unwrap());
+
+        let after = get_task_by_id(&conn, &task.id).unwrap();
+        assert_eq!(after.status, TaskStatus::Failed);
+        assert_eq!(after.error.as_deref(), Some("CLI process exited with code 1"));
+    }
+
+    #[test]
+    fn test_agent_outcome_success_leaves_unset_fields_unchanged() {
+        let conn = setup_db();
+        let task = task_with_status(&conn, TaskStatus::Planning, Some("old error"));
+
+        let success = AgentOutcome {
+            changes_data: Some("{\"files\":[]}".to_string()),
+            ..outcome(TaskStatus::AwaitingReview)
+        };
+        assert!(record_agent_outcome(&conn, &task.id, &success).unwrap());
+
+        let after = get_task_by_id(&conn, &task.id).unwrap();
+        assert_eq!(after.status, TaskStatus::AwaitingReview);
+        assert_eq!(after.changes_data.as_deref(), Some("{\"files\":[]}"));
+        // Same as update_task: fields that are None are not touched.
+        assert_eq!(after.error.as_deref(), Some("old error"));
+        assert_eq!(after.pr_url, None);
+    }
+
+    #[test]
+    fn test_agent_outcome_missing_task_updates_nothing() {
+        let conn = setup_db();
+        assert!(!record_agent_outcome(&conn, "nonexistent", &outcome(TaskStatus::Failed)).unwrap());
     }
 }

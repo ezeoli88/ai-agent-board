@@ -87,6 +87,20 @@ describe('CancelSpecButton', () => {
     expect(api.cancelCalls).toBe(0)
   })
 
+  it('styles the confirm button with the destructive variant, not the primary gradient', async () => {
+    mockSpecApi('generating')
+    const user = userEvent.setup()
+    renderWithProviders(<CancelSpecButton specId="spec-1" />)
+
+    const dialog = await openConfirmDialog(user)
+    const confirm = within(dialog).getByRole('button', { name: /stop agent/i })
+
+    expect(confirm).toHaveAttribute('data-variant', 'destructive')
+    expect(confirm).toHaveClass('bg-destructive')
+    // .bg-gradient-primary is unlayered CSS, so it would paint over bg-destructive.
+    expect(confirm).not.toHaveClass('bg-gradient-primary')
+  })
+
   it('cancels the spec after confirmation and shows a success toast', async () => {
     const api = mockSpecApi('generating')
     const user = userEvent.setup()
