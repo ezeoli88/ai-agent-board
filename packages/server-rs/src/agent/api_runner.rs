@@ -160,13 +160,20 @@ impl APIAgentRunner {
             "content": self.options.prompt,
         }));
 
-        // Effort is sent only when the model accepts it; otherwise the provider default applies.
+        // A level the model accepts is sent as is; otherwise the model's default is
+        // sent (see `minimax_effort_levels`), or nothing for models without effort.
         let requested_effort = self.options.effort.clone();
         let applied_effort = resolve_minimax_effort(&model, requested_effort.as_deref());
-        let effort_label = match (applied_effort, minimax_effort_levels(&model).1) {
-            (Some(level), _) => level.to_string(),
-            (None, Some(default)) => format!("default ({default})"),
-            (None, None) => "default".to_string(),
+        let requested_supported = requested_effort.as_deref().is_some_and(|requested| {
+            minimax_effort_levels(&model)
+                .0
+                .iter()
+                .any(|level| level.eq_ignore_ascii_case(requested.trim()))
+        });
+        let effort_label = match applied_effort {
+            Some(level) if requested_supported => level.to_string(),
+            Some(level) => format!("default ({level})"),
+            None => "default".to_string(),
         };
         sse.emit_log(
             task_id,
@@ -175,12 +182,15 @@ impl APIAgentRunner {
             None,
         )
         .await;
-        if let (Some(requested), None) = (requested_effort.as_deref(), applied_effort) {
+        if let Some(requested) = requested_effort.as_deref().filter(|_| !requested_supported) {
+            let fallback = applied_effort
+                .map(|level| format!("'{level}'"))
+                .unwrap_or_else(|| "the provider default".to_string());
             sse.emit_log(
                 task_id,
                 "warn",
                 &format!(
-                    "Reasoning effort '{requested}' is not supported by {model}; using the provider default"
+                    "Reasoning effort '{requested}' is not supported by {model}; using {fallback}"
                 ),
                 None,
             )

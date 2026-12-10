@@ -37,6 +37,11 @@ pub const MINIMAX_FALLBACK_MODELS: &[(&str, &str)] = &[
 /// All of them exist 1:1 in our effort vocabulary. `none` is rejected (HTTP 400).
 const MINIMAX_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
+/// `reasoning_effort` sent to M4 / M3.1-Flash when the task does not pick a level
+/// (or picks one the model does not accept). MiniMax itself defaults to `max`,
+/// the slowest and most expensive level, so we never leave the field out for them.
+const MINIMAX_DEFAULT_EFFORT: &str = "high";
+
 /// Recommended `max_completion_tokens` for every current text model (M4 max is
 /// 262144, M3.1-Flash / M3 max is 524288). Thinking tokens count against it.
 const DEFAULT_MAX_COMPLETION_TOKENS: u32 = 131_072;
@@ -61,32 +66,40 @@ pub fn minimax_display_name(id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// Reasoning effort levels a MiniMax model accepts (low → high) and the level the
-/// provider uses when `reasoning_effort` is omitted.
+/// Reasoning effort levels a MiniMax model accepts (low → high) and the level we
+/// send when the task does not choose one.
 ///
-/// MiniMax-M4 and MiniMax-M3.1-Flash accept `low|medium|high|xhigh|max` and default
-/// to `max`. MiniMax-M3 ignores `reasoning_effort`, and unknown models are not
-/// assumed to support it, so both return an empty list.
+/// MiniMax-M4 and MiniMax-M3.1-Flash accept `low|medium|high|xhigh|max`; we default
+/// them to [`MINIMAX_DEFAULT_EFFORT`] instead of MiniMax's own `max`. MiniMax-M3
+/// ignores `reasoning_effort`, and unknown models are not assumed to support it,
+/// so both return an empty list and no default.
 pub fn minimax_effort_levels(model_id: &str) -> (Vec<&'static str>, Option<&'static str>) {
     let tunable = ["MiniMax-M4", "MiniMax-M3.1-Flash"]
         .iter()
         .any(|m| m.eq_ignore_ascii_case(model_id));
     if tunable {
-        (MINIMAX_EFFORT_LEVELS.to_vec(), Some("max"))
+        (MINIMAX_EFFORT_LEVELS.to_vec(), Some(MINIMAX_DEFAULT_EFFORT))
     } else {
         (Vec::new(), None)
     }
 }
 
-/// Maps a requested effort to the value sent as `reasoning_effort`, or `None` when
-/// the model does not accept it (the field is then omitted and the provider
-/// default applies).
+/// Maps a requested effort to the value sent as `reasoning_effort`.
+///
+/// A level the model accepts is sent as is. No level, or one the model does not
+/// accept, falls back to the model's default (see [`minimax_effort_levels`]).
+/// Returns `None` only for models without effort support: the field is then
+/// omitted.
 pub fn resolve_minimax_effort(model_id: &str, effort: Option<&str>) -> Option<&'static str> {
-    let requested = effort?.trim();
-    minimax_effort_levels(model_id)
-        .0
-        .into_iter()
-        .find(|level| level.eq_ignore_ascii_case(requested))
+    let (levels, default) = minimax_effort_levels(model_id);
+    effort
+        .map(str::trim)
+        .and_then(|requested| {
+            levels
+                .into_iter()
+                .find(|level| level.eq_ignore_ascii_case(requested))
+        })
+        .or(default)
 }
 
 /// Lists the MiniMax text models available to `api_key` via `GET /v1/models`
@@ -206,7 +219,8 @@ fn parse_models_list(json: &Value) -> Vec<String> {
 /// - `max_completion_tokens` replaces the deprecated `max_tokens`.
 /// - `reasoning_split: true` keeps thinking in `reasoning_content` instead of
 ///   `<think>` tags in `content` (replaces the old `X-Reasoning-Split` header).
-/// - `reasoning_effort` is sent only when the model accepts the requested level.
+/// - `reasoning_effort` is the requested level if the model accepts it, else the
+///   model's default; it is left out only for models without effort support.
 fn build_chat_body(
     model: &str,
     messages: &[Value],
@@ -305,7 +319,7 @@ impl MiniMaxClient {
     ///
     /// Content chunks are emitted as chat_message events. Tool call deltas
     /// are accumulated internally and returned in the final result.
-    /// `effort` is sent as `reasoning_effort` only if `model` accepts it.
+    /// `effort` is resolved with [`resolve_minimax_effort`] before it is sent.
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat(
         &self,
@@ -801,8 +815,9 @@ mod tests {
     #[test]
     fn effort_levels_per_model() {
         let full = vec!["low", "medium", "high", "xhigh", "max"];
-        assert_eq!(minimax_effort_levels("MiniMax-M4"), (full.clone(), Some("max")));
-        assert_eq!(minimax_effort_levels("MiniMax-M3.1-Flash"), (full, Some("max")));
+        // Our default is `high`, not MiniMax's own `max`.
+        assert_eq!(minimax_effort_levels("MiniMax-M4"), (full.clone(), Some("high")));
+        assert_eq!(minimax_effort_levels("MiniMax-M3.1-Flash"), (full, Some("high")));
         // M3 ignores reasoning_effort; unknown models are not assumed to support it.
         assert_eq!(minimax_effort_levels("MiniMax-M3"), (vec![], None));
         assert_eq!(minimax_effort_levels("MiniMax-M2.5"), (vec![], None));
@@ -810,17 +825,21 @@ mod tests {
     }
 
     #[test]
-    fn resolve_effort_only_maps_supported_values() {
-        assert_eq!(resolve_minimax_effort("MiniMax-M4", Some("high")), Some("high"));
+    fn resolve_effort_maps_supported_values_and_falls_back_to_high() {
+        assert_eq!(resolve_minimax_effort("MiniMax-M4", Some("max")), Some("max"));
         assert_eq!(resolve_minimax_effort("MiniMax-M4", Some(" XHigh ")), Some("xhigh"));
         assert_eq!(resolve_minimax_effort("MiniMax-M3.1-Flash", Some("low")), Some("low"));
-        // Our vocabulary values with no MiniMax equivalent.
-        assert_eq!(resolve_minimax_effort("MiniMax-M4", Some("minimal")), None);
-        assert_eq!(resolve_minimax_effort("MiniMax-M4", Some("ultra")), None);
-        assert_eq!(resolve_minimax_effort("MiniMax-M4", Some("none")), None);
-        // Model that ignores the field.
+        // No level chosen ("Default"): high, never MiniMax's own max.
+        assert_eq!(resolve_minimax_effort("MiniMax-M4", None), Some("high"));
+        assert_eq!(resolve_minimax_effort("MiniMax-M3.1-Flash", None), Some("high"));
+        // Our vocabulary values with no MiniMax equivalent also fall back to high.
+        assert_eq!(resolve_minimax_effort("MiniMax-M4", Some("minimal")), Some("high"));
+        assert_eq!(resolve_minimax_effort("MiniMax-M4", Some("ultra")), Some("high"));
+        assert_eq!(resolve_minimax_effort("MiniMax-M4", Some("none")), Some("high"));
+        // Models that ignore the field get nothing.
         assert_eq!(resolve_minimax_effort("MiniMax-M3", Some("high")), None);
-        assert_eq!(resolve_minimax_effort("MiniMax-M4", None), None);
+        assert_eq!(resolve_minimax_effort("MiniMax-M3", None), None);
+        assert_eq!(resolve_minimax_effort("something-else", None), None);
     }
 
     // ── /v1/models parsing ──
@@ -926,7 +945,8 @@ mod tests {
         assert_eq!(body["stream_options"]["include_usage"], true);
         assert_eq!(body["max_completion_tokens"], 131_072);
         assert_eq!(body["reasoning_split"], true);
-        assert!(body.get("reasoning_effort").is_none());
+        // Never left out for M4: MiniMax would default to max.
+        assert_eq!(body["reasoning_effort"], "high");
         assert!(body.get("temperature").is_none());
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("tools").is_none());
@@ -943,11 +963,11 @@ mod tests {
     }
 
     #[test]
-    fn chat_body_omits_unsupported_effort() {
+    fn chat_body_handles_unsupported_effort() {
         let m3 = build_chat_body("MiniMax-M3", &msgs(), None, Some("high"), true, 131_072);
         assert!(m3.get("reasoning_effort").is_none());
         let ultra = build_chat_body("MiniMax-M4", &msgs(), None, Some("ultra"), true, 131_072);
-        assert!(ultra.get("reasoning_effort").is_none());
+        assert_eq!(ultra["reasoning_effort"], "high");
         let empty_tools: Vec<Value> = vec![];
         let no_tools = build_chat_body("MiniMax-M4", &msgs(), Some(&empty_tools), None, true, 1);
         assert!(no_tools.get("tools").is_none());
