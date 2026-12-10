@@ -18,6 +18,7 @@ use tracing::{info, warn};
 use crate::error::AppError;
 use crate::models::task::TaskStatus;
 use crate::services::task_service::{self, CreateTaskServiceInput};
+use crate::utils::agent_validation;
 use crate::AppState;
 
 // ============================================================================
@@ -105,7 +106,12 @@ pub fn tool_definitions() -> Value {
                         },
                         "agent_model": {
                             "type": "string",
-                            "description": "CLI agent model override"
+                            "description": "CLI agent model override (letters, digits and . _ : / [ ] -, max 128 chars). Omit to use the agent's default model."
+                        },
+                        "agent_effort": {
+                            "type": ["string", "null"],
+                            "enum": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", null],
+                            "description": "Reasoning effort override. Omit or null to use the agent's default. Values the selected model doesn't support are dropped (with a log warning) when the agent starts."
                         }
                     },
                     "required": ["repository_id", "user_input"]
@@ -180,7 +186,12 @@ pub fn tool_definitions() -> Value {
                         },
                         "agent_model": {
                             "type": "string",
-                            "description": "Agent model override"
+                            "description": "Agent model override (letters, digits and . _ : / [ ] -, max 128 chars)"
+                        },
+                        "agent_effort": {
+                            "type": ["string", "null"],
+                            "enum": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", null],
+                            "description": "Reasoning effort override. Pass null to reset to the agent's default; omit to leave unchanged."
                         }
                     },
                     "required": ["task_id"]
@@ -441,6 +452,19 @@ fn tool_app_error(context: &str, err: AppError) -> Value {
     tool_error(&format!("{context}: {err}"))
 }
 
+/// Reads an optional, nullable string argument.
+///
+/// Returns `Ok(None)` when absent, `Ok(Some(None))` for an explicit `null`,
+/// `Ok(Some(Some(s)))` for a string, and `Err` for any other JSON type.
+fn parse_nullable_string_arg(args: &Value, key: &str) -> Result<Option<Option<String>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(format!("Invalid parameter {key}: expected a string or null")),
+    }
+}
+
 
 // ============================================================================
 // Repository tools
@@ -588,6 +612,17 @@ async fn handle_create_task(state: &AppState, args: Value) -> Value {
         return tool_error("Missing required parameters: repository_id, user_input");
     }
 
+    let agent_model = args["agent_model"].as_str().map(String::from);
+    let agent_effort = match parse_nullable_string_arg(&args, "agent_effort") {
+        Ok(v) => v.flatten(),
+        Err(msg) => return tool_error(&msg),
+    };
+    if let Err(e) =
+        agent_validation::validate_agent_config(agent_model.as_deref(), agent_effort.as_deref())
+    {
+        return tool_app_error("Error creating task", e);
+    }
+
     let input = CreateTaskServiceInput {
         repository_id,
         user_input,
@@ -604,7 +639,8 @@ async fn handle_create_task(state: &AppState, args: Value) -> Value {
             }),
         build_command: args["build_command"].as_str().map(String::from),
         agent_type: args["agent_type"].as_str().map(String::from),
-        agent_model: args["agent_model"].as_str().map(String::from),
+        agent_model,
+        agent_effort,
         spec_id: args["spec_id"].as_str().map(String::from),
     };
 
@@ -721,6 +757,17 @@ async fn handle_update_task(state: &AppState, args: Value) -> Value {
     }
     if let Some(model) = args["agent_model"].as_str() {
         update.agent_model = Some(Some(model.to_string()));
+    }
+    match parse_nullable_string_arg(&args, "agent_effort") {
+        Ok(Some(effort)) => update.agent_effort = Some(effort),
+        Ok(None) => {}
+        Err(msg) => return tool_error(&msg),
+    }
+    if let Err(e) = agent_validation::validate_agent_config(
+        update.agent_model.as_ref().and_then(|m| m.as_deref()),
+        update.agent_effort.as_ref().and_then(|e| e.as_deref()),
+    ) {
+        return tool_app_error("Error updating task", e);
     }
     if let Some(files) = args["context_files"].as_array() {
         let files_vec: Vec<String> = files

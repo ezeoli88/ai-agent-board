@@ -88,7 +88,7 @@ export function BoardView() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col flex-1 gap-6">
       <BoardHeader />
 
       <DndContext
@@ -97,7 +97,7 @@ export function BoardView() {
         onDragEnd={handleDragEnd}
       >
         {/* Board columns */}
-        <div className="flex gap-4 overflow-x-auto pb-4 -mx-4 px-4 md:-mx-6 md:px-6">
+        <div className="flex flex-1 gap-4 overflow-x-auto pb-4 -mx-4 px-4 md:-mx-6 md:px-6">
           {isLoading ? (
             // Loading skeleton
             BOARD_COLUMNS.map((col) => <BoardColumnSkeleton key={col.id} />)

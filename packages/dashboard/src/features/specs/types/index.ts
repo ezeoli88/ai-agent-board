@@ -17,3 +17,5 @@ export const SPEC_STATUS_COLORS: Record<SpecStatus, string> = {
   failed: 'bg-red-500/10 text-red-500',
   cancelled: 'bg-gray-500/10 text-gray-400',
 }
+
+export * from './board'

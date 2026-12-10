@@ -36,6 +36,7 @@ use crate::error::AppError;
 use crate::models::task::{CreateTaskInput, TaskStatus, UpdateTaskInput};
 use crate::services::git_service::GitService;
 use crate::services::{repo_service, task_service};
+use crate::utils::agent_validation;
 use crate::utils::{SSEEvent, SSEEventType};
 use crate::AppState;
 
@@ -120,6 +121,11 @@ async fn create_task(
         "POST /tasks"
     );
 
+    agent_validation::validate_agent_config(
+        input.agent_model.as_deref(),
+        input.agent_effort.as_deref(),
+    )?;
+
     let service_input: task_service::CreateTaskServiceInput = input.into();
 
     let task = state
@@ -177,6 +183,11 @@ async fn update_task(
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "PATCH /tasks/:id");
 
+    agent_validation::validate_agent_config(
+        input.agent_model.as_ref().and_then(|m| m.as_deref()),
+        input.agent_effort.as_ref().and_then(|e| e.as_deref()),
+    )?;
+
     let task_id = id.clone();
     let task = state
         .db
@@ -192,7 +203,9 @@ async fn update_task(
 
 /// DELETE /api/tasks/:id - Delete a task.
 ///
-/// Also cancels any running agent and reverts workspace changes.
+/// Also cancels any running agent and removes the task's own worktree.
+/// It never touches the repository's local checkout: that directory is the
+/// user's, and may hold uncommitted work that has nothing to do with the task.
 async fn delete_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -212,47 +225,17 @@ async fn delete_task(
         let _ = state.agent_service.cancel_agent(&id).await;
     }
 
-    // 3. Clean up workspace changes (fire-and-forget, don't block deletion)
-    if let Ok(ref task) = task {
+    // 3. Remove the task's worktree (fire-and-forget, don't block deletion).
+    //    Tasks always run in their own worktree (see `setup_worktree`), so there
+    //    is nothing of the task's to revert in the local checkout. Never run
+    //    `checkout -- .` or `clean` there: it would destroy the user's own
+    //    uncommitted work. Same behaviour as the MCP `delete_task` tool.
+    if task.is_ok() {
         let git_service = Arc::clone(&state.git_service);
         let task_id = id.clone();
-        let repo_id = task.repository_id.clone();
-        let db = state.db.clone();
         tokio::spawn(async move {
-            // Try worktree cleanup first
-            if let Ok(exists) = git_service.worktree_exists(&task_id).await {
-                if exists {
-                    let _ = git_service.cleanup_worktree(&task_id, true).await;
-                    return;
-                }
-            }
-
-            // No worktree — revert changes in the local repo
-            if let Some(repo_id) = repo_id {
-                let workspace = db
-                    .call(move |conn| repo_service::get_repository_by_id(conn, &repo_id))
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|r| repo_service::get_repo_local_path(&r));
-
-                if let Some(workspace_path) = workspace {
-                    // Discard uncommitted changes
-                    let _ = GitService::exec_git(
-                        &["checkout", "--", "."],
-                        &workspace_path,
-                        None,
-                    )
-                    .await;
-                    // Remove untracked files
-                    let _ = GitService::exec_git(
-                        &["clean", "-fd"],
-                        &workspace_path,
-                        None,
-                    )
-                    .await;
-                    info!(task_id = %task_id, "Workspace changes reverted");
-                }
+            if let Ok(true) = git_service.worktree_exists(&task_id).await {
+                let _ = git_service.cleanup_worktree(&task_id, true).await;
             }
         });
     }
@@ -2141,6 +2124,17 @@ pub async fn start_agent_for_task(
         .and_then(|s| s.parse::<AgentType>().ok())
         .unwrap_or(AgentType::ClaudeCode);
 
+    // Validate (hard error) and drop stale model/effort values the detected
+    // agent no longer offers (with a warning in the task log).
+    let (model, effort) = agent_validation::resolve_agent_config_for_run(
+        state,
+        task_id,
+        &agent_type,
+        task.agent_model.as_deref(),
+        task.agent_effort.as_deref(),
+    )
+    .await?;
+
     let env = std::collections::HashMap::new();
 
     let cwd_str = cwd.to_str().unwrap_or("");
@@ -2172,7 +2166,8 @@ pub async fn start_agent_for_task(
             entity_id: task_id.to_string(),
             agent_type,
             prompt,
-            model: task.agent_model.clone(),
+            model,
+            effort,
             cwd,
             api_key,
         })
@@ -2181,7 +2176,8 @@ pub async fn start_agent_for_task(
             entity_id: task_id.to_string(),
             agent_type,
             prompt,
-            model: task.agent_model.clone(),
+            model,
+            effort,
             cwd,
             env,
             plan_only: false,
@@ -2215,6 +2211,15 @@ pub async fn resume_agent_for_task(
         .and_then(|s| s.parse::<AgentType>().ok())
         .unwrap_or(AgentType::ClaudeCode);
 
+    let (model, effort) = agent_validation::resolve_agent_config_for_run(
+        state,
+        task_id,
+        &agent_type,
+        task.agent_model.as_deref(),
+        task.agent_effort.as_deref(),
+    )
+    .await?;
+
     let env = std::collections::HashMap::new();
 
     let cwd_str = cwd.to_str().unwrap_or("");
@@ -2244,7 +2249,8 @@ pub async fn resume_agent_for_task(
             entity_id: task_id.to_string(),
             agent_type,
             prompt,
-            model: task.agent_model.clone(),
+            model,
+            effort,
             cwd,
             api_key,
         })
@@ -2253,7 +2259,8 @@ pub async fn resume_agent_for_task(
             entity_id: task_id.to_string(),
             agent_type,
             prompt,
-            model: task.agent_model.clone(),
+            model,
+            effort,
             cwd,
             env,
             plan_only: false,

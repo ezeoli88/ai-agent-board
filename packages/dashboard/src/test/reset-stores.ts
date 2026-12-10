@@ -37,6 +37,7 @@ export function resetAllStores() {
     drawerTaskId: null,
     lastAgentType: null,
     lastAgentModel: null,
+    lastAgentEffort: null,
   });
 
   useLayoutStore.setState({

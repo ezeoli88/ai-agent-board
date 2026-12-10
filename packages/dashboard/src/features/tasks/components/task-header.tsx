@@ -81,7 +81,7 @@ export function TaskHeader({ task }: TaskHeaderProps) {
                 agentInfo?.colorClasses.text ?? 'text-muted-foreground'
               )}>
                 <Terminal className="size-3" />
-                {getAgentLabel(task.agent_type, task.agent_model)}
+                {getAgentLabel(task.agent_type, task.agent_model, task.agent_effort)}
               </span>
             )}
           </div>

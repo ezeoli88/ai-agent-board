@@ -18,6 +18,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::error::AppError;
+use crate::utils::agent_validation;
 use crate::AppState;
 
 // ============================================================================
@@ -53,6 +54,7 @@ fn table_column_whitelist() -> HashMap<&'static str, &'static [&'static str]> {
             "pr_number",
             "agent_type",
             "agent_model",
+            "agent_effort",
             "changes_data",
             "conflict_files",
             "spec_id",
@@ -442,6 +444,10 @@ fn insert_rows(
             .iter()
             .map(|col| {
                 let val = &row[*col];
+                if table == "tasks" && is_invalid_agent_config_value(col, val) {
+                    warn!(column = *col, table = table, "Dropping invalid agent config value on import");
+                    return Box::new(None::<String>) as Box<dyn rusqlite::types::ToSql>;
+                }
                 json_value_to_sql(val)
             })
             .collect();
@@ -466,6 +472,18 @@ fn insert_rows(
     }
 
     Ok(inserted)
+}
+
+/// Returns true if an imported `agent_model` / `agent_effort` value would fail
+/// validation (such values are stored as NULL = "Default" instead).
+fn is_invalid_agent_config_value(column: &str, value: &Value) -> bool {
+    match (column, value) {
+        ("agent_model" | "agent_effort", Value::Null) => false,
+        ("agent_model", Value::String(s)) => !agent_validation::is_valid_model_id(s),
+        ("agent_effort", Value::String(s)) => !agent_validation::is_valid_effort(s),
+        ("agent_model" | "agent_effort", _) => true,
+        _ => false,
+    }
 }
 
 /// Converts a serde_json::Value to a boxed ToSql for rusqlite.

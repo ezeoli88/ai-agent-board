@@ -32,10 +32,10 @@ export function MainLayout({ children }: MainLayoutProps) {
           id="main-content"
           tabIndex={-1}
           aria-label="Main content"
-          className={isSidebarCollapsed ? 'ml-16' : 'ml-[280px]'}
+          className={`flex flex-col flex-1 min-w-0 min-h-[calc(100vh-56px)] ${isSidebarCollapsed ? 'ml-16' : 'ml-[280px]'}`}
           style={{ transition: 'margin-left 0.2s ease' }}
         >
-          <div className="w-full py-6 px-4 md:px-6 lg:px-8">
+          <div className="flex flex-col flex-1 w-full py-6 px-4 md:px-6 lg:px-8">
             {children}
           </div>
         </main>

@@ -97,6 +97,9 @@ pub struct CLIRunnerOptions {
     pub prompt: String,
     /// Optional model override (e.g., "claude-opus-4-6").
     pub model: Option<String>,
+    /// Optional reasoning effort level (one of `utils::agent_validation::EFFORT_LEVELS`).
+    /// `None` means "Default": no effort flag is passed and the CLI uses its own config.
+    pub effort: Option<String>,
     /// Working directory for the spawned process.
     pub cwd: PathBuf,
     /// Additional environment variables to inject into the child process.
@@ -116,6 +119,9 @@ pub struct APIRunnerOptions {
     pub prompt: String,
     /// Optional model override (e.g., "MiniMax-M1").
     pub model: Option<String>,
+    /// Optional reasoning effort level (one of `utils::agent_validation::EFFORT_LEVELS`).
+    /// `None` means "Default": the runner uses the provider's default behavior.
+    pub effort: Option<String>,
     /// Working directory for tool execution.
     pub cwd: PathBuf,
     /// API key for the provider.

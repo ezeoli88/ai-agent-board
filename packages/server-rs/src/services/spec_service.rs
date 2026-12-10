@@ -16,7 +16,8 @@ use crate::models::spec::{CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
 
 const SPEC_COLUMNS: &str = "\
     id, repository_id, title, user_input, draft_spec, final_spec, \
-    agent_type, agent_model, status, task_id, created_at, updated_at, approved_at";
+    agent_type, agent_model, status, task_id, created_at, updated_at, approved_at, \
+    agent_effort";
 
 // ============================================================================
 // Helpers
@@ -27,7 +28,7 @@ const SPEC_COLUMNS: &str = "\
 /// Column order must match `SPEC_COLUMNS`:
 ///   0:id, 1:repository_id, 2:title, 3:user_input, 4:draft_spec, 5:final_spec,
 ///   6:agent_type, 7:agent_model, 8:status, 9:task_id, 10:created_at,
-///   11:updated_at, 12:approved_at
+///   11:updated_at, 12:approved_at, 13:agent_effort
 fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
     let status_str: String = row.get(8)?;
     let status: SpecStatus = status_str.parse().map_err(|e: String| {
@@ -47,6 +48,7 @@ fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
         final_spec: row.get(5)?,
         agent_type: row.get(6)?,
         agent_model: row.get(7)?,
+        agent_effort: row.get(13)?,
         status,
         task_id: row.get(9)?,
         created_at: row.get(10)?,
@@ -89,8 +91,8 @@ pub fn create_spec(
     conn.execute(
         "INSERT INTO specs (
             id, repository_id, title, user_input, agent_type, agent_model,
-            status, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            status, created_at, updated_at, agent_effort
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         rusqlite::params![
             id,
             input.repository_id,
@@ -101,6 +103,7 @@ pub fn create_spec(
             SpecStatus::Draft.as_str(),
             now,
             now,
+            input.agent_effort.as_deref(),
         ],
     )
     .map_err(AppError::Database)?;
@@ -240,6 +243,13 @@ pub fn update_spec(
     // agent_model: Option<Option<String>>
     if let Some(ref val) = input.agent_model {
         sets.push(format!("agent_model = ?{}", idx));
+        values.push(Box::new(val.clone()));
+        idx += 1;
+    }
+
+    // agent_effort: Option<Option<String>>
+    if let Some(ref val) = input.agent_effort {
+        sets.push(format!("agent_effort = ?{}", idx));
         values.push(Box::new(val.clone()));
         idx += 1;
     }
@@ -415,6 +425,7 @@ mod tests {
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 approved_at TEXT,
+                agent_effort TEXT,
                 FOREIGN KEY (repository_id) REFERENCES repositories(id),
                 FOREIGN KEY (task_id) REFERENCES tasks(id)
             );
@@ -434,6 +445,7 @@ mod tests {
             title: None,
             agent_type: Some("claude-code".to_string()),
             agent_model: None,
+            agent_effort: None,
         };
 
         let spec = create_spec(&conn, &input).unwrap();
@@ -454,6 +466,7 @@ mod tests {
             title: Some("Custom Title".to_string()),
             agent_type: None,
             agent_model: None,
+            agent_effort: None,
         };
 
         let spec = create_spec(&conn, &input).unwrap();
@@ -470,6 +483,7 @@ mod tests {
             title: None,
             agent_type: None,
             agent_model: None,
+            agent_effort: None,
         };
 
         let spec = create_spec(&conn, &input).unwrap();
@@ -486,6 +500,7 @@ mod tests {
             title: None,
             agent_type: None,
             agent_model: None,
+            agent_effort: None,
         };
 
         let created = create_spec(&conn, &input).unwrap();
@@ -511,6 +526,7 @@ mod tests {
                 title: None,
                 agent_type: None,
                 agent_model: None,
+                agent_effort: None,
             };
             create_spec(&conn, &input).unwrap();
         }
@@ -528,6 +544,7 @@ mod tests {
             title: None,
             agent_type: None,
             agent_model: None,
+            agent_effort: None,
         };
         create_spec(&conn, &input).unwrap();
 
@@ -547,6 +564,7 @@ mod tests {
             title: None,
             agent_type: None,
             agent_model: None,
+            agent_effort: None,
         };
         let spec = create_spec(&conn, &input).unwrap();
 
@@ -569,6 +587,7 @@ mod tests {
             title: None,
             agent_type: None,
             agent_model: None,
+            agent_effort: None,
         };
         let spec = create_spec(&conn, &input).unwrap();
 
@@ -581,6 +600,28 @@ mod tests {
             updated.draft_spec,
             Some("# Draft Spec\n\nDetails here".to_string())
         );
+    }
+
+    #[test]
+    fn test_agent_effort_create_update_roundtrip() {
+        let conn = setup_db();
+        let input = CreateSpecInput {
+            repository_id: "repo-1".to_string(),
+            user_input: "idea".to_string(),
+            title: None,
+            agent_type: Some("claude-code".to_string()),
+            agent_model: Some("opus".to_string()),
+            agent_effort: Some("max".to_string()),
+        };
+        let spec = create_spec(&conn, &input).unwrap();
+        assert_eq!(spec.agent_effort.as_deref(), Some("max"));
+
+        let update = UpdateSpecInput {
+            agent_effort: Some(None),
+            ..Default::default()
+        };
+        let updated = update_spec(&conn, &spec.id, &update).unwrap();
+        assert_eq!(updated.agent_effort, None);
     }
 
     #[test]
@@ -604,6 +645,7 @@ mod tests {
             title: None,
             agent_type: None,
             agent_model: None,
+            agent_effort: None,
         };
         let spec = create_spec(&conn, &input).unwrap();
 

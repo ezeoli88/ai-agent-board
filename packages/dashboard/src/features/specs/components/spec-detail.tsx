@@ -84,7 +84,8 @@ function SpecDetailContent({ spec }: SpecDetailContentProps) {
   const repoName = repo?.name ?? spec.repository_id
 
   // Determine edit permissions based on status
-  const isTerminal = spec.status === 'ready' || spec.status === 'failed' || spec.status === 'cancelled'
+  const isTerminal =
+    spec.status === 'failed' || spec.status === 'cancelled' || (spec.status === 'ready' && !!spec.task_id)
   const isGenerating = spec.status === 'generating'
   const isTitleEditable = !isTerminal && !isGenerating
   const isContentEditable = !isTerminal && !isGenerating

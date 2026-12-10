@@ -30,6 +30,7 @@ use crate::error::AppError;
 use crate::models::spec::{CreateSpecInput, SpecStatus, UpdateSpecInput};
 use crate::services::agent_service::RunnerOptions;
 use crate::services::{repo_service, spec_service, task_service};
+use crate::utils::agent_validation;
 use crate::utils::{SSEEvent, SSEEventType};
 use crate::AppState;
 
@@ -88,6 +89,11 @@ async fn create_spec(
         "POST /specs"
     );
 
+    agent_validation::validate_agent_config(
+        input.agent_model.as_deref(),
+        input.agent_effort.as_deref(),
+    )?;
+
     let spec = state
         .db
         .call(move |conn| spec_service::create_spec(conn, &input))
@@ -137,6 +143,11 @@ async fn update_spec(
     Json(input): Json<UpdateSpecInput>,
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "PATCH /specs/:id");
+
+    agent_validation::validate_agent_config(
+        input.agent_model.as_ref().and_then(|m| m.as_deref()),
+        input.agent_effort.as_ref().and_then(|e| e.as_deref()),
+    )?;
 
     let spec_id = id.clone();
     let spec = state
@@ -204,12 +215,34 @@ async fn refine_spec(
         .await?;
 
     // Validate status
-    if spec.status != SpecStatus::Draft && spec.status != SpecStatus::Generating {
+    if spec.status != SpecStatus::Draft
+        && spec.status != SpecStatus::Generating
+        && !(spec.status == SpecStatus::Ready && spec.task_id.is_none())
+    {
         return Err(AppError::Validation(format!(
-            "Cannot refine spec with status: {}. Valid statuses: draft, refining",
+            "Cannot refine spec with status: {}. Valid statuses: draft, generating, ready without task",
             spec.status
         )));
     }
+
+    // Parse agent type
+    let agent_type = spec
+        .agent_type
+        .as_deref()
+        .and_then(|s| s.parse::<AgentType>().ok())
+        .unwrap_or(AgentType::ClaudeCode);
+
+    // Validate (hard error) and drop stale model/effort values the detected
+    // agent no longer offers (with a warning in the spec log). Done before the
+    // status change so a validation error doesn't leave the spec "generating".
+    let (model, effort) = agent_validation::resolve_agent_config_for_run(
+        &state,
+        &id,
+        &agent_type,
+        spec.agent_model.as_deref(),
+        spec.agent_effort.as_deref(),
+    )
+    .await?;
 
     // Update status to refining
     let spec_id = id.clone();
@@ -275,13 +308,6 @@ async fn refine_spec(
         )
     };
 
-    // Parse agent type
-    let agent_type = spec
-        .agent_type
-        .as_deref()
-        .and_then(|s| s.parse::<AgentType>().ok())
-        .unwrap_or(AgentType::ClaudeCode);
-
     // Build runner options
     let runner_options = if agent_type.is_api_based() {
         // Fetch API key from secrets
@@ -302,7 +328,8 @@ async fn refine_spec(
             entity_id: id.clone(),
             agent_type,
             prompt,
-            model: spec.agent_model.clone(),
+            model,
+            effort,
             cwd: workspace_path.clone(),
             api_key,
         })
@@ -311,7 +338,8 @@ async fn refine_spec(
             entity_id: id.clone(),
             agent_type,
             prompt,
-            model: spec.agent_model.clone(),
+            model,
+            effort,
             cwd: workspace_path.clone(),
             env: std::collections::HashMap::new(),
             plan_only: true, // Spec agent is read-only
@@ -323,108 +351,6 @@ async fn refine_spec(
         .agent_service
         .start_agent(AgentEntityContext::Spec { spec_id: id.clone() }, runner_options)
         .await?;
-
-    // Spawn background task to handle agent completion
-    let state_clone = state.clone();
-    let id_clone = id.clone();
-    tokio::spawn(async move {
-        // Wait for the agent to finish by polling is_running
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            if !state_clone.agent_service.is_running(&id_clone).await {
-                break;
-            }
-        }
-
-        // Agent finished — extract spec from accumulated output
-        // The agent logs contain the output. Get them and look for SPEC_START/SPEC_END
-        let logs = state_clone.agent_service.get_logs(&id_clone).await;
-        let accumulated_output: String = logs
-            .iter()
-            .filter(|l| l.level == "assistant" || l.level == "info")
-            .map(|l| l.message.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let draft = extract_spec_from_output(&accumulated_output)
-            .or_else(|| {
-                // Fallback: use full output if delimiters not found
-                if !accumulated_output.trim().is_empty() {
-                    Some(accumulated_output.trim().to_string())
-                } else {
-                    None
-                }
-            });
-
-        if let Some(ref spec_text) = draft {
-            // Save draft_spec
-            let spec_id = id_clone.clone();
-            let spec_text_clone = spec_text.clone();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    spec_service::update_spec(
-                        conn,
-                        &spec_id,
-                        &UpdateSpecInput {
-                            draft_spec: Some(Some(spec_text_clone)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-
-            // Emit spec_ready event via SSE
-            state_clone
-                .sse_emitter
-                .emit(
-                    &id_clone,
-                    SSEEvent {
-                        event_type: SSEEventType::ChatMessage,
-                        data: json!({
-                            "id": uuid::Uuid::new_v4().to_string(),
-                            "role": "system",
-                            "content": "Spec draft is ready. Review it in the Spec tab.",
-                            "timestamp": chrono::Utc::now().to_rfc3339(),
-                        }),
-                    },
-                )
-                .await;
-
-            info!(spec_id = %id_clone, "Spec draft extracted and saved");
-        } else {
-            // No spec found in output — update status to failed
-            let spec_id = id_clone.clone();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    spec_service::update_spec(
-                        conn,
-                        &spec_id,
-                        &UpdateSpecInput {
-                            status: Some(SpecStatus::Failed),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-
-            state_clone
-                .sse_emitter
-                .emit_error(&id_clone, "Agent completed but no spec was produced")
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_status(&id_clone, "failed")
-                .await;
-
-            warn!(spec_id = %id_clone, "No spec extracted from agent output");
-        }
-
-        state_clone
-            .data_emitter
-            .emit_change("spec", "updated", Some(&id_clone));
-    });
 
     state
         .data_emitter
@@ -483,13 +409,30 @@ async fn send_feedback(
         .await?;
 
     // Don't allow resume for terminal statuses
-    let terminal = [SpecStatus::Ready, SpecStatus::Failed, SpecStatus::Cancelled];
-    if terminal.contains(&spec.status) {
+    let is_terminal = matches!(spec.status, SpecStatus::Failed | SpecStatus::Cancelled)
+        || (spec.status == SpecStatus::Ready && spec.task_id.is_some());
+    if is_terminal {
         return Err(AppError::Validation(format!(
             "Spec is in {} status. Cannot resume the agent.",
             spec.status
         )));
     }
+
+    // Parse agent type
+    let agent_type = spec
+        .agent_type
+        .as_deref()
+        .and_then(|s| s.parse::<AgentType>().ok())
+        .unwrap_or(AgentType::ClaudeCode);
+
+    let (model, effort) = agent_validation::resolve_agent_config_for_run(
+        &state,
+        &id,
+        &agent_type,
+        spec.agent_model.as_deref(),
+        spec.agent_effort.as_deref(),
+    )
+    .await?;
 
     // Store user message
     state.sse_emitter.store_event(&id, user_chat_event).await;
@@ -545,13 +488,6 @@ async fn send_feedback(
         Some(&cwd_str),
     );
 
-    // Parse agent type
-    let agent_type = spec
-        .agent_type
-        .as_deref()
-        .and_then(|s| s.parse::<AgentType>().ok())
-        .unwrap_or(AgentType::ClaudeCode);
-
     let runner_options = if agent_type.is_api_based() {
         let api_key = state
             .db
@@ -567,7 +503,8 @@ async fn send_feedback(
             entity_id: id.clone(),
             agent_type,
             prompt,
-            model: spec.agent_model.clone(),
+            model,
+            effort,
             cwd: workspace_path.clone(),
             api_key,
         })
@@ -576,7 +513,8 @@ async fn send_feedback(
             entity_id: id.clone(),
             agent_type,
             prompt,
-            model: spec.agent_model.clone(),
+            model,
+            effort,
             cwd: workspace_path.clone(),
             env: std::collections::HashMap::new(),
             plan_only: true,
@@ -587,72 +525,6 @@ async fn send_feedback(
         .agent_service
         .start_agent(AgentEntityContext::Spec { spec_id: id.clone() }, runner_options)
         .await?;
-
-    // Spawn background task to handle agent completion (same pattern as refine)
-    let state_clone = state.clone();
-    let id_clone = id.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            if !state_clone.agent_service.is_running(&id_clone).await {
-                break;
-            }
-        }
-
-        let logs = state_clone.agent_service.get_logs(&id_clone).await;
-        let accumulated_output: String = logs
-            .iter()
-            .filter(|l| l.level == "assistant" || l.level == "info")
-            .map(|l| l.message.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let draft = extract_spec_from_output(&accumulated_output).or_else(|| {
-            if !accumulated_output.trim().is_empty() {
-                Some(accumulated_output.trim().to_string())
-            } else {
-                None
-            }
-        });
-
-        if let Some(ref spec_text) = draft {
-            let spec_id = id_clone.clone();
-            let spec_text_clone = spec_text.clone();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    spec_service::update_spec(
-                        conn,
-                        &spec_id,
-                        &UpdateSpecInput {
-                            draft_spec: Some(Some(spec_text_clone)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-
-            state_clone
-                .sse_emitter
-                .emit(
-                    &id_clone,
-                    SSEEvent {
-                        event_type: SSEEventType::ChatMessage,
-                        data: json!({
-                            "id": uuid::Uuid::new_v4().to_string(),
-                            "role": "system",
-                            "content": "Updated spec draft is ready. Review it in the Spec tab.",
-                            "timestamp": chrono::Utc::now().to_rfc3339(),
-                        }),
-                    },
-                )
-                .await;
-        }
-
-        state_clone
-            .data_emitter
-            .emit_change("spec", "updated", Some(&id_clone));
-    });
 
     state
         .data_emitter
@@ -735,6 +607,8 @@ async fn approve_spec(
         description: Some(spec_content),
         agent_type: spec.agent_type.clone(),
         agent_model: spec.agent_model.clone(),
+        agent_effort: spec.agent_effort.clone(),
+        spec_id: Some(spec.id.clone()),
         ..Default::default()
     };
 
@@ -745,7 +619,7 @@ async fn approve_spec(
 
     // Approve the task immediately (skip PM agent phase)
     let task_id = task.id.clone();
-    state
+    let approved_task = state
         .db
         .call(move |conn| {
             task_service::update_task(
@@ -789,9 +663,9 @@ async fn approve_spec(
     Ok(Json(json!({
         "status": "ready",
         "task": {
-            "id": task.id,
-            "title": task.title,
-            "status": "ready",
+            "id": approved_task.id,
+            "title": approved_task.title,
+            "status": approved_task.status.as_str(),
         }
     })))
 }
@@ -944,22 +818,6 @@ async fn spec_logs_stream(
 // Helpers
 // ============================================================================
 
-/// Extracts a spec from the agent output using SPEC_START/SPEC_END delimiters.
-fn extract_spec_from_output(output: &str) -> Option<String> {
-    let start_marker = "---SPEC_START---";
-    let end_marker = "---SPEC_END---";
-    if let Some(start_idx) = output.find(start_marker) {
-        let content_start = start_idx + start_marker.len();
-        if let Some(end_idx) = output[content_start..].find(end_marker) {
-            let spec = output[content_start..content_start + end_idx].trim();
-            if !spec.is_empty() {
-                return Some(spec.to_string());
-            }
-        }
-    }
-    None
-}
-
 /// Builds a repository context string from a Repository model.
 ///
 /// This mirrors the `build_repo_context` section in tasks.rs `resolve_workspace`.
@@ -994,35 +852,3 @@ fn build_repo_context(repo: &crate::models::repository::Repository) -> Option<St
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_extract_spec_from_output_with_delimiters() {
-        let output = "Some preamble text\n---SPEC_START---\n# My Spec\n\nDetails here\n---SPEC_END---\nSome trailing text";
-        let result = extract_spec_from_output(output);
-        assert_eq!(result, Some("# My Spec\n\nDetails here".to_string()));
-    }
-
-    #[test]
-    fn test_extract_spec_from_output_no_delimiters() {
-        let output = "Just some regular output without markers";
-        let result = extract_spec_from_output(output);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_extract_spec_from_output_empty_between_markers() {
-        let output = "---SPEC_START---\n\n---SPEC_END---";
-        let result = extract_spec_from_output(output);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_extract_spec_from_output_only_start_marker() {
-        let output = "---SPEC_START---\nContent but no end marker";
-        let result = extract_spec_from_output(output);
-        assert_eq!(result, None);
-    }
-}

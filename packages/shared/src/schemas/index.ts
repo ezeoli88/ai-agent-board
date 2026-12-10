@@ -184,10 +184,13 @@ export {
 export {
   AgentTypeSchema,
   AGENT_TYPES,
+  AGENT_EFFORTS,
+  AgentEffortSchema,
   AgentModelSchema,
   DetectedAgentSchema,
   DetectedAgentsResponseSchema,
   type AgentType,
+  type AgentEffort,
   type AgentModel,
   type DetectedAgent,
   type DetectedAgentsResponse,

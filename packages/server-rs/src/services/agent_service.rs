@@ -425,7 +425,11 @@ async fn handle_spec_completion(
     match result {
         Ok(res) if res.success => {
             info!(spec_id = %spec_id, "Spec agent completed successfully");
-            let spec_content = res.summary.clone();
+            let spec_content = res
+                .summary
+                .as_deref()
+                .and_then(extract_spec_from_output)
+                .or_else(|| res.summary.clone());
 
             if let Some(ref db) = db {
                 if let Err(e) = spec_service::update_spec_status(
@@ -467,6 +471,21 @@ async fn handle_spec_completion(
             sse.emit_error(spec_id, &e.to_string()).await;
             sse.emit_status(spec_id, "failed").await;
         }
+    }
+}
+
+/// Extracts the markdown spec from the prompt-mandated delimiters.
+fn extract_spec_from_output(output: &str) -> Option<String> {
+    let start_marker = "---SPEC_START---";
+    let end_marker = "---SPEC_END---";
+    let start_idx = output.find(start_marker)?;
+    let content_start = start_idx + start_marker.len();
+    let end_idx = output[content_start..].find(end_marker)?;
+    let spec = output[content_start..content_start + end_idx].trim();
+    if spec.is_empty() {
+        None
+    } else {
+        Some(spec.to_string())
     }
 }
 

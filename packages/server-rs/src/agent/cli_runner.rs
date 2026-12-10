@@ -117,10 +117,13 @@ fn detect_auth_error(agent_type: &str, stderr_lines: &[String]) -> Option<(Strin
 /// Builds the spawn command for a specific CLI agent type.
 ///
 /// Each agent type has its own command-line interface and flags.
+/// `model` and `effort` must already be validated
+/// (see `utils::agent_validation`); `None` means "don't pass the flag".
 pub fn build_cli_command(
     agent_type: &AgentType,
     prompt: &str,
     model: Option<&str>,
+    effort: Option<&str>,
     plan_only: bool,
 ) -> CLICommand {
     match agent_type {
@@ -142,6 +145,10 @@ pub fn build_cli_command(
             if let Some(m) = model {
                 args.push("--model".to_string());
                 args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push("--effort".to_string());
+                args.push(e.to_string());
             }
             CLICommand {
                 command: "claude".to_string(),
@@ -165,6 +172,12 @@ pub fn build_cli_command(
                 args.push("-m".to_string());
                 args.push(m.to_string());
             }
+            if let Some(e) = effort {
+                // `-c` values are parsed as TOML; a bare word falls back to a
+                // literal string, so no quoting is needed.
+                args.push("-c".to_string());
+                args.push(format!("model_reasoning_effort={e}"));
+            }
             args.push(prompt.to_string());
             CLICommand {
                 command: "codex".to_string(),
@@ -175,7 +188,9 @@ pub fn build_cli_command(
         }
 
         AgentType::Gemini => {
-            // Gemini: prompt via stdin, -p '.' as placeholder
+            // Gemini: prompt via stdin, -p '.' as placeholder.
+            // The Gemini CLI has no reasoning-effort flag: `effort` is ignored.
+            let _ = effort;
             let mut args = vec![
                 "-p".to_string(),
                 ".".to_string(),
@@ -209,6 +224,10 @@ pub fn build_cli_command(
             if let Some(m) = model {
                 args.push("--model".to_string());
                 args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push("--effort".to_string());
+                args.push(e.to_string());
             }
             CLICommand {
                 command: "copilot".to_string(),
@@ -343,10 +362,26 @@ impl CLIAgentRunner {
         &mut self,
         sse_emitter: &SSEEmitter,
     ) -> Result<AgentRunResult, AppError> {
+        // Defense in depth: model/effort end up inside shell command strings on
+        // Windows (PowerShell for Codex, cmd /C for Gemini/Copilot). Refuse to
+        // spawn anything if they don't pass validation.
+        if let Err(e) = crate::utils::agent_validation::validate_agent_config(
+            self.options.model.as_deref(),
+            self.options.effort.as_deref(),
+        ) {
+            error!(
+                task_id = %self.options.entity_id,
+                error = %e,
+                "Refusing to spawn CLI agent with invalid model/effort"
+            );
+            return Err(e);
+        }
+
         let cli_command = build_cli_command(
             &self.options.agent_type,
             &self.options.prompt,
             self.options.model.as_deref(),
+            self.options.effort.as_deref(),
             self.options.plan_only,
         );
 
@@ -398,12 +433,17 @@ impl CLIAgentRunner {
 
                 let escaped_path = prompt_path.to_string_lossy().replace('\'', "''");
 
-                // Build inner command: pipe prompt via stdin to codex
+                // Build inner command: pipe prompt via stdin to codex.
+                // Values are validated, but still escape `'` -> `''` so they
+                // can never break out of the PowerShell single-quoted strings.
                 let model_arg = self.options.model.as_ref()
-                    .map(|m| format!("-m '{}' ", m))
+                    .map(|m| format!("-m '{}' ", m.replace('\'', "''")))
+                    .unwrap_or_default();
+                let effort_arg = self.options.effort.as_ref()
+                    .map(|e| format!("-c 'model_reasoning_effort={}' ", e.replace('\'', "''")))
                     .unwrap_or_default();
                 let inner_cmd = format!(
-                    "$p | & codex exec --json --sandbox danger-full-access {model_arg}-"
+                    "$p | & codex exec --json --sandbox danger-full-access {model_arg}{effort_arg}-"
                 );
                 let ps_command = format!(
                     "$p = [IO.File]::ReadAllText('{}'); {}; exit $LASTEXITCODE",
@@ -779,8 +819,7 @@ impl CLIAgentRunner {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
                     if parsed.get("type").and_then(|t| t.as_str()) == Some("result") {
                         if let Some(result) = parsed.get("result").and_then(|r| r.as_str()) {
-                            let len = result.len().min(2000);
-                            return result[..len].to_string();
+                            return result.to_string();
                         }
                     }
                 }
@@ -813,3 +852,78 @@ impl CLIAgentRunner {
 // Suppress the unused SILENCE_TIMEOUT warning -- it documents the design intent
 // and will be used when we add the silence-warning feature.
 const _: Duration = SILENCE_TIMEOUT;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args_of(agent: AgentType, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
+        build_cli_command(&agent, "do it", model, effort, false).args
+    }
+
+    /// Returns the value following `flag` in `args`, if present.
+    fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+    }
+
+    #[test]
+    fn claude_code_effort_flag() {
+        let args = args_of(AgentType::ClaudeCode, Some("opus[1m]"), Some("high"));
+        assert_eq!(flag_value(&args, "--model"), Some("opus[1m]"));
+        assert_eq!(flag_value(&args, "--effort"), Some("high"));
+
+        let args = args_of(AgentType::ClaudeCode, Some("opus"), None);
+        assert!(!args.iter().any(|a| a == "--effort"));
+        assert_eq!(flag_value(&args, "--model"), Some("opus"));
+
+        let args = args_of(AgentType::ClaudeCode, None, None);
+        assert!(!args.iter().any(|a| a == "--effort" || a == "--model"));
+    }
+
+    #[test]
+    fn codex_effort_config_override() {
+        let cmd = build_cli_command(&AgentType::Codex, "do it", Some("gpt-5.2-codex"), Some("xhigh"), false);
+        assert_eq!(cmd.command, "codex");
+        assert_eq!(flag_value(&cmd.args, "-m"), Some("gpt-5.2-codex"));
+        assert_eq!(flag_value(&cmd.args, "-c"), Some("model_reasoning_effort=xhigh"));
+        // Prompt stays the last positional argument.
+        assert_eq!(cmd.args.last().map(String::as_str), Some("do it"));
+
+        let args = args_of(AgentType::Codex, None, None);
+        assert!(!args.iter().any(|a| a == "-c" || a == "-m"));
+        assert!(!args.iter().any(|a| a.starts_with("model_reasoning_effort")));
+    }
+
+    #[test]
+    fn copilot_effort_flag() {
+        let args = args_of(AgentType::Copilot, Some("gpt-5"), Some("low"));
+        assert_eq!(flag_value(&args, "--model"), Some("gpt-5"));
+        assert_eq!(flag_value(&args, "--effort"), Some("low"));
+
+        let args = args_of(AgentType::Copilot, Some("gpt-5"), None);
+        assert!(!args.iter().any(|a| a == "--effort"));
+    }
+
+    #[test]
+    fn gemini_ignores_effort() {
+        let with = args_of(AgentType::Gemini, Some("gemini-2.5-pro"), Some("high"));
+        let without = args_of(AgentType::Gemini, Some("gemini-2.5-pro"), None);
+        assert_eq!(with, without);
+        assert!(!with.iter().any(|a| a.contains("effort") || a == "high"));
+        assert_eq!(flag_value(&with, "--model"), Some("gemini-2.5-pro"));
+    }
+
+    #[test]
+    fn effort_does_not_leak_across_agents() {
+        // Each agent arm is self-contained: only its own flag format appears.
+        let claude = args_of(AgentType::ClaudeCode, None, Some("max"));
+        assert!(!claude.iter().any(|a| a == "-c"));
+        let codex = args_of(AgentType::Codex, None, Some("high"));
+        assert!(!codex.iter().any(|a| a == "--effort"));
+        let copilot = args_of(AgentType::Copilot, None, Some("high"));
+        assert!(!copilot.iter().any(|a| a == "-c"));
+    }
+}

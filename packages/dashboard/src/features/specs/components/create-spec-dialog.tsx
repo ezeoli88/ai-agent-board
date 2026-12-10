@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { FileText, Loader2, Sparkles } from 'lucide-react'
 import {
   Dialog,
@@ -12,13 +12,6 @@ import {
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { toast } from 'sonner'
 import type { CreateSpecInput } from '../types'
 import { useSpecUIStore } from '../stores/spec-ui-store'
@@ -27,7 +20,9 @@ import { useRefineSpec } from '../hooks/use-spec-actions'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
 import { useDetectedAgents } from '@/features/setup/hooks/use-detected-agents'
 import { useSettings } from '@/features/setup/hooks/use-settings'
-import { getAgentDisplayInfo } from '@/features/tasks/utils/agent-display'
+import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
+import { useAgentSelection } from '@/features/tasks/hooks/use-agent-selection'
+import { AgentConfigFields } from '@/features/tasks/components/agent-config-fields'
 
 export function CreateSpecDialog() {
   const { isCreateModalOpen, closeCreateModal, openDrawer } = useSpecUIStore()
@@ -38,29 +33,21 @@ export function CreateSpecDialog() {
   const { data: settings } = useSettings()
 
   const [userInput, setUserInput] = useState('')
-  const [agentType, setAgentType] = useState<string>('')
-  const [agentModel, setAgentModel] = useState<string>('')
 
-  // Agent derived values
-  const installedAgents = (agents ?? []).filter((a) => a.installed)
-  const selectedAgentData = installedAgents.find((a) => a.id === agentType)
-  const selectedAgentModels = selectedAgentData?.models ?? []
+  // Last agent choice is shared with the New Task dialog (task UI store), so
+  // both creation flows start from the same agent / model / effort.
+  const lastAgentType = useTaskUIStore((state) => state.lastAgentType)
+  const lastAgentModel = useTaskUIStore((state) => state.lastAgentModel)
+  const lastAgentEffort = useTaskUIStore((state) => state.lastAgentEffort)
+  const setLastAgent = useTaskUIStore((state) => state.setLastAgent)
 
-  // Auto-select first installed agent if none selected
-  useEffect(() => {
-    if (!agentType && installedAgents.length > 0) {
-      const defaultId = settings?.default_agent_type ?? installedAgents[0]?.id
-      const agent = installedAgents.find((a) => a.id === defaultId) ?? installedAgents[0]
-      if (agent) setAgentType(agent.id)
-    }
-  }, [agentType, installedAgents, settings?.default_agent_type])
-
-  // Auto-select first model when agent changes and current model is not valid
-  useEffect(() => {
-    if (selectedAgentModels.length > 0 && !selectedAgentModels.find((m) => m.id === agentModel)) {
-      setAgentModel(selectedAgentModels[0].id)
-    }
-  }, [agentType, selectedAgentModels, agentModel])
+  // Stale remembered values self-heal (see useAgentSelection)
+  const agentSelection = useAgentSelection({
+    agents,
+    defaultAgentType: settings?.default_agent_type,
+    initial: { agentType: lastAgentType, agentModel: lastAgentModel, agentEffort: lastAgentEffort },
+  })
+  const { agentType, agentModel, agentEffort } = agentSelection
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -82,7 +69,13 @@ export function CreateSpecDialog() {
         title: userInput.trim().slice(0, 100),
         ...(agentType ? { agent_type: agentType as CreateSpecInput['agent_type'] } : {}),
         ...(agentModel ? { agent_model: agentModel } : {}),
+        // Sent explicitly (null = "Default") whenever an agent is chosen
+        ...(agentType ? { agent_effort: agentEffort } : {}),
       })
+
+      if (agentType) {
+        setLastAgent(agentType, agentModel || null, agentEffort)
+      }
 
       toast.success('Spec created', {
         description: 'The agent will now explore the codebase and generate a spec.',
@@ -154,62 +147,8 @@ export function CreateSpecDialog() {
             </p>
           </div>
 
-          {/* Agent & Model */}
-          {installedAgents.length > 0 && (
-            <div className="flex gap-3">
-              <div className="flex-1 space-y-1.5">
-                <Label htmlFor="spec-agent-select" className="text-sm">
-                  Agent
-                </Label>
-                <Select
-                  value={agentType}
-                  onValueChange={(val) => {
-                    setAgentType(val)
-                    setAgentModel('')
-                  }}
-                  disabled={isSubmitting}
-                >
-                  <SelectTrigger id="spec-agent-select" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {installedAgents.map((agent) => {
-                      const info = getAgentDisplayInfo(agent.id)
-                      return (
-                        <SelectItem key={agent.id} value={agent.id}>
-                          {info?.icon} {info?.name ?? agent.name}
-                        </SelectItem>
-                      )
-                    })}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {selectedAgentModels.length > 0 && (
-                <div className="flex-1 space-y-1.5">
-                  <Label htmlFor="spec-model-select" className="text-sm">
-                    Model
-                  </Label>
-                  <Select
-                    value={agentModel}
-                    onValueChange={setAgentModel}
-                    disabled={isSubmitting}
-                  >
-                    <SelectTrigger id="spec-model-select" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {selectedAgentModels.map((model) => (
-                        <SelectItem key={model.id} value={model.id}>
-                          {model.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              )}
-            </div>
-          )}
+          {/* Agent, Model & Effort */}
+          <AgentConfigFields selection={agentSelection} idPrefix="spec-" disabled={isSubmitting} />
 
           {/* Actions */}
           <div className="flex justify-end gap-3">

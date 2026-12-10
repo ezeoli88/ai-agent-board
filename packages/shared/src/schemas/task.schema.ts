@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AgentTypeSchema } from './agent.schema.js';
+import { AgentEffortSchema, AgentTypeSchema } from './agent.schema.js';
 
 /**
  * Valid task statuses representing the lifecycle of a task in the two-agent system.
@@ -92,6 +92,7 @@ export const TaskSchema = z.object({
   // CLI Agent configuration (optional override per task)
   agent_type: AgentTypeSchema.nullable().optional(),
   agent_model: z.string().nullable().optional(),
+  agent_effort: AgentEffortSchema.nullable().optional(),  // null = provider default
 
   // Merge conflict data
   conflict_files: z.string().nullable().optional(),  // JSON array of conflicting file paths
@@ -131,6 +132,7 @@ export const CreateTaskSchema = z.object({
   build_command: z.string().optional(),
   agent_type: AgentTypeSchema.optional(),
   agent_model: z.string().optional(),
+  agent_effort: AgentEffortSchema.nullable().optional(),
 });
 
 /**
@@ -163,6 +165,7 @@ export const UpdateTaskSchema = z.object({
   repository_id: z.string().uuid().nullable().optional(),
   agent_type: AgentTypeSchema.nullable().optional(),
   agent_model: z.string().nullable().optional(),
+  agent_effort: AgentEffortSchema.nullable().optional(),
   changes_data: z.string().nullable().optional(),
   conflict_files: z.string().nullable().optional(),  // JSON array of conflicting file paths
 });

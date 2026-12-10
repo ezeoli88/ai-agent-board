@@ -56,6 +56,8 @@ pub struct Spec {
     pub final_spec: Option<String>,
     pub agent_type: Option<String>,
     pub agent_model: Option<String>,
+    /// Reasoning effort override for this spec (`None` = CLI default).
+    pub agent_effort: Option<String>,
     pub status: SpecStatus,
     pub task_id: Option<String>,
     pub created_at: String,
@@ -70,6 +72,8 @@ pub struct CreateSpecInput {
     pub title: Option<String>,
     pub agent_type: Option<String>,
     pub agent_model: Option<String>,
+    #[serde(default)]
+    pub agent_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,6 +84,13 @@ pub struct UpdateSpecInput {
     pub status: Option<SpecStatus>,
     pub task_id: Option<Option<String>>,
     pub approved_at: Option<Option<String>>,
+    /// JSON `null` = explicitly set to NULL ("Default"); absent = unchanged.
+    #[serde(default, deserialize_with = "crate::models::task::deserialize_nullable")]
     pub agent_type: Option<Option<String>>,
+    /// JSON `null` = explicitly set to NULL ("Default"); absent = unchanged.
+    #[serde(default, deserialize_with = "crate::models::task::deserialize_nullable")]
     pub agent_model: Option<Option<String>>,
+    /// JSON `null` = explicitly set to NULL ("Default"); absent = unchanged.
+    #[serde(default, deserialize_with = "crate::models::task::deserialize_nullable")]
+    pub agent_effort: Option<Option<String>>,
 }

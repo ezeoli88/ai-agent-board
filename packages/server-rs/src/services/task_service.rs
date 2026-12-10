@@ -36,6 +36,7 @@ pub struct CreateTaskServiceInput {
     pub build_command: Option<String>,
     pub agent_type: Option<String>,
     pub agent_model: Option<String>,
+    pub agent_effort: Option<String>,
     pub spec_id: Option<String>,
 }
 
@@ -53,6 +54,7 @@ impl From<crate::models::task::CreateTaskInput> for CreateTaskServiceInput {
             build_command: input.build_command,
             agent_type: input.agent_type,
             agent_model: input.agent_model,
+            agent_effort: input.agent_effort,
             spec_id: input.spec_id,
         }
     }
@@ -67,7 +69,7 @@ const TASK_COLUMNS: &str = "\
     status, pr_url, error, created_at, updated_at, \
     repository_id, user_input, generated_spec, generated_spec_at, \
     final_spec, spec_approved_at, was_spec_edited, branch_name, pr_number, \
-    agent_type, agent_model, changes_data, conflict_files, base_commit, spec_id";
+    agent_type, agent_model, changes_data, conflict_files, base_commit, spec_id, agent_effort";
 
 /// Whitelist of columns allowed in UPDATE operations (matches TS ALLOWED_UPDATE_COLUMNS).
 const ALLOWED_UPDATE_COLUMNS: &[&str] = &[
@@ -91,6 +93,7 @@ const ALLOWED_UPDATE_COLUMNS: &[&str] = &[
     "pr_number",
     "agent_type",
     "agent_model",
+    "agent_effort",
     "changes_data",
     "conflict_files",
     "base_commit",
@@ -118,7 +121,8 @@ fn safe_parse_json_array(value: Option<String>) -> Vec<String> {
 ///   6:build_command, 7:status, 8:pr_url, 9:error, 10:created_at, 11:updated_at,
 ///   12:repository_id, 13:user_input, 14:generated_spec, 15:generated_spec_at,
 ///   16:final_spec, 17:spec_approved_at, 18:was_spec_edited, 19:branch_name,
-///   20:pr_number, 21:agent_type, 22:agent_model, 23:changes_data, 24:conflict_files
+///   20:pr_number, 21:agent_type, 22:agent_model, 23:changes_data, 24:conflict_files,
+///   25:base_commit, 26:spec_id, 27:agent_effort
 pub fn row_to_task(row: &Row) -> Result<Task, rusqlite::Error> {
     let status_str: String = row.get(7)?;
     let status: TaskStatus = status_str.parse().map_err(|e: String| {
@@ -157,6 +161,7 @@ pub fn row_to_task(row: &Row) -> Result<Task, rusqlite::Error> {
         conflict_files: row.get(24)?,
         base_commit: row.get(25)?,
         spec_id: row.get(26)?,
+        agent_effort: row.get(27)?,
     })
 }
 
@@ -258,8 +263,8 @@ pub fn create_task(
             id, title, description, repo_url, target_branch, context_files, build_command,
             status, created_at, updated_at,
             repository_id, user_input, was_spec_edited,
-            agent_type, agent_model, spec_id
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            agent_type, agent_model, spec_id, agent_effort
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         rusqlite::params![
             id,
             title,
@@ -277,6 +282,7 @@ pub fn create_task(
             input.agent_type.as_deref(),
             input.agent_model.as_deref(),
             input.spec_id.as_deref(),
+            input.agent_effort.as_deref(),
         ],
     )
     .map_err(AppError::Database)?;
@@ -444,6 +450,7 @@ pub fn update_task(
     add_nullable_field!(branch_name, "branch_name");
     add_nullable_field!(agent_type, "agent_type");
     add_nullable_field!(agent_model, "agent_model");
+    add_nullable_field!(agent_effort, "agent_effort");
     add_nullable_field!(changes_data, "changes_data");
     add_nullable_field!(conflict_files, "conflict_files");
     add_nullable_field!(base_commit, "base_commit");
@@ -662,7 +669,8 @@ mod tests {
                 changes_data TEXT,
                 conflict_files TEXT,
                 base_commit TEXT,
-                spec_id TEXT
+                spec_id TEXT,
+                agent_effort TEXT
             );
             CREATE INDEX idx_tasks_status ON tasks(status);
             CREATE INDEX idx_tasks_created_at ON tasks(created_at);
@@ -997,11 +1005,43 @@ mod tests {
             build_command: None,
             agent_type: None,
             agent_model: None,
+            agent_effort: Some("high".to_string()),
             spec_id: None,
         };
         let service_input: CreateTaskServiceInput = model_input.into();
         assert_eq!(service_input.repository_id, Some("repo-123".to_string()));
         assert_eq!(service_input.user_input, Some("Add feature".to_string()));
         assert_eq!(service_input.title, Some("My Task".to_string()));
+        assert_eq!(service_input.agent_effort, Some("high".to_string()));
+    }
+
+    #[test]
+    fn test_agent_effort_create_update_roundtrip() {
+        let conn = setup_db();
+        let input = CreateTaskServiceInput {
+            repository_id: Some("repo-1".to_string()),
+            user_input: Some("Do something".to_string()),
+            agent_type: Some("codex".to_string()),
+            agent_model: Some("gpt-5.2-codex".to_string()),
+            agent_effort: Some("high".to_string()),
+            ..Default::default()
+        };
+        let task = create_task(&conn, &input).unwrap();
+        assert_eq!(task.agent_effort.as_deref(), Some("high"));
+
+        // Explicitly clear to NULL ("Default")
+        let update = UpdateTaskInput {
+            agent_effort: Some(None),
+            ..Default::default()
+        };
+        let task = update_task(&conn, &task.id, &update).unwrap();
+        assert_eq!(task.agent_effort, None);
+
+        let update = UpdateTaskInput {
+            agent_effort: Some(Some("xhigh".to_string())),
+            ..Default::default()
+        };
+        let task = update_task(&conn, &task.id, &update).unwrap();
+        assert_eq!(task.agent_effort.as_deref(), Some("xhigh"));
     }
 }

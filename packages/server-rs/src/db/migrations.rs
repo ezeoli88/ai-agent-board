@@ -234,6 +234,14 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
                 CREATE INDEX IF NOT EXISTS idx_event_logs_type ON event_logs(event_type);
             ",
         },
+        Migration {
+            version: 14,
+            description: "Add agent_effort column to tasks and specs tables",
+            sql: "
+                ALTER TABLE tasks ADD COLUMN agent_effort TEXT;
+                ALTER TABLE specs ADD COLUMN agent_effort TEXT;
+            ",
+        },
     ];
 
     for migration in &migrations {
@@ -268,4 +276,31 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     let final_version = get_current_schema_version(conn)?;
     info!(version = final_version, "Database migrations complete");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn migration_14_adds_agent_effort_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        assert!(column_names(&conn, "tasks").contains(&"agent_effort".to_string()));
+        assert!(column_names(&conn, "specs").contains(&"agent_effort".to_string()));
+        let version = get_current_schema_version(&conn).unwrap();
+        assert!(version >= 14);
+
+        // Idempotent: re-running applies nothing new.
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_current_schema_version(&conn).unwrap(), version);
+    }
 }

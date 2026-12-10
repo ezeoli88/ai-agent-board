@@ -224,15 +224,14 @@ interface ChatEntry {
 // SpecChat (main component)
 // ============================================================================
 
-const TERMINAL_STATUSES = ['ready', 'failed', 'cancelled']
-
 export function SpecChat({ spec, className, onViewSpec }: SpecChatProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
   const [entries, setEntries] = useState<ChatEntry[]>([])
 
-  const isTerminal = TERMINAL_STATUSES.includes(spec.status)
-  const canChat = spec.status === 'draft' || spec.status === 'generating'
+  const isTerminal =
+    spec.status === 'failed' || spec.status === 'cancelled' || (spec.status === 'ready' && !!spec.task_id)
+  const canChat = spec.status === 'draft' || spec.status === 'generating' || (spec.status === 'ready' && !spec.task_id)
 
   const disabledReason = isTerminal
     ? spec.status === 'ready'

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AgentTypeSchema } from './agent.schema.js';
+import { AgentEffortSchema, AgentTypeSchema } from './agent.schema.js';
 
 // ============================================================================
 // Spec Status
@@ -29,6 +29,7 @@ export const SpecSchema = z.object({
   final_spec: z.string().nullable(),
   agent_type: z.string().nullable().optional(),
   agent_model: z.string().nullable().optional(),
+  agent_effort: AgentEffortSchema.nullable().optional(),  // null = provider default
   status: SpecStatusSchema,
   task_id: z.string().nullable(),
   created_at: z.string(),
@@ -47,11 +48,13 @@ export const CreateSpecSchema = z.object({
   title: z.string().max(200).optional(),
   agent_type: AgentTypeSchema.optional(),
   agent_model: z.string().optional(),
+  agent_effort: AgentEffortSchema.nullable().optional(),
 });
 export type CreateSpecInput = z.infer<typeof CreateSpecSchema>;
 
 export const UpdateSpecSchema = z.object({
   title: z.string().min(1).optional(),
   final_spec: z.string().nullable().optional(),
+  agent_effort: AgentEffortSchema.nullable().optional(),
 });
 export type UpdateSpecInput = z.infer<typeof UpdateSpecSchema>;

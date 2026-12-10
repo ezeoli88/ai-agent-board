@@ -1,10 +1,10 @@
-import { SpecList, SpecDrawer, CreateSpecDialog } from '@/features/specs'
+import { SpecBoardView, SpecDrawer, CreateSpecDialog } from '@/features/specs'
 
 export default function SpecsPage() {
   return (
     <>
-      <div className="animate-in fade-in duration-300">
-        <SpecList />
+      <div className="flex flex-col flex-1 animate-in fade-in duration-300">
+        <SpecBoardView />
       </div>
       <CreateSpecDialog />
       <SpecDrawer />

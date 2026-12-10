@@ -151,6 +151,8 @@ pub struct Task {
     pub agent_type: Option<String>,
     /// CLI agent model override for this task.
     pub agent_model: Option<String>,
+    /// Reasoning effort override for this task (`None` = CLI default).
+    pub agent_effort: Option<String>,
     /// Persisted changes/diff data (JSON) so diffs survive worktree cleanup.
     pub changes_data: Option<String>,
     /// JSON array of file paths with merge conflicts.
@@ -196,11 +198,24 @@ pub struct CreateTaskInput {
     pub build_command: Option<String>,
     pub agent_type: Option<String>,
     pub agent_model: Option<String>,
+    #[serde(default)]
+    pub agent_effort: Option<String>,
     pub spec_id: Option<String>,
 }
 
 fn default_branch() -> Option<String> {
     Some("main".to_string())
+}
+
+/// Deserializes a nullable PATCH field so that an explicit JSON `null` becomes
+/// `Some(None)` ("set to NULL") while an absent field stays `None` ("unchanged").
+/// Use with `#[serde(default, deserialize_with = "...")]`.
+pub(crate) fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Input for updating an existing task. All fields are optional.
@@ -237,14 +252,57 @@ pub struct UpdateTaskInput {
     pub was_spec_edited: Option<bool>,
     /// Nullable: `Some(None)` means explicitly set to NULL.
     pub repository_id: Option<Option<String>>,
-    /// Nullable: `Some(None)` means explicitly set to NULL.
+    /// Nullable: `Some(None)` means explicitly set to NULL (JSON `null` = "Default").
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub agent_type: Option<Option<String>>,
-    /// Nullable: `Some(None)` means explicitly set to NULL.
+    /// Nullable: `Some(None)` means explicitly set to NULL (JSON `null` = "Default").
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub agent_model: Option<Option<String>>,
+    /// Nullable: `Some(None)` means explicitly set to NULL (JSON `null` = "Default").
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub agent_effort: Option<Option<String>>,
     /// Nullable: `Some(None)` means explicitly set to NULL.
     pub changes_data: Option<Option<String>>,
     /// Nullable: `Some(None)` means explicitly set to NULL.
     pub conflict_files: Option<Option<String>>,
     /// Nullable: `Some(None)` means explicitly set to NULL.
     pub base_commit: Option<Option<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_input_distinguishes_null_from_absent() {
+        let absent: UpdateTaskInput = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.agent_type, None);
+        assert_eq!(absent.agent_model, None);
+        assert_eq!(absent.agent_effort, None);
+
+        let null: UpdateTaskInput = serde_json::from_str(
+            r#"{"agent_type": null, "agent_model": null, "agent_effort": null}"#,
+        )
+        .unwrap();
+        assert_eq!(null.agent_type, Some(None));
+        assert_eq!(null.agent_model, Some(None));
+        assert_eq!(null.agent_effort, Some(None));
+
+        let set: UpdateTaskInput =
+            serde_json::from_str(r#"{"agent_model": "opus", "agent_effort": "high"}"#).unwrap();
+        assert_eq!(set.agent_model, Some(Some("opus".to_string())));
+        assert_eq!(set.agent_effort, Some(Some("high".to_string())));
+    }
+
+    #[test]
+    fn create_input_agent_effort_optional() {
+        let input: CreateTaskInput =
+            serde_json::from_str(r#"{"repository_id": "r", "user_input": "u"}"#).unwrap();
+        assert_eq!(input.agent_effort, None);
+        let input: CreateTaskInput = serde_json::from_str(
+            r#"{"repository_id": "r", "user_input": "u", "agent_effort": "low"}"#,
+        )
+        .unwrap();
+        assert_eq!(input.agent_effort.as_deref(), Some("low"));
+    }
 }
