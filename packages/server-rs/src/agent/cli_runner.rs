@@ -195,6 +195,12 @@ pub fn build_cli_command(
                 // permission modes from the user's own settings.
                 args.push("--disallowedTools".to_string());
                 args.push("Bash,PowerShell,Edit,Write,NotebookEdit".to_string());
+                // Only these built-in tools exist in the session (no other
+                // code-running tool), and no MCP server from the user's config
+                // loads, so a permissive default mode can't reach anything else.
+                args.push("--tools".to_string());
+                args.push("Read,Grep,Glob".to_string());
+                args.push("--strict-mcp-config".to_string());
                 // `--add-dir` takes a list: one flag per directory, and the next
                 // flag (never a bare value) ends it.
                 for dir in read_dirs {
@@ -364,6 +370,44 @@ fn codex_windows_inner_cmd(plan_only: bool, model: Option<&str>, effort: Option<
         .map(|e| format!("-c 'model_reasoning_effort={}' ", e.replace('\'', "''")))
         .unwrap_or_default();
     format!("$p | & codex exec --json --sandbox {sandbox} {model_arg}{effort_arg}-")
+}
+
+/// The `cmd /C` line that runs Copilot on Windows (its npm shim is a `.cmd`),
+/// plus the `--add-dir` values left out of it.
+///
+/// The whole line goes to cmd.exe as one argument, so Rust escapes the inner
+/// quotes as `\"` and the shim's Node process reads them literally: a quoted
+/// path with a space arrives split in two. A dir whose path has a space, a
+/// quote or a cmd.exe special character is therefore left out (flag and
+/// value) instead of being passed broken. Every other argument is joined
+/// exactly as before, so task runs (which have no `--add-dir`) get the same
+/// line, `-p ""` included.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copilot_windows_cmd_line(command: &str, args: &[String]) -> (String, Vec<String>) {
+    fn safe_for_cmd_line(value: &str) -> bool {
+        !value.contains([' ', '"', '&', '|', '<', '>', '^', '%'])
+    }
+
+    let mut kept: Vec<String> = Vec::with_capacity(args.len());
+    let mut skipped = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--add-dir" {
+            if let Some(dir) = args.get(i + 1).filter(|d| !safe_for_cmd_line(d)) {
+                skipped.push(dir.clone());
+                i += 2;
+                continue;
+            }
+        }
+        let a = &args[i];
+        kept.push(if a.is_empty() || a.contains(' ') {
+            format!("\"{}\"", a)
+        } else {
+            a.clone()
+        });
+        i += 1;
+    }
+    (format!("{} {}", command, kept.join(" ")), skipped)
 }
 
 /// Kills a process and all its children.
@@ -606,22 +650,15 @@ impl CLIAgentRunner {
             // Copilot: use shell: true equivalent (cmd /C on Windows)
             #[cfg(windows)]
             {
-                let full_cmd = format!(
-                    "{} {}",
-                    &cli_command.command,
-                    cli_command
-                        .args
-                        .iter()
-                        .map(|a| {
-                            if a.is_empty() || a.contains(' ') {
-                                format!("\"{}\"", a)
-                            } else {
-                                a.clone()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
+                let (full_cmd, skipped_dirs) =
+                    copilot_windows_cmd_line(&cli_command.command, &cli_command.args);
+                for dir in &skipped_dirs {
+                    warn!(
+                        task_id = %self.options.entity_id,
+                        dir = %dir,
+                        "Not giving Copilot read access to this directory: its path has a space, a quote or a cmd.exe special character, which cmd /C would split or change"
+                    );
+                }
                 cmd = Command::new("cmd");
                 cmd.args(["/C", &full_cmd])
                     .current_dir(&self.options.cwd)
@@ -1151,6 +1188,11 @@ mod tests {
             flag_value(&cmd.args, "--disallowedTools"),
             Some("Bash,PowerShell,Edit,Write,NotebookEdit")
         );
+        // Only these built-in tools exist in the session, and only MCP servers
+        // from --mcp-config (none) load, so a permission mode or allow rule
+        // in the user's settings can't hand the run anything else.
+        assert_eq!(flag_value(&cmd.args, "--tools"), Some("Read,Grep,Glob"));
+        assert!(cmd.args.iter().any(|a| a == "--strict-mcp-config"));
         assert_eq!(flag_value(&cmd.args, "--add-dir"), Some("C:/att/s1"));
     }
 
@@ -1166,7 +1208,9 @@ mod tests {
     fn claude_task_run_is_unchanged() {
         let cmd = build_cli_command(&AgentType::ClaudeCode, "p", None, None, false, &["C:/x".into()]);
         assert_eq!(flag_value(&cmd.args, "--allowedTools"), Some("Read,Edit,Bash,Write"));
-        assert!(!cmd.args.iter().any(|a| a == "--add-dir" || a == "--disallowedTools"));
+        assert!(!cmd.args.iter().any(|a| {
+            a == "--add-dir" || a == "--disallowedTools" || a == "--tools" || a == "--strict-mcp-config"
+        }));
 
         // Byte for byte what a task run passed before read-only spec runs existed.
         let cmd = build_cli_command(&AgentType::ClaudeCode, "do it", Some("opus"), Some("high"), false, &read_dirs());
@@ -1259,6 +1303,38 @@ mod tests {
     }
 
     #[test]
+    fn copilot_passes_every_read_dir_to_the_cli() {
+        // Outside Windows the args are spawned as they are, so every dir goes in;
+        // only the Windows `cmd /C` line has to leave some out.
+        let dirs = vec!["C:/att/s1".to_string(), "C:/att dir/s2".to_string()];
+        let cmd = build_cli_command(&AgentType::Copilot, "p", None, None, true, &dirs);
+        assert_eq!(flag_values(&cmd.args, "--add-dir"), vec!["C:/att/s1", "C:/att dir/s2"]);
+    }
+
+    #[test]
+    fn copilot_windows_cmd_line_is_unchanged_for_task_runs() {
+        let cmd = build_cli_command(&AgentType::Copilot, "do it", Some("gpt-5"), Some("high"), false, &read_dirs());
+        let (line, skipped) = copilot_windows_cmd_line(&cmd.command, &cmd.args);
+        // Byte for byte the line the old inline join built, `-p ""` included.
+        assert_eq!(line, r#"copilot -p "" --yolo --no-ask-user --model gpt-5 --effort high"#);
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn copilot_windows_cmd_line_skips_read_dirs_cmd_would_break() {
+        let dirs = strings(&["C:/att/s1", "C:/att dir/s2", "C:/q\"x/s3", "C:/a&b/s4", "C:/p%USERNAME%/s5"]);
+        let cmd = build_cli_command(&AgentType::Copilot, "p", None, None, true, &dirs);
+        let (line, skipped) = copilot_windows_cmd_line(&cmd.command, &cmd.args);
+        // The plain path is passed; the others are left out whole: no flag
+        // without its value and no half of a split path.
+        assert_eq!(
+            line,
+            r#"copilot -p "" --allow-all-tools --deny-tool shell --deny-tool write --disable-builtin-mcps --add-dir C:/att/s1 --no-ask-user"#
+        );
+        assert_eq!(skipped, strings(&["C:/att dir/s2", "C:/q\"x/s3", "C:/a&b/s4", "C:/p%USERNAME%/s5"]));
+    }
+
+    #[test]
     fn gemini_plan_only_adds_read_dirs() {
         let cmd = build_cli_command(&AgentType::Gemini, "p", None, None, true, &read_dirs());
         assert_eq!(flag_values(&cmd.args, "--add-dir"), vec!["C:/att/s1"]);
@@ -1283,14 +1359,15 @@ mod tests {
         let dirs = read_dirs();
         let claude = build_cli_command(&AgentType::ClaudeCode, "p", None, None, true, &dirs).args;
         assert!(!claude.iter().any(|a| a == "--sandbox" || a == "--deny-tool" || a == "--allow-all-tools"));
+        let claude_only = |a: &String| {
+            a == "--allowedTools" || a == "--disallowedTools" || a == "--tools" || a == "--strict-mcp-config"
+        };
         let codex = build_cli_command(&AgentType::Codex, "p", None, None, true, &dirs).args;
-        assert!(!codex.iter().any(|a| a == "--allowedTools" || a == "--disallowedTools" || a == "--deny-tool"));
+        assert!(!codex.iter().any(|a| claude_only(a) || a == "--deny-tool"));
         let copilot = build_cli_command(&AgentType::Copilot, "p", None, None, true, &dirs).args;
-        assert!(!copilot.iter().any(|a| a == "--sandbox" || a == "--allowedTools" || a == "--disallowedTools"));
+        assert!(!copilot.iter().any(|a| claude_only(a) || a == "--sandbox"));
         let gemini = build_cli_command(&AgentType::Gemini, "p", None, None, true, &dirs).args;
-        assert!(!gemini.iter().any(|a| {
-            a == "--sandbox" || a == "--allowedTools" || a == "--disallowedTools" || a == "--deny-tool"
-        }));
+        assert!(!gemini.iter().any(|a| claude_only(a) || a == "--sandbox" || a == "--deny-tool"));
     }
 
     #[test]
