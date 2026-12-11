@@ -23,6 +23,11 @@ fn get_current_schema_version(conn: &Connection) -> Result<i64, AppError> {
 
 /// Runs all pending database migrations.
 /// Matches the exact same schema as the TypeScript server.
+/// Specs that already produced a task predate the SDD flow: they are `sent`.
+/// Also repeated verbatim at the end of migration 15's `sql`.
+#[cfg(test)]
+const MIGRATION_15_BACKFILL: &str = "UPDATE specs SET stage = 'sent' WHERE task_id IS NOT NULL;";
+
 pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     info!("Running database migrations");
 
@@ -242,6 +247,30 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
                 ALTER TABLE specs ADD COLUMN agent_effort TEXT;
             ",
         },
+        Migration {
+            version: 15,
+            description: "SDD: spec stage, brief, refine messages, attachments",
+            sql: "
+                ALTER TABLE specs ADD COLUMN stage TEXT NOT NULL DEFAULT 'refine';
+                ALTER TABLE specs ADD COLUMN brief TEXT;
+                ALTER TABLE specs ADD COLUMN brief_state TEXT;
+                ALTER TABLE specs ADD COLUMN brief_confirmed_at TEXT;
+                ALTER TABLE specs ADD COLUMN refine_messages TEXT;
+
+                CREATE TABLE IF NOT EXISTS spec_attachments (
+                    id TEXT PRIMARY KEY,
+                    spec_id TEXT NOT NULL REFERENCES specs(id) ON DELETE CASCADE,
+                    filename TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    stored_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_spec_attachments_spec ON spec_attachments(spec_id);
+
+                UPDATE specs SET stage = 'sent' WHERE task_id IS NOT NULL;
+            ",
+        },
     ];
 
     for migration in &migrations {
@@ -302,5 +331,40 @@ mod tests {
         // Idempotent: re-running applies nothing new.
         run_migrations(&conn).unwrap();
         assert_eq!(get_current_schema_version(&conn).unwrap(), version);
+    }
+
+    #[test]
+    fn migration_15_adds_sdd_columns_and_attachments_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let cols = column_names(&conn, "specs");
+        for c in ["stage", "brief", "brief_state", "brief_confirmed_at", "refine_messages"] {
+            assert!(cols.contains(&c.to_string()), "missing specs.{c}");
+        }
+        let att = column_names(&conn, "spec_attachments");
+        for c in ["id", "spec_id", "filename", "mime_type", "size_bytes", "stored_path", "created_at"] {
+            assert!(att.contains(&c.to_string()), "missing spec_attachments.{c}");
+        }
+        assert!(get_current_schema_version(&conn).unwrap() >= 15);
+    }
+
+    #[test]
+    fn migration_15_puts_specs_with_a_task_in_sent() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repositories (id, name, url) VALUES ('r','R','file:///r');
+             INSERT INTO specs (id, repository_id, title, user_input, status, task_id, created_at, updated_at)
+             VALUES ('s1','r','t','u','ready',NULL,'now','now');
+             UPDATE specs SET stage = 'refine';
+             PRAGMA foreign_keys = OFF;
+             UPDATE specs SET task_id = 'task-x' WHERE id = 's1';",
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATION_15_BACKFILL).unwrap();
+        let stage: String = conn
+            .query_row("SELECT stage FROM specs WHERE id='s1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stage, "sent");
     }
 }

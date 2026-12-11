@@ -907,6 +907,7 @@ fn build_repo_context(repo: &crate::models::repository::Repository) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::SpecStage;
 
     fn spec(draft: Option<&str>, edit: Option<&str>) -> Spec {
         Spec {
@@ -924,6 +925,11 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             approved_at: None,
+            stage: SpecStage::Refine,
+            brief: None,
+            brief_state: None,
+            brief_confirmed_at: None,
+            refine_messages: Vec::new(),
         }
     }
 

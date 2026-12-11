@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 
 use crate::db::Database;
 use crate::error::AppError;
+use crate::models::sdd::{BriefState, RefineMessage, SpecStage};
 use crate::models::spec::{CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
 use crate::services::task_event_service::{self, PersistEvent};
 use crate::utils::{SSEEvent, SSEEventType};
@@ -19,7 +20,7 @@ use crate::utils::{SSEEvent, SSEEventType};
 const SPEC_COLUMNS: &str = "\
     id, repository_id, title, user_input, draft_spec, final_spec, \
     agent_type, agent_model, status, task_id, created_at, updated_at, approved_at, \
-    agent_effort";
+    agent_effort, stage, brief, brief_state, brief_confirmed_at, refine_messages";
 
 // ============================================================================
 // Helpers
@@ -30,7 +31,8 @@ const SPEC_COLUMNS: &str = "\
 /// Column order must match `SPEC_COLUMNS`:
 ///   0:id, 1:repository_id, 2:title, 3:user_input, 4:draft_spec, 5:final_spec,
 ///   6:agent_type, 7:agent_model, 8:status, 9:task_id, 10:created_at,
-///   11:updated_at, 12:approved_at, 13:agent_effort
+///   11:updated_at, 12:approved_at, 13:agent_effort, 14:stage, 15:brief,
+///   16:brief_state, 17:brief_confirmed_at, 18:refine_messages
 fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
     let status_str: String = row.get(8)?;
     let status: SpecStatus = status_str.parse().map_err(|e: String| {
@@ -40,6 +42,17 @@ fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
             Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
         )
     })?;
+
+    let stage_str: String = row.get(14)?;
+    let stage: SpecStage = stage_str.parse().map_err(|e: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            14,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
+    let brief_state: Option<BriefState> = parse_json_column(row, 16)?;
+    let refine_messages: Vec<RefineMessage> = parse_json_column(row, 18)?.unwrap_or_default();
 
     Ok(Spec {
         id: row.get(0)?,
@@ -56,7 +69,27 @@ fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
         approved_at: row.get(12)?,
+        stage,
+        brief: row.get(15)?,
+        brief_state,
+        brief_confirmed_at: row.get(17)?,
+        refine_messages,
     })
+}
+
+/// Reads a nullable JSON text column. `NULL` or blank -> `None`; invalid JSON
+/// -> `FromSqlConversionFailure`.
+fn parse_json_column<T: serde::de::DeserializeOwned>(
+    row: &Row,
+    idx: usize,
+) -> Result<Option<T>, rusqlite::Error> {
+    let raw: Option<String> = row.get(idx)?;
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(json) => serde_json::from_str(json).map(Some).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+        }),
+    }
 }
 
 // ============================================================================
@@ -253,6 +286,48 @@ pub fn update_spec(
     if let Some(ref val) = input.agent_effort {
         sets.push(format!("agent_effort = ?{}", idx));
         values.push(Box::new(val.clone()));
+        idx += 1;
+    }
+
+    // stage: Option<SpecStage>
+    if let Some(stage) = input.stage {
+        sets.push(format!("stage = ?{}", idx));
+        values.push(Box::new(stage.as_str().to_string()));
+        idx += 1;
+    }
+
+    // brief: Option<Option<String>>
+    if let Some(ref val) = input.brief {
+        sets.push(format!("brief = ?{}", idx));
+        values.push(Box::new(val.clone()));
+        idx += 1;
+    }
+
+    // brief_state: Option<Option<BriefState>> (JSON column)
+    if let Some(ref val) = input.brief_state {
+        let json = val
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize brief_state: {e}")))?;
+        sets.push(format!("brief_state = ?{}", idx));
+        values.push(Box::new(json));
+        idx += 1;
+    }
+
+    // brief_confirmed_at: Option<Option<String>>
+    if let Some(ref val) = input.brief_confirmed_at {
+        sets.push(format!("brief_confirmed_at = ?{}", idx));
+        values.push(Box::new(val.clone()));
+        idx += 1;
+    }
+
+    // refine_messages: Option<Vec<RefineMessage>> (JSON column)
+    if let Some(ref val) = input.refine_messages {
+        let json = serde_json::to_string(val)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize refine_messages: {e}")))?;
+        sets.push(format!("refine_messages = ?{}", idx));
+        values.push(Box::new(json));
         idx += 1;
     }
 
@@ -582,6 +657,11 @@ mod tests {
                 updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 approved_at TEXT,
                 agent_effort TEXT,
+                stage TEXT NOT NULL DEFAULT 'refine',
+                brief TEXT,
+                brief_state TEXT,
+                brief_confirmed_at TEXT,
+                refine_messages TEXT,
                 FOREIGN KEY (repository_id) REFERENCES repositories(id),
                 FOREIGN KEY (task_id) REFERENCES tasks(id)
             );
@@ -840,6 +920,58 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn test_spec_round_trips_stage_brief_state_and_refine_messages() {
+        use crate::models::sdd::{BriefCategories, CategoryState, RefineRole};
+        let conn = migrated_db();
+        let spec = create_spec(
+            &conn,
+            &CreateSpecInput {
+                repository_id: "repo-1".into(),
+                user_input: "x".into(),
+                title: None,
+                agent_type: None,
+                agent_model: None,
+                agent_effort: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(spec.stage, SpecStage::Refine);
+        assert!(spec.refine_messages.is_empty());
+        let state = BriefState {
+            categories: BriefCategories {
+                problem: CategoryState::Clear,
+                user: CategoryState::Clear,
+                done_criteria: CategoryState::Ambiguous,
+                out_of_scope: CategoryState::Missing,
+                constraints: CategoryState::Missing,
+                ui_flow: CategoryState::Clear,
+            },
+            security_findings: vec![],
+        };
+        let msgs = vec![RefineMessage {
+            role: RefineRole::Agent,
+            content: "Q1?".into(),
+            at: "t".into(),
+        }];
+        let updated = update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput {
+                stage: Some(SpecStage::Generate),
+                brief: Some(Some("# Brief".into())),
+                brief_state: Some(Some(state.clone())),
+                refine_messages: Some(msgs.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.stage, SpecStage::Generate);
+        assert_eq!(updated.brief.as_deref(), Some("# Brief"));
+        assert_eq!(updated.brief_state, Some(state));
+        assert_eq!(updated.refine_messages, msgs);
     }
 
     /// A spec approved into a task, linked both ways as `approve_spec` leaves

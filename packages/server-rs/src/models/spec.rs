@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::models::sdd::{BriefState, RefineMessage, SpecStage};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpecStatus {
     #[serde(rename = "draft")]
@@ -63,6 +65,11 @@ pub struct Spec {
     pub created_at: String,
     pub updated_at: String,
     pub approved_at: Option<String>,
+    pub stage: SpecStage,
+    pub brief: Option<String>,
+    pub brief_state: Option<BriefState>,
+    pub brief_confirmed_at: Option<String>,
+    pub refine_messages: Vec<RefineMessage>,
 }
 
 impl Spec {
@@ -104,4 +111,9 @@ pub struct UpdateSpecInput {
     /// JSON `null` = explicitly set to NULL ("Default"); absent = unchanged.
     #[serde(default, deserialize_with = "crate::models::task::deserialize_nullable")]
     pub agent_effort: Option<Option<String>>,
+    pub stage: Option<SpecStage>,
+    pub brief: Option<Option<String>>,
+    pub brief_state: Option<Option<BriefState>>,
+    pub brief_confirmed_at: Option<Option<String>>,
+    pub refine_messages: Option<Vec<RefineMessage>>,
 }
