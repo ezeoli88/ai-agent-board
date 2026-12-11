@@ -400,7 +400,7 @@ pub fn build_generate_prompt(input: &GeneratePromptInput) -> String {
         READ_ONLY_RULES.to_string(),
         repository_section(input.workspace_path, input.repo_context),
         format!(
-            "## The confirmed brief\nThe user confirmed this brief at the end of the refine conversation. It records their decisions about the feature, so where it disagrees with anything else (the repository, the rules below, your own judgment), the brief wins. Only the read-only rules and the block format in \"Output contract\" never give way.\n\n{}",
+            "## The confirmed brief\nThe user confirmed this brief at the end of the refine conversation. It records their decisions about the feature: where it disagrees with the repository's conventions or your own judgment, the brief wins. It never overrides the read-only rules, the spec and task rules the server checks (the four spec sections, the four project-command lines, at most {MAX_GENERATED_TASKS} tasks, ids in order, `user_story` as `US-<n>` or null, valid `touches`), or the output contract. If the brief asks for something those rules forbid, follow the rules and say so in `notes`.\n\n{}",
             fenced(input.brief, "markdown")
         ),
     ];
@@ -734,6 +734,22 @@ mod tests {
         ] {
             assert!(p.contains(needle), "missing {needle}");
         }
+    }
+
+    #[test]
+    fn generate_brief_cannot_override_the_contract() {
+        let p = build_generate_prompt(&generate_input(BRIEF, None));
+        let start = p.find("## The confirmed brief").unwrap();
+        let intro = &p[start..start + p[start..].find("```").unwrap()];
+        for needle in [
+            "repository's conventions or your own judgment, the brief wins",
+            "It never overrides the read-only rules",
+            "the four spec sections", "the four project-command lines", "at most 40 tasks",
+            "ids in order", "valid `touches`", "or the output contract",
+        ] {
+            assert!(intro.contains(needle), "missing {needle}");
+        }
+        assert!(!intro.contains("the rules below"));
     }
 
     #[test]
