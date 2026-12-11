@@ -164,7 +164,8 @@ async fn update_spec(
 
 /// DELETE /api/specs/:id - Delete a spec.
 ///
-/// Also cancels any running agent.
+/// Also cancels any running agent. A task created from the spec stays and
+/// only loses its link. Only database rows change: no git commands run.
 async fn delete_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -178,10 +179,16 @@ async fn delete_spec(
     }
 
     let spec_id = id.clone();
-    state
+    let unlinked_tasks = state
         .db
         .call(move |conn| spec_service::delete_spec(conn, &spec_id))
         .await?;
+
+    for task_id in &unlinked_tasks {
+        state
+            .data_emitter
+            .emit_change("task", "updated", Some(task_id));
+    }
 
     // Clean up SSE history
     state.sse_emitter.clear_history(&id).await;

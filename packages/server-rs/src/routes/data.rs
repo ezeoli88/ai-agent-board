@@ -18,6 +18,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::error::AppError;
+use crate::services::spec_service;
 use crate::utils::agent_validation;
 use crate::AppState;
 
@@ -233,9 +234,11 @@ async fn import_data(
         .db
         .with_transaction(move |conn| {
             if !merge {
-                // Delete in correct order due to foreign key constraints
+                // Delete in correct order due to foreign key constraints.
+                // Specs are not exported, so a full import drops them too.
                 conn.execute("DELETE FROM event_logs", [])
                     .map_err(AppError::Database)?;
+                spec_service::delete_all_specs(conn)?;
                 conn.execute("DELETE FROM tasks", [])
                     .map_err(AppError::Database)?;
                 conn.execute("DELETE FROM repositories", [])
@@ -315,6 +318,7 @@ async fn delete_all_data(
             // Delete in correct order for foreign keys
             conn.execute("DELETE FROM event_logs", [])
                 .map_err(AppError::Database)?;
+            spec_service::delete_all_specs(conn)?;
             conn.execute("DELETE FROM tasks", [])
                 .map_err(AppError::Database)?;
             conn.execute("DELETE FROM repositories", [])

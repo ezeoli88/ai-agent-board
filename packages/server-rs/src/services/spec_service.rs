@@ -301,21 +301,68 @@ pub fn update_spec(
 
 /// Deletes a spec by its ID.
 ///
-/// Returns `AppError::NotFound` if 0 rows were affected (spec didn't exist).
-pub fn delete_spec(conn: &Connection, id: &str) -> Result<(), AppError> {
+/// Specs are disposable: once a task exists, its code is the source of truth.
+/// A task created from the spec stays and only loses its link
+/// (`tasks.spec_id`, whose foreign key would otherwise reject the delete).
+/// Both happen in one transaction. Returns the IDs of the unlinked tasks so
+/// the caller can tell clients they changed.
+///
+/// Returns `AppError::NotFound` if the spec didn't exist (nothing changes).
+pub fn delete_spec(conn: &Connection, id: &str) -> Result<Vec<String>, AppError> {
     info!(id = id, "Deleting spec");
 
-    let changes = conn
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+
+    let unlinked_tasks: Vec<String> = {
+        let mut stmt = tx
+            .prepare("UPDATE tasks SET spec_id = NULL WHERE spec_id = ?1 RETURNING id")
+            .map_err(AppError::Database)?;
+        let rows = stmt
+            .query_map([id], |row| row.get(0))
+            .map_err(AppError::Database)?;
+        rows.collect::<Result<_, _>>().map_err(AppError::Database)?
+    };
+
+    let changes = tx
         .execute("DELETE FROM specs WHERE id = ?1", [id])
         .map_err(AppError::Database)?;
 
     if changes == 0 {
+        // Dropping `tx` rolls back.
         warn!(id = id, "Spec not found for deletion");
         return Err(AppError::NotFound(format!("Spec not found: {id}")));
     }
 
-    info!(id = id, "Spec deleted successfully");
-    Ok(())
+    tx.commit().map_err(AppError::Database)?;
+    info!(id = id, unlinked_tasks = ?unlinked_tasks, "Spec deleted successfully");
+    Ok(unlinked_tasks)
+}
+
+/// Deletes every spec of a repository, unlinking the tasks created from them
+/// (see [`delete_spec`]), so the repository itself can be deleted:
+/// `specs.repository_id` references it. Returns how many specs were deleted.
+///
+/// Part of a larger delete: run it in the caller's transaction.
+pub fn delete_specs_for_repository(conn: &Connection, repository_id: &str) -> Result<usize, AppError> {
+    conn.execute(
+        "UPDATE tasks SET spec_id = NULL \
+         WHERE spec_id IN (SELECT id FROM specs WHERE repository_id = ?1)",
+        [repository_id],
+    )
+    .map_err(AppError::Database)?;
+    conn.execute("DELETE FROM specs WHERE repository_id = ?1", [repository_id])
+        .map_err(AppError::Database)
+}
+
+/// Deletes every spec, unlinking all tasks created from one, so tasks and
+/// repositories can be deleted next: `specs.task_id` and
+/// `specs.repository_id` reference them. Returns how many specs were deleted.
+///
+/// Part of a larger delete: run it in the caller's transaction.
+pub fn delete_all_specs(conn: &Connection) -> Result<usize, AppError> {
+    conn.execute("UPDATE tasks SET spec_id = NULL WHERE spec_id IS NOT NULL", [])
+        .map_err(AppError::Database)?;
+    conn.execute("DELETE FROM specs", []).map_err(AppError::Database)
 }
 
 /// Marks a spec `cancelled`, but only if it is still `generating`, in one
@@ -510,7 +557,8 @@ mod tests {
                 agent_model TEXT,
                 changes_data TEXT,
                 conflict_files TEXT,
-                base_commit TEXT
+                base_commit TEXT,
+                spec_id TEXT
             );
 
             CREATE TABLE specs (
@@ -772,6 +820,86 @@ mod tests {
         let result = delete_spec(&conn, "nonexistent");
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), AppError::NotFound(_)));
+    }
+
+    /// The production schema (every migration) with foreign keys enforced,
+    /// as `Database::open` sets them, plus repository `repo-1`.
+    fn migrated_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::db::migrations::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO repositories (id, name, url) VALUES ('repo-1', 'Repo', 'file:///repo')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    /// A spec approved into a task, linked both ways as `approve_spec` leaves
+    /// them. Returns `(spec_id, task_id)`.
+    fn approved_spec(conn: &Connection, task_id: &str) -> (String, String) {
+        let spec = spec_with_status(conn, SpecStatus::Ready);
+        conn.execute(
+            "INSERT INTO tasks (id, title, description, repo_url, repository_id, spec_id) \
+             VALUES (?1, 't', 'd', 'u', 'repo-1', ?2)",
+            [task_id, spec.id.as_str()],
+        )
+        .unwrap();
+        conn.execute("UPDATE specs SET task_id = ?1 WHERE id = ?2", [task_id, spec.id.as_str()])
+            .unwrap();
+        (spec.id, task_id.to_string())
+    }
+
+    fn task_spec_id(conn: &Connection, task_id: &str) -> Option<String> {
+        conn.query_row("SELECT spec_id FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_delete_spec_with_task_keeps_the_task_and_unlinks_it() {
+        let conn = migrated_db();
+        let (spec_id, task_id) = approved_spec(&conn, "task-1");
+
+        let unlinked = delete_spec(&conn, &spec_id).unwrap();
+
+        assert_eq!(unlinked, vec![task_id.clone()]);
+        assert!(get_spec_by_id(&conn, &spec_id).is_err());
+        assert_eq!(task_spec_id(&conn, &task_id), None);
+    }
+
+    #[test]
+    fn test_delete_spec_without_task_unlinks_nothing() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Draft);
+
+        assert!(delete_spec(&conn, &spec.id).unwrap().is_empty());
+        assert!(get_spec_by_id(&conn, &spec.id).is_err());
+    }
+
+    #[test]
+    fn test_delete_specs_for_repository_lets_the_repository_be_deleted() {
+        let conn = migrated_db();
+        let (_, task_id) = approved_spec(&conn, "task-1");
+        spec_with_status(&conn, SpecStatus::Draft);
+
+        assert_eq!(delete_specs_for_repository(&conn, "repo-1").unwrap(), 2);
+
+        assert!(get_all_specs(&conn, Some("repo-1")).unwrap().is_empty());
+        assert_eq!(task_spec_id(&conn, &task_id), None);
+        conn.execute("DELETE FROM repositories WHERE id = 'repo-1'", []).unwrap();
+    }
+
+    #[test]
+    fn test_delete_all_specs_lets_tasks_and_repositories_be_deleted() {
+        let conn = migrated_db();
+        approved_spec(&conn, "task-1");
+        spec_with_status(&conn, SpecStatus::Draft);
+
+        assert_eq!(delete_all_specs(&conn).unwrap(), 2);
+
+        conn.execute("DELETE FROM tasks", []).unwrap();
+        conn.execute("DELETE FROM repositories", []).unwrap();
     }
 
     fn spec_with_status(conn: &Connection, status: SpecStatus) -> Spec {

@@ -554,21 +554,41 @@ pub fn record_agent_outcome(
 
 /// Deletes a task by its ID.
 ///
-/// Returns `AppError::NotFound` if 0 rows were affected (task didn't exist).
-pub fn delete_task(conn: &Connection, id: &str) -> Result<(), AppError> {
+/// A spec the task was created from stays and only loses its link
+/// (`specs.task_id`, whose foreign key would otherwise reject the delete):
+/// it goes back to `ready` without a task, so it can be sent to code again.
+/// Both happen in one transaction. Returns the IDs of the unlinked specs so
+/// the caller can tell clients they changed.
+///
+/// Returns `AppError::NotFound` if the task didn't exist (nothing changes).
+pub fn delete_task(conn: &Connection, id: &str) -> Result<Vec<String>, AppError> {
     info!(id = id, "Deleting task");
 
-    let changes = conn
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+
+    let unlinked_specs: Vec<String> = {
+        let mut stmt = tx
+            .prepare("UPDATE specs SET task_id = NULL WHERE task_id = ?1 RETURNING id")
+            .map_err(AppError::Database)?;
+        let rows = stmt
+            .query_map([id], |row| row.get(0))
+            .map_err(AppError::Database)?;
+        rows.collect::<Result<_, _>>().map_err(AppError::Database)?
+    };
+
+    let changes = tx
         .execute("DELETE FROM tasks WHERE id = ?1", [id])
         .map_err(AppError::Database)?;
 
     if changes == 0 {
+        // Dropping `tx` rolls back.
         warn!(id = id, "Task not found for deletion");
         return Err(AppError::NotFound(format!("Task not found: {id}")));
     }
 
-    info!(id = id, "Task deleted successfully");
-    Ok(())
+    tx.commit().map_err(AppError::Database)?;
+    info!(id = id, unlinked_specs = ?unlinked_specs, "Task deleted successfully");
+    Ok(unlinked_specs)
 }
 
 /// Retrieves tasks by status.
@@ -719,7 +739,10 @@ mod tests {
             );
             CREATE INDEX idx_tasks_status ON tasks(status);
             CREATE INDEX idx_tasks_created_at ON tasks(created_at);
-            CREATE INDEX idx_tasks_repository_id ON tasks(repository_id);",
+            CREATE INDEX idx_tasks_repository_id ON tasks(repository_id);
+
+            -- delete_task clears specs.task_id.
+            CREATE TABLE specs (id TEXT PRIMARY KEY, task_id TEXT);",
         )
         .unwrap();
         conn
@@ -885,6 +908,42 @@ mod tests {
         let result = delete_task(&conn, "nonexistent");
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), AppError::NotFound(_)));
+    }
+
+    /// The production schema (every migration) with foreign keys enforced,
+    /// as `Database::open` sets them.
+    fn migrated_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::db::migrations::run_migrations(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn test_delete_task_created_from_a_spec_unlinks_the_spec() {
+        let conn = migrated_db();
+        conn.execute_batch(
+            "INSERT INTO repositories (id, name, url) VALUES ('repo-1', 'Repo', 'file:///repo');
+             INSERT INTO specs (id, repository_id, title, user_input, status)
+                 VALUES ('spec-1', 'repo-1', 'Spec', 'idea', 'ready');
+             INSERT INTO tasks (id, title, description, repo_url, repository_id, spec_id)
+                 VALUES ('task-1', 't', 'd', 'u', 'repo-1', 'spec-1');
+             UPDATE specs SET task_id = 'task-1' WHERE id = 'spec-1';",
+        )
+        .unwrap();
+
+        let unlinked = delete_task(&conn, "task-1").unwrap();
+
+        assert_eq!(unlinked, vec!["spec-1".to_string()]);
+        assert!(get_task_by_id(&conn, "task-1").is_err());
+        // The spec stays, without its task: back to Ready, sendable again.
+        let (task_id, status): (Option<String>, String) = conn
+            .query_row("SELECT task_id, status FROM specs WHERE id = 'spec-1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(task_id, None);
+        assert_eq!(status, "ready");
     }
 
     #[test]

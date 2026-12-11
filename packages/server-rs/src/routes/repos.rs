@@ -34,6 +34,7 @@ use crate::error::AppError;
 use crate::models::repository::{
     CreateRepositoryInput, LearnedPattern, Repository, UpdateRepositoryInput,
 };
+use crate::services::spec_service;
 use crate::AppState;
 
 // ============================================================================
@@ -410,9 +411,14 @@ async fn delete_repo(
 
     let id_for_emit = id.clone();
 
-    state
+    // One transaction: a missing repository rolls back the spec deletion.
+    let deleted_specs = state
         .db
-        .call(move |conn| {
+        .with_transaction(move |conn| {
+            // Specs are disposable and `specs.repository_id` references the
+            // repository, so they go with it.
+            let deleted_specs = spec_service::delete_specs_for_repository(conn, &id)?;
+
             let changes = conn
                 .execute("DELETE FROM repositories WHERE id = ?1", [&id])
                 .map_err(AppError::Database)?;
@@ -421,14 +427,17 @@ async fn delete_repo(
                 return Err(AppError::NotFound("Repository not found".to_string()));
             }
 
-            info!(id = %id, "Repository deleted");
-            Ok(())
+            info!(id = %id, deleted_specs, "Repository deleted");
+            Ok(deleted_specs)
         })
         .await?;
 
     state
         .data_emitter
         .emit_change("repo", "deleted", Some(&id_for_emit));
+    if deleted_specs > 0 {
+        state.data_emitter.emit_change("spec", "deleted", None);
+    }
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

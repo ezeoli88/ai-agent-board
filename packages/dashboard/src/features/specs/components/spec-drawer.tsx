@@ -123,15 +123,11 @@ export function SpecDrawer() {
                 {spec.status === 'generating' ? (
                   <CancelSpecButton specId={spec.id} />
                 ) : (
-                  // A spec a task was created from can't be deleted: the
-                  // task's spec_id references it.
-                  !spec.task_id && (
-                    <DeleteSpecButton
-                      specId={spec.id}
-                      onDeleted={closeDrawer}
-                      className="text-muted-foreground hover:text-destructive"
-                    />
-                  )
+                  <DeleteSpecButton
+                    specId={spec.id}
+                    onDeleted={closeDrawer}
+                    className="text-muted-foreground hover:text-destructive"
+                  />
                 )}
               </div>
               <VisuallyHidden.Root>

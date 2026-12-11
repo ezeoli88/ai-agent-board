@@ -21,18 +21,20 @@ export interface DeleteSpecButtonProps {
   specId: string
   /** Called after the server confirms the deletion (e.g. to close the drawer). */
   onDeleted?: () => void
+  /** Render a small trash icon (labelled "Delete spec") instead of a labelled button. */
+  iconOnly?: boolean
   className?: string
 }
 
 /**
  * DeleteSpecButton - permanently deletes a spec (`DELETE /api/specs/:id`).
  *
- * The endpoint only removes the database row; it runs no git commands. Render
- * it only for specs that are not generating (the parent shows Stop agent
- * instead) and that have no task: `tasks.spec_id` references the spec, so the
- * database rejects deleting a spec a task was created from.
+ * Specs are disposable: once a task exists, its code is the source of truth.
+ * The server keeps a task created from the spec and only clears its link; it
+ * changes database rows only and runs no git commands. Render it only for
+ * specs that are not generating (the parent shows Stop agent instead).
  */
-export function DeleteSpecButton({ specId, onDeleted, className }: DeleteSpecButtonProps) {
+export function DeleteSpecButton({ specId, onDeleted, iconOnly, className }: DeleteSpecButtonProps) {
   const deleteSpec = useDeleteSpec()
   const isPending = deleteSpec.isPending
 
@@ -57,16 +59,17 @@ export function DeleteSpecButton({ specId, onDeleted, className }: DeleteSpecBut
       <AlertDialogTrigger asChild>
         <Button
           variant="ghost"
-          size="sm"
+          size={iconOnly ? 'icon-xs' : 'sm'}
           className={className}
           disabled={isPending}
+          aria-label={iconOnly ? 'Delete spec' : undefined}
         >
           {isPending ? (
-            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+            <Loader2 className={iconOnly ? 'size-3.5 animate-spin' : 'size-4 animate-spin'} aria-hidden="true" />
           ) : (
-            <Trash2 className="size-4" aria-hidden="true" />
+            <Trash2 className={iconOnly ? 'size-3.5' : 'size-4'} aria-hidden="true" />
           )}
-          {isPending ? 'Deleting...' : 'Delete'}
+          {!iconOnly && (isPending ? 'Deleting...' : 'Delete')}
         </Button>
       </AlertDialogTrigger>
       <AlertDialogContent>

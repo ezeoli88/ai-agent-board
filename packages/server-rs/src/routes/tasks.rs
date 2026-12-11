@@ -240,9 +240,9 @@ async fn delete_task(
         });
     }
 
-    // 4. Delete from DB
+    // 4. Delete from DB (unlinks the spec the task was created from, if any)
     let task_id = id.clone();
-    state
+    let unlinked_specs = state
         .db
         .call(move |conn| task_service::delete_task(conn, &task_id))
         .await?;
@@ -250,6 +250,11 @@ async fn delete_task(
     state
         .data_emitter
         .emit_change("task", "deleted", Some(&id));
+    for spec_id in &unlinked_specs {
+        state
+            .data_emitter
+            .emit_change("spec", "updated", Some(spec_id));
+    }
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }

@@ -5,8 +5,11 @@ import { http, HttpResponse } from 'msw'
 import { toast } from 'sonner'
 import { server } from '@/test/msw-server'
 import { SPEC_STATUS_LABELS, type Spec, type SpecStatus } from '../../types'
+import { deriveSpecBoardStatus, type SpecWithBoardStatus } from '../../types/board'
 import { useSpecUIStore } from '../../stores/spec-ui-store'
+import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import { DeleteSpecButton } from '../delete-spec-button'
+import { SpecBoardCard } from '../spec-board-card'
 import { SpecDrawer } from '../spec-drawer'
 
 // ---------------------------------------------------------------------------
@@ -181,12 +184,12 @@ describe('SpecDrawer — Delete control', () => {
     expect(screen.queryByRole('button', { name: /delete/i })).not.toBeInTheDocument()
   })
 
-  it('hides the control when a task was created from the spec', async () => {
+  it('shows the control when a task was created from the spec (the task stays)', async () => {
     mockSpecApi('ready', 'task-1')
     renderWithProviders(<SpecDrawer />)
 
     expect(await screen.findByText(SPEC_STATUS_LABELS.ready)).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /delete/i })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /delete/i })).toBeInTheDocument()
   })
 
   it('closes the drawer after deleting the spec', async () => {
@@ -200,5 +203,70 @@ describe('SpecDrawer — Delete control', () => {
     await waitFor(() => expect(useSpecUIStore.getState().drawerSpecId).toBeNull())
     expect(api.deleteCalls).toBe(1)
     expect(toast.success).toHaveBeenCalledWith('Spec deleted')
+  })
+})
+
+describe('SpecBoardCard — Delete control', () => {
+  function boardSpec(status: SpecStatus, taskId: string | null = null): SpecWithBoardStatus {
+    const spec = buildSpec(status, taskId)
+    return {
+      ...spec,
+      boardStatus: deriveSpecBoardStatus(spec),
+      resultState: taskId ? 'missing_task' : null,
+      linkedTask: undefined,
+      linkedTaskMissing: !!taskId,
+    }
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    useSpecUIStore.setState({ drawerSpecId: null })
+    useTaskUIStore.setState({ drawerTaskId: null })
+  })
+
+  it.each<[string, SpecStatus, string | null]>([
+    ['draft', 'draft', null],
+    ['failed', 'failed', null],
+    ['ready', 'ready', null],
+    ['result (task created from it)', 'ready', 'task-1'],
+  ])('shows the control on a %s card', (_label, status, taskId) => {
+    renderWithProviders(<SpecBoardCard spec={boardSpec(status, taskId)} />)
+
+    expect(screen.getByRole('button', { name: 'Delete spec' })).toBeInTheDocument()
+  })
+
+  it('hides the control while the agent is generating', () => {
+    renderWithProviders(<SpecBoardCard spec={boardSpec('generating')} />)
+
+    expect(screen.queryByRole('button', { name: 'Delete spec' })).not.toBeInTheDocument()
+  })
+
+  it('deletes after confirmation without opening the spec drawer', async () => {
+    const api = mockSpecApi('draft')
+    const user = userEvent.setup()
+    renderWithProviders(<SpecBoardCard spec={boardSpec('draft')} />)
+
+    await user.click(screen.getByRole('button', { name: 'Delete spec' }))
+    const dialog = await screen.findByRole('alertdialog')
+    await user.click(within(dialog).getByRole('button', { name: /delete spec/i }))
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Spec deleted'))
+    expect(api.deleteCalls).toBe(1)
+    expect(useSpecUIStore.getState().drawerSpecId).toBeNull()
+    expect(useTaskUIStore.getState().drawerTaskId).toBeNull()
+  })
+
+  it('keeps the card when the user cancels', async () => {
+    const api = mockSpecApi('draft')
+    const user = userEvent.setup()
+    renderWithProviders(<SpecBoardCard spec={boardSpec('draft')} />)
+
+    await user.click(screen.getByRole('button', { name: 'Delete spec' }))
+    const dialog = await screen.findByRole('alertdialog')
+    await user.click(within(dialog).getByRole('button', { name: /keep spec/i }))
+
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
+    expect(api.deleteCalls).toBe(0)
+    expect(useSpecUIStore.getState().drawerSpecId).toBeNull()
   })
 })

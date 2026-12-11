@@ -1526,7 +1526,11 @@ async fn handle_delete_task(state: &AppState, args: Value) -> Value {
     }).await;
 
     match delete_result {
-        Ok(_) => {
+        Ok(unlinked_specs) => {
+            for spec_id in &unlinked_specs {
+                state.data_emitter.emit_change("spec", "updated", Some(spec_id));
+            }
+
             // Fire-and-forget worktree cleanup
             let git_service = std::sync::Arc::clone(&state.git_service);
             let tid = task_id.clone();
