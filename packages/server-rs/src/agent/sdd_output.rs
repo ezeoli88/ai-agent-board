@@ -69,7 +69,9 @@ struct GeneratedTasksJson {
 /// Parses the `GENERATED_SPEC` and `GENERATED_TASKS` blocks a generate run ends
 /// with. Errors are shown to the user as "Generate output was invalid: {reason}".
 pub fn parse_generate_result(output: &str) -> Result<GenerateResult, String> {
-    let spec = extract_block(output, "GENERATED_SPEC").ok_or("missing GENERATED_SPEC block")?;
+    let spec = extract_block(output, "GENERATED_SPEC")
+        .map(strip_spec_fence)
+        .ok_or("missing GENERATED_SPEC block")?;
     let tasks_block =
         extract_block(output, "GENERATED_TASKS").ok_or("missing GENERATED_TASKS block")?;
     let parsed: GeneratedTasksJson = serde_json::from_str(strip_code_fence(tasks_block))
@@ -245,6 +247,33 @@ fn strip_code_fence(block: &str) -> &str {
     rest.trim_end().strip_suffix("```").unwrap_or(rest).trim()
 }
 
+/// Agents sometimes wrap the whole spec in a Markdown code fence, mimicking
+/// the fenced example in the prompt; stored as is, the dashboard would show
+/// the spec as one code block. When the block's first line opens a fence of
+/// three or more backticks with no info string, `markdown` or `md`, and its
+/// last line is the matching closing fence, returns the text inside, trimmed.
+/// Any other block, including a spec that merely contains fences, is returned
+/// unchanged. (`block` is trimmed, so its first and last lines are non-empty.)
+fn strip_spec_fence(block: &str) -> &str {
+    let Some((first, rest)) = block.split_once('\n') else {
+        return block;
+    };
+    let first = first.trim_end();
+    let fence = &first[..first.len() - first.trim_start_matches('`').len()];
+    let info = first[fence.len()..].trim();
+    let is_markdown =
+        info.is_empty() || info.eq_ignore_ascii_case("markdown") || info.eq_ignore_ascii_case("md");
+    if fence.len() < 3 || !is_markdown {
+        return block;
+    }
+    let rest = rest.trim_end();
+    let (inner, last) = rest.rsplit_once('\n').unwrap_or(("", rest));
+    if last.trim() != fence {
+        return block;
+    }
+    inner.trim()
+}
+
 fn non_blank(value: Option<String>) -> Option<String> {
     value
         .map(|s| s.trim().to_string())
@@ -403,6 +432,50 @@ mod tests {
         assert_eq!(r.tasks[1].user_story, None);
         assert_eq!(r.tasks[0].touches, vec!["package.json".to_string()]);
         assert_eq!(r.notes.as_deref(), Some("n"));
+    }
+
+    fn tasks_json() -> String {
+        gen_tasks(&[task("T001", "null", "[\"a\"]")])
+    }
+
+    #[test]
+    fn generate_strips_one_outer_fence_around_the_spec() {
+        for open in ["```markdown", "```md", "```", "````markdown"] {
+            let close = &open[..open.len() - open.trim_start_matches('`').len()];
+            let fenced = format!("{open}\n{SPEC}{close}");
+            let r = parse_generate_result(&gen_out(&fenced, &tasks_json())).unwrap();
+            assert_eq!(r.spec, SPEC.trim(), "{open}");
+        }
+        // CRLF output.
+        let crlf = gen_out(&format!("```markdown\n{SPEC}```"), &tasks_json()).replace('\n', "\r\n");
+        let r = parse_generate_result(&crlf).unwrap();
+        assert!(r.spec.starts_with("# Alerts") && !r.spec.contains("```"), "{:?}", r.spec);
+    }
+
+    #[test]
+    fn generate_keeps_an_unfenced_spec_as_written() {
+        let r = parse_generate_result(&gen_out(SPEC, &tasks_json())).unwrap();
+        assert_eq!(r.spec, SPEC.trim());
+    }
+
+    #[test]
+    fn generate_keeps_a_spec_that_only_contains_fences() {
+        // An inner fence, a spec ending with a fence, and a fence that is not
+        // Markdown, or whose closing line is not the block's last line.
+        let inner = SPEC.replace("Use a queue.", "Use a queue:\n```ts\nqueue.push(job)\n```");
+        let ends_fenced = format!("{SPEC}\n```bash\nnpm test\n```");
+        let not_markdown = format!("```text\n{SPEC}```");
+        let unclosed = format!("```markdown\n{SPEC}```\nAfter the fence.");
+        for spec in [inner.as_str(), ends_fenced.as_str()] {
+            let r = parse_generate_result(&gen_out(spec, &tasks_json())).unwrap();
+            assert_eq!(r.spec, spec.trim());
+        }
+        for spec in [not_markdown.as_str(), unclosed.as_str()] {
+            assert_eq!(strip_spec_fence(spec), spec);
+        }
+        // A longer closing fence does not match a shorter opening one.
+        let mismatched = format!("```markdown\n{SPEC}````");
+        assert_eq!(strip_spec_fence(&mismatched), mismatched);
     }
 
     #[test]

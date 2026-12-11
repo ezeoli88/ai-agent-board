@@ -545,13 +545,16 @@ pub const INTERRUPTED_RUN_MESSAGE: &str =
 ///
 /// Also persists one `warn` log event per reset spec through the same
 /// `event_logs` insert the SSE emitter uses, so the spec's log says why the
-/// run stopped. Status changes and events are one transaction. Returns how
-/// many specs were reset.
+/// run stopped, and for each spec left `failed` an `error` event with the
+/// same text: the run's failure reason, which the log stream replays as its
+/// terminal error (see `routes::specs::terminal_error_message`). Status
+/// changes and events are one transaction. Returns how many specs were reset.
 pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
     let now = chrono::Utc::now().to_rfc3339();
     let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
 
-    let ids: Vec<String> = {
+    // `(id, new status)` of every reset spec.
+    let reset: Vec<(String, String)> = {
         let mut stmt = tx
             .prepare(
                 "UPDATE specs SET status = CASE \
@@ -560,7 +563,7 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
                      ELSE ?2 END, \
                  updated_at = ?3 \
                  WHERE status = ?4 \
-                 RETURNING id",
+                 RETURNING id, status",
             )
             .map_err(AppError::Database)?;
         let rows = stmt
@@ -575,19 +578,24 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
                     SpecStage::Generate.as_str(),
                     SpecStage::Validate.as_str(),
                 ],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(AppError::Database)?;
         rows.collect::<Result<_, _>>().map_err(AppError::Database)?
     };
 
-    // Same shape as `SSEEmitter::emit_log`, so the spec log replays it.
-    let events: Vec<PersistEvent> = ids
-        .iter()
-        .map(|id| PersistEvent {
-            entity_id: id.clone(),
-            entity_type: "spec".to_string(),
-            event: SSEEvent {
+    let event = |id: &str, event: SSEEvent| PersistEvent {
+        entity_id: id.to_string(),
+        entity_type: "spec".to_string(),
+        event,
+        timestamp: now.clone(),
+    };
+    let mut events = Vec::new();
+    for (id, status) in &reset {
+        // Same shape as `SSEEmitter::emit_log`, so the spec log replays it.
+        events.push(event(
+            id,
+            SSEEvent {
                 event_type: SSEEventType::Log,
                 data: serde_json::json!({
                     "timestamp": now,
@@ -595,13 +603,22 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
                     "message": INTERRUPTED_RUN_MESSAGE,
                 }),
             },
-            timestamp: now.clone(),
-        })
-        .collect();
+        ));
+        // Same shape as `SSEEmitter::emit_error`.
+        if status == SpecStatus::Failed.as_str() {
+            events.push(event(
+                id,
+                SSEEvent {
+                    event_type: SSEEventType::Error,
+                    data: serde_json::json!({ "message": INTERRUPTED_RUN_MESSAGE }),
+                },
+            ));
+        }
+    }
     task_event_service::insert_events(&tx, &events)?;
 
     tx.commit().map_err(AppError::Database)?;
-    Ok(ids.len())
+    Ok(reset.len())
 }
 
 // ============================================================================
@@ -736,7 +753,10 @@ pub fn confirm_brief(
 
 /// Takes a confirmed brief back to the refine stage so the user can change
 /// it. Requires stage `generate` or `validate` and no run in progress. The
-/// brief and the conversation are kept.
+/// brief and the conversation are kept. A `failed` or `cancelled` status
+/// belonged to a generate or validate run, so it becomes `ready`: otherwise
+/// the refine stage would offer a Retry that runs a refine turn and may
+/// replace the brief the user confirmed.
 pub fn reopen_brief(conn: &Connection, spec_id: &str) -> Result<Spec, AppError> {
     let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
     let spec = get_spec_by_id(&tx, spec_id)?;
@@ -748,12 +768,16 @@ pub fn reopen_brief(conn: &Connection, spec_id: &str) -> Result<Spec, AppError> 
     }
     ensure_no_run_in_progress(&spec)?;
 
+    let status = matches!(spec.status, SpecStatus::Failed | SpecStatus::Cancelled)
+        .then_some(SpecStatus::Ready);
+
     // The generated spec and tasks stay stored; the validation no longer
     // matches the brief, so it is stale and any "send anyway" is void.
     let updated = update_spec(
         &tx,
         spec_id,
         &UpdateSpecInput {
+            status,
             stage: Some(SpecStage::Refine),
             brief_confirmed_at: Some(None),
             generate_messages: Some(Vec::new()),
@@ -1919,6 +1943,10 @@ mod tests {
         let after = get_spec_by_id(&conn, &spec.id).unwrap();
         assert_eq!(after.status, SpecStatus::Ready);
         assert_eq!(after.draft_spec.as_deref(), Some("# Spec from the last run"));
+        // Not failed, so no failure reason: only the warning.
+        let events = task_event_service::get_events_for_entity(&conn, &spec.id).unwrap();
+        let types: Vec<SSEEventType> = events.into_iter().map(|e| e.event_type).collect();
+        assert_eq!(types, vec![SSEEventType::Log]);
     }
 
     #[test]
@@ -1957,7 +1985,7 @@ mod tests {
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 2);
         assert_eq!(status_of(&conn, &with_draft.id), SpecStatus::Failed);
         assert_eq!(status_of(&conn, &without_draft.id), SpecStatus::Failed);
-        assert_eq!(task_event_service::get_events_for_entity(&conn, &with_draft.id).unwrap().len(), 1);
+        assert_eq!(task_event_service::get_events_for_entity(&conn, &with_draft.id).unwrap().len(), 2);
     }
 
     #[test]
@@ -1981,16 +2009,20 @@ mod tests {
     }
 
     #[test]
-    fn test_reset_interrupted_specs_logs_a_warning_per_spec() {
+    fn test_reset_interrupted_specs_logs_a_warning_and_an_error_per_spec() {
         let conn = setup_db();
         let spec = generating_spec(&conn, SpecStage::Generate, Some("# Spec"), None);
 
         reset_interrupted_specs(&conn).unwrap();
         let events = task_event_service::get_events_for_entity(&conn, &spec.id).unwrap();
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         assert_eq!(events[0].event_type, SSEEventType::Log);
         assert_eq!(events[0].data["level"], "warn");
         assert_eq!(events[0].data["message"], INTERRUPTED_RUN_MESSAGE);
+        // The error is the run's failure reason (the log stream's terminal
+        // error, the dashboard's failed box).
+        assert_eq!(events[1].event_type, SSEEventType::Error);
+        assert_eq!(events[1].data["message"], INTERRUPTED_RUN_MESSAGE);
     }
 
     // ------------------------------------------------------------------------
@@ -2279,6 +2311,32 @@ mod tests {
         let stored = get_spec_by_id(&conn, &spec.id).unwrap();
         assert_eq!(stored.stage, SpecStage::Refine);
         assert_eq!(stored.brief_confirmed_at, None);
+    }
+
+    #[test]
+    fn reopen_brief_after_a_failed_or_cancelled_run_is_ready() {
+        let conn = migrated_db();
+        for status in [SpecStatus::Failed, SpecStatus::Cancelled] {
+            let spec = spec_with_proposed_brief(&conn, "# B");
+            confirm_brief(&conn, &spec.id, None).unwrap();
+            set_status(&conn, &spec.id, status.clone());
+
+            let after = reopen_brief(&conn, &spec.id).unwrap();
+
+            // The generate/validate run's failure is not the refine stage's:
+            // ready, waiting for the user to confirm the brief again.
+            assert_eq!(after.status, SpecStatus::Ready, "{status}");
+            assert_eq!(after.stage, SpecStage::Refine, "{status}");
+            assert_eq!(status_of(&conn, &spec.id), SpecStatus::Ready, "{status}");
+        }
+
+        // Other statuses are kept.
+        for status in [SpecStatus::Ready, SpecStatus::Draft] {
+            let spec = spec_with_proposed_brief(&conn, "# B");
+            confirm_brief(&conn, &spec.id, None).unwrap();
+            set_status(&conn, &spec.id, status.clone());
+            assert_eq!(reopen_brief(&conn, &spec.id).unwrap().status, status);
+        }
     }
 
     #[test]

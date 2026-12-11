@@ -499,11 +499,14 @@ async fn send_feedback(
 /// `{ "brief": string | null }`: the user's edit, or `null` to keep the
 /// stored text), move the spec to stage `generate` and start generating.
 ///
-/// The run's agent and workspace are resolved first, so an agent that cannot
-/// run refuses the confirm and nothing changes. Once confirmed, the confirm
-/// stands: if the generate run then fails to start, the error goes to the
-/// spec's log and the response is still the spec as stored (Retry starts
-/// generate again).
+/// Refused while an earlier agent of the spec is still tracked, like
+/// `/generate`. The run's agent and workspace are resolved first, so an agent
+/// that cannot run refuses the confirm and nothing changes. Once confirmed,
+/// the confirm stands: if the generate run then fails to start,
+/// [`start_spec_agent`] puts the reason in the spec's log and the response is
+/// still the spec as stored (Retry starts generate again). A claim refused
+/// after the confirm (another request changed the spec first: a run started,
+/// or the brief was reopened) or a database error is only logged here.
 async fn confirm_brief(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -516,6 +519,9 @@ async fn confirm_brief(
         .db
         .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
         .await?;
+    // Like `/generate`: `start_agent` would refuse only after the confirm and
+    // the claim, leaving the spec `generating` with no agent.
+    spec_runs::ensure_no_tracked_agent(&state, &id).await?;
     let setup = prepare_spec_run(&state, &spec).await?;
 
     let spec_id = id.clone();
@@ -528,10 +534,6 @@ async fn confirm_brief(
         Ok(spec) => spec,
         Err(e) => {
             warn!(id = %id, error = %e, "Could not start generate after the brief was confirmed");
-            state
-                .sse_emitter
-                .emit_error(&id, &format!("Could not start generate: {e}"))
-                .await;
             let spec_id = id.clone();
             state
                 .db
@@ -764,7 +766,9 @@ async fn approve_spec(
 /// GET /api/specs/:id/logs - SSE stream of spec log events.
 ///
 /// Follows the same pattern as task_logs_stream in tasks.rs:
-/// 1. Replays historical events (logs, chat messages, tool activity)
+/// 1. Replays the latest run's events (logs, chat messages, tool activity):
+///    those after the last `status: generating` (see [`latest_run_start`]),
+///    or the whole history when no run start is stored
 /// 2. Sends current spec status
 /// 3. If terminal, sends terminal event (for a failed or cancelled spec, the
 ///    last run's own error: see [`terminal_error_message`]); otherwise streams
@@ -821,9 +825,12 @@ async fn spec_logs_stream(
     // 3. Subscribe to new events
     let rx = state.sse_emitter.subscribe(&id).await;
 
-    // Build replay events: filter OUT terminal events
+    // Build replay events: only the latest run's (the log shows the current
+    // run, not the spec's whole history), and no terminal events.
+    let replay_from = latest_run_start(&history).map_or(0, |start| start + 1);
     let mut replay_events: Vec<Result<Event, Infallible>> = history
         .into_iter()
+        .skip(replay_from)
         .filter(|event| {
             !matches!(
                 event.event_type,
@@ -1022,7 +1029,9 @@ async fn begin_refine_turn(
 }
 
 /// Starts the agent of a spec already marked `generating` and tells its log
-/// stream. If the start fails the spec is put back (see
+/// stream. If the start fails, the reason goes to the spec's log as an
+/// `error` (after the run's `status: generating`, so the log stream replays it
+/// as the run's failure reason after a reload), the spec is put back (see
 /// [`restore_status_after_failed_start`]) and the start error is returned.
 pub(crate) async fn start_spec_agent(
     state: &AppState,
@@ -1037,6 +1046,10 @@ pub(crate) async fn start_spec_agent(
         .start_agent(AgentEntityContext::Spec { spec_id: id.to_string() }, runner_options)
         .await
     {
+        state
+            .sse_emitter
+            .emit_error(id, &format!("Could not start the agent: {e}"))
+            .await;
         restore_status_after_failed_start(state, id, previous).await;
         return Err(e);
     }
@@ -1076,15 +1089,21 @@ fn ready_complete_message(stage: &SpecStage) -> &'static str {
     }
 }
 
+/// Index of the last `status: generating` event in a spec's history: where
+/// its latest run started. `None` when no run start is stored.
+fn latest_run_start(history: &[SSEEvent]) -> Option<usize> {
+    history.iter().rposition(|e| {
+        e.event_type == SSEEventType::Status && e.data["status"] == "generating"
+    })
+}
+
 /// Text of the `error` event the log stream ends with for a `failed` or
 /// `cancelled` spec: the message of the last `error` stored after the last
-/// `status: generating` (the latest run's start), so an earlier run's error
-/// is never reused. Without one, stage-neutral text for the status.
+/// `status: generating` (the latest run's start, see [`latest_run_start`]),
+/// so an earlier run's error is never reused. Without one, stage-neutral text
+/// for the status.
 fn terminal_error_message(history: &[SSEEvent], status: &SpecStatus) -> String {
-    let latest_run_start = history.iter().rposition(|e| {
-        e.event_type == SSEEventType::Status && e.data["status"] == "generating"
-    });
-    latest_run_start
+    latest_run_start(history)
         .and_then(|start| {
             history[start + 1..]
                 .iter()

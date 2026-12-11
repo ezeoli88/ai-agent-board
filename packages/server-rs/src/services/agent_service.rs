@@ -244,6 +244,26 @@ impl AgentService {
         Ok(())
     }
 
+    /// Test-only: tracks an agent for `entity_id` without running anything, as
+    /// if an earlier run were still going, so `is_running` is true and
+    /// `start_agent` refuses a second run.
+    #[cfg(test)]
+    pub(crate) async fn track_for_test(&self, entity_id: &str) {
+        let (feedback_tx, _) = tokio::sync::mpsc::channel(1);
+        let now = Instant::now();
+        self.active_agents.write().await.insert(
+            entity_id.to_string(),
+            AgentTracking {
+                task_id: entity_id.to_string(),
+                started_at: now,
+                timeout_at: now + DEFAULT_TIMEOUT,
+                warning_sent: false,
+                cancel_token: tokio_util::sync::CancellationToken::new(),
+                feedback_tx,
+            },
+        );
+    }
+
     /// Records a log entry for a task.
     async fn log(
         &self,
@@ -514,8 +534,9 @@ fn notify_run_finished(
 }
 
 /// The stage of a spec, or `None` when there is no database or the spec
-/// cannot be read (e.g. it was deleted mid-run; the default path then finds
-/// no row to update and emits nothing).
+/// cannot be read (e.g. it was deleted mid-run). With `None`,
+/// [`parse_stage_output`] fails the run; for a deleted spec the status update
+/// then finds no row, so nothing is emitted.
 async fn spec_stage(db: &Option<Database>, spec_id: &str) -> Option<SpecStage> {
     let db = db.as_ref()?;
     let id = spec_id.to_string();

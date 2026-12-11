@@ -868,6 +868,89 @@ mod router_tests {
     }
 
     // ------------------------------------------------------------------------
+    // Confirm brief
+    // ------------------------------------------------------------------------
+
+    /// A refine spec whose agent proposed a brief with every category clear:
+    /// ready to confirm.
+    fn proposed_brief(agent_type: Option<&str>) -> UpdateSpecInput {
+        use crate::models::sdd::{BriefCategories, BriefState, CategoryState};
+        let clear = CategoryState::Clear;
+        UpdateSpecInput {
+            agent_type: Some(agent_type.map(String::from)),
+            status: Some(SpecStatus::Ready),
+            brief: Some(Some("# Email alerts".into())),
+            brief_state: Some(Some(BriefState {
+                categories: BriefCategories {
+                    problem: clear,
+                    user: clear,
+                    done_criteria: clear,
+                    out_of_scope: clear,
+                    constraints: clear,
+                    ui_flow: clear,
+                },
+                security_findings: vec![],
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// Asserts the spec is still an unconfirmed, idle refine spec and its log
+    /// is empty.
+    async fn assert_confirm_changed_nothing(state: &AppState, id: &str) {
+        let spec = load_spec(state, id).await;
+        assert_eq!(spec.stage, SpecStage::Refine);
+        assert_eq!(spec.status, SpecStatus::Ready);
+        assert_eq!(spec.brief.as_deref(), Some("# Email alerts"));
+        assert_eq!(spec.brief_confirmed_at, None);
+        assert!(state.sse_emitter.get_history(id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirm_while_an_earlier_agent_is_tracked_is_a_conflict() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        let id = seed_spec(&state, proposed_brief(None)).await;
+        state.agent_service.track_for_test(&id).await;
+        let router = build_router(state.clone(), None);
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            &format!("/api/specs/{id}/confirm-brief"),
+            Some(json!({ "brief": null })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["message"], STILL_RUNNING);
+        assert_confirm_changed_nothing(&state, &id).await;
+    }
+
+    #[tokio::test]
+    async fn confirm_refused_by_an_unavailable_agent_changes_nothing() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        // MiniMax cannot run specs: the confirm is refused at its first check.
+        let id = seed_spec(&state, proposed_brief(Some("minimax"))).await;
+        let router = build_router(state.clone(), None);
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            &format!("/api/specs/{id}/confirm-brief"),
+            Some(json!({ "brief": "# Email alerts, edited" })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["message"],
+            "minimax can't run specs read-only. Pick Claude Code, Codex, Copilot or Gemini."
+        );
+        // The edit is not saved either.
+        assert_confirm_changed_nothing(&state, &id).await;
+    }
+
+    // ------------------------------------------------------------------------
     // Run-finished listener (auto-validate)
     // ------------------------------------------------------------------------
 
@@ -1045,6 +1128,65 @@ mod router_tests {
         replayed_messages(state, id, "error").await
     }
 
+    fn chat_event(content: &str) -> SSEEvent {
+        SSEEvent {
+            event_type: SSEEventType::ChatMessage,
+            data: json!({ "id": content, "role": "assistant", "content": content, "timestamp": "t" }),
+        }
+    }
+
+    /// The `content` of every chat message the log stream of `id` replays.
+    async fn replayed_chat(state: &AppState, id: &str) -> Vec<String> {
+        let router = build_router(state.clone(), None);
+        let (status, body) = fetch(&router, &format!("/api/specs/{id}/logs")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        sse_events(&body)
+            .into_iter()
+            .filter(|(event, _)| event == "chat_message")
+            .map(|(_, data)| data["content"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn log_stream_replays_only_the_latest_runs_output() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Ready)).await;
+        for event in [
+            status_event("generating"),
+            log_event("FIRST RUN LOG"),
+            chat_event("FIRST RUN CHAT"),
+            status_event("ready"),
+            status_event("generating"),
+            log_event("SECOND RUN LOG"),
+            chat_event("SECOND RUN CHAT"),
+            status_event("ready"),
+        ] {
+            state.sse_emitter.store_event_no_persist(&id, event).await;
+        }
+
+        assert_eq!(replayed_messages(&state, &id, "log").await, vec!["SECOND RUN LOG"]);
+        assert_eq!(replayed_chat(&state, &id).await, vec!["SECOND RUN CHAT"]);
+    }
+
+    #[tokio::test]
+    async fn log_stream_without_a_run_start_replays_everything() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Ready)).await;
+        // After a restart, from rows stored before runs recorded their start.
+        persist_events(
+            &state,
+            &id,
+            vec![log_event("OLD LOG"), chat_event("OLD CHAT"), log_event("NEWER LOG")],
+        )
+        .await;
+
+        assert_eq!(
+            replayed_messages(&state, &id, "log").await,
+            vec!["OLD LOG", "NEWER LOG"]
+        );
+        assert_eq!(replayed_chat(&state, &id).await, vec!["OLD CHAT"]);
+    }
+
     #[tokio::test]
     async fn log_stream_replays_the_failure_reason_of_the_last_run() {
         let state = migrated_test_state(&unique_data_dir()).await;
@@ -1093,6 +1235,83 @@ mod router_tests {
             replayed_messages(&state, &id, "log").await,
             vec!["Reading the repository"]
         );
+    }
+
+    #[tokio::test]
+    async fn log_stream_replays_why_a_restart_failed_the_run() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Generating)).await;
+        // The run was going when the server stopped.
+        persist_events(&state, &id, vec![status_event("generating"), log_event("Reading the repository")])
+            .await;
+
+        state
+            .db
+            .call(spec_service::reset_interrupted_specs)
+            .await
+            .unwrap();
+
+        assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Failed);
+        assert_eq!(
+            replayed_errors(&state, &id).await,
+            vec![spec_service::INTERRUPTED_RUN_MESSAGE]
+        );
+    }
+
+    /// Runner options that never run: every test that passes them has the
+    /// agent service refuse the start first.
+    fn unused_runner_options(id: &str) -> crate::services::agent_service::RunnerOptions {
+        crate::services::agent_service::RunnerOptions::CLI(crate::agent::CLIRunnerOptions {
+            entity_id: id.to_string(),
+            agent_type: crate::agent::AgentType::ClaudeCode,
+            prompt: String::new(),
+            model: None,
+            effort: None,
+            cwd: unique_data_dir(),
+            env: std::collections::HashMap::new(),
+            plan_only: true,
+            read_dirs: vec![],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_failed_agent_start_is_stored_as_the_runs_failure_reason() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        // As a `begin_*` claim leaves it, while an earlier agent is still tracked.
+        let id = seed_spec(&state, validate_stage(SpecStatus::Generating)).await;
+        state.agent_service.track_for_test(&id).await;
+
+        let err = routes::specs::start_spec_agent(
+            &state,
+            &id,
+            SpecStatus::Ready,
+            unused_runner_options(&id),
+        )
+        .await
+        .unwrap_err();
+
+        let expected = format!("Could not start the agent: {err}");
+        let errors: Vec<String> = state
+            .sse_emitter
+            .get_history(&id)
+            .await
+            .into_iter()
+            .filter(|e| matches!(e.event_type, SSEEventType::Error))
+            .map(|e| e.data["message"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(errors, vec![expected.clone()]);
+
+        // Stored after the run's start, so a reload of the failed spec shows it.
+        let spec_id = id.clone();
+        state
+            .db
+            .call(move |conn| {
+                let failed = UpdateSpecInput { status: Some(SpecStatus::Failed), ..Default::default() };
+                spec_service::update_spec(conn, &spec_id, &failed)
+            })
+            .await
+            .unwrap();
+        assert_eq!(replayed_errors(&state, &id).await, vec![expected]);
     }
 
     #[tokio::test]

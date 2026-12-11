@@ -138,7 +138,7 @@ async fn load_spec(state: &AppState, spec_id: &str) -> Result<Spec, AppError> {
 /// Refuses a run while an earlier agent of the spec is still tracked (it may
 /// have stored its result already): `start_agent` would refuse it only after
 /// the status flip.
-async fn ensure_no_tracked_agent(state: &AppState, spec_id: &str) -> Result<(), AppError> {
+pub(crate) async fn ensure_no_tracked_agent(state: &AppState, spec_id: &str) -> Result<(), AppError> {
     if state.agent_service.is_running(spec_id).await {
         return Err(AppError::Conflict(spec_service::AGENT_STILL_RUNNING.to_string()));
     }

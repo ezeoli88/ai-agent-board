@@ -120,8 +120,15 @@ pub struct CreateSpecInput {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateSpecInput {
     pub title: Option<String>,
+    /// The agent's draft: set only by server code (run results), never by a
+    /// client body, which could otherwise bypass the stale mark `final_spec`
+    /// edits get (see `routes::specs::update_spec`).
+    #[serde(skip_deserializing)]
     pub draft_spec: Option<Option<String>>,
     pub final_spec: Option<Option<String>>,
+    /// The run state: set only by server code (run claims and results),
+    /// never by a client body, which could otherwise fake or clear a run.
+    #[serde(skip_deserializing)]
     pub status: Option<SpecStatus>,
     pub task_id: Option<Option<String>>,
     pub approved_at: Option<Option<String>>,
@@ -178,7 +185,8 @@ mod tests {
     #[test]
     fn update_input_ignores_fields_only_the_server_sets() {
         let input: UpdateSpecInput = serde_json::from_str(
-            r##"{"title":"T","stage":"sent","brief":"# B","brief_confirmed_at":"2026-12-11T00:00:00Z",
+            r##"{"title":"T","draft_spec":"# Agent draft","status":"generating",
+                "stage":"sent","brief":"# B","brief_confirmed_at":"2026-12-11T00:00:00Z",
                 "brief_state":{"categories":{"problem":"clear","user":"clear","done_criteria":"clear",
                 "out_of_scope":"clear","constraints":"clear","ui_flow":"clear"}},
                 "refine_messages":[{"role":"user","content":"x","at":"t"}],
@@ -189,6 +197,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(input.title.as_deref(), Some("T"));
+        assert_eq!(input.draft_spec, None);
+        assert_eq!(input.status, None);
         assert_eq!(input.stage, None);
         assert_eq!(input.brief, None);
         assert_eq!(input.brief_state, None);
