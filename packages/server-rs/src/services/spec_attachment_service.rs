@@ -182,6 +182,18 @@ pub fn remove_spec_dir(base_dir: &Path, spec_id: &str) -> std::io::Result<()> {
     }
 }
 
+/// Removes the attachment directories of specs that were deleted in bulk
+/// (their rows are already gone). Best effort: a directory that cannot be
+/// removed is logged and skipped; a missing one is not an error. Nothing
+/// else under `base_dir` is touched.
+pub fn remove_spec_dirs(base_dir: &Path, spec_ids: &[String]) {
+    for spec_id in spec_ids {
+        if let Err(e) = remove_spec_dir(base_dir, spec_id) {
+            warn!(spec_id = %spec_id, error = %e, "Failed to remove spec attachments directory");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +274,22 @@ mod tests {
         remove_spec_dir(&base, &spec_id).unwrap();
         assert!(!base.join(&spec_id).exists());
         remove_spec_dir(&base, &spec_id).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_spec_dirs_deletes_only_the_given_specs_dirs() {
+        let (conn, base, spec_id) = fixture();
+        save_attachment(&conn, &base, &spec_id, "a.txt", b"x").unwrap();
+        let kept = base.join("unrelated-spec");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("keep.md"), b"keep").unwrap();
+
+        // A spec without attachments has no directory: not an error.
+        remove_spec_dirs(&base, &[spec_id.clone(), "never-had-files".to_string()]);
+
+        assert!(!base.join(&spec_id).exists());
+        assert_eq!(std::fs::read(kept.join("keep.md")).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&base);
     }
 

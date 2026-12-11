@@ -34,7 +34,7 @@ use crate::error::AppError;
 use crate::models::repository::{
     CreateRepositoryInput, LearnedPattern, Repository, UpdateRepositoryInput,
 };
-use crate::services::spec_service;
+use crate::services::{spec_attachment_service, spec_service};
 use crate::AppState;
 
 // ============================================================================
@@ -427,15 +427,19 @@ async fn delete_repo(
                 return Err(AppError::NotFound("Repository not found".to_string()));
             }
 
-            info!(id = %id, deleted_specs, "Repository deleted");
+            info!(id = %id, deleted_specs = deleted_specs.len(), "Repository deleted");
             Ok(deleted_specs)
         })
         .await?;
 
+    // The transaction committed: the attachment rows went with their specs
+    // (ON DELETE CASCADE), now remove their files.
+    spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted_specs);
+
     state
         .data_emitter
         .emit_change("repo", "deleted", Some(&id_for_emit));
-    if deleted_specs > 0 {
+    if !deleted_specs.is_empty() {
         state.data_emitter.emit_change("spec", "deleted", None);
     }
 

@@ -18,7 +18,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::error::AppError;
-use crate::services::spec_service;
+use crate::services::{spec_attachment_service, spec_service};
 use crate::utils::agent_validation;
 use crate::AppState;
 
@@ -230,15 +230,16 @@ async fn import_data(
     };
     let repositories_data = body.repositories;
 
-    let imported = state
+    let (imported, deleted_specs) = state
         .db
         .with_transaction(move |conn| {
+            let mut deleted_specs = Vec::new();
             if !merge {
                 // Delete in correct order due to foreign key constraints.
                 // Specs are not exported, so a full import drops them too.
                 conn.execute("DELETE FROM event_logs", [])
                     .map_err(AppError::Database)?;
-                spec_service::delete_all_specs(conn)?;
+                deleted_specs = spec_service::delete_all_specs(conn)?;
                 conn.execute("DELETE FROM tasks", [])
                     .map_err(AppError::Database)?;
                 conn.execute("DELETE FROM repositories", [])
@@ -271,13 +272,17 @@ async fn import_data(
                 "Import completed"
             );
 
-            Ok(ImportCounts {
+            let counts = ImportCounts {
                 tasks: tasks_inserted,
                 event_logs: event_logs_inserted,
                 repositories: repos_inserted,
-            })
+            };
+            Ok((counts, deleted_specs))
         })
         .await?;
+
+    // Committed: remove the deleted specs' attachment files.
+    spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted_specs);
 
     Ok(Json(ImportResponse {
         success: true,
@@ -301,7 +306,7 @@ async fn delete_all_data(
         ));
     }
 
-    let deleted = state
+    let (deleted, deleted_specs) = state
         .db
         .with_transaction(|conn| {
             // Count before deleting
@@ -318,7 +323,7 @@ async fn delete_all_data(
             // Delete in correct order for foreign keys
             conn.execute("DELETE FROM event_logs", [])
                 .map_err(AppError::Database)?;
-            spec_service::delete_all_specs(conn)?;
+            let deleted_specs = spec_service::delete_all_specs(conn)?;
             conn.execute("DELETE FROM tasks", [])
                 .map_err(AppError::Database)?;
             conn.execute("DELETE FROM repositories", [])
@@ -328,16 +333,21 @@ async fn delete_all_data(
                 tasks = count_tasks,
                 event_logs = count_event_logs,
                 repositories = count_repos,
+                specs = deleted_specs.len(),
                 "All data deleted"
             );
 
-            Ok(DeleteCounts {
+            let counts = DeleteCounts {
                 tasks: count_tasks,
                 event_logs: count_event_logs,
                 repositories: count_repos,
-            })
+            };
+            Ok((counts, deleted_specs))
         })
         .await?;
+
+    // Committed: remove the deleted specs' attachment files.
+    spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted_specs);
 
     Ok(Json(DeleteResponse {
         success: true,

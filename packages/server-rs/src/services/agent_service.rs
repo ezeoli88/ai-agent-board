@@ -1107,6 +1107,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refine_completion_with_a_brief_stores_it_and_sets_ready() {
+        const BRIEF_OUTPUT: &str = "All clear.\n---REFINE_STATE_START---\n{\"categories\":{\"problem\":\"clear\",\"user\":\"clear\",\"done_criteria\":\"clear\",\"out_of_scope\":\"clear\",\"constraints\":\"clear\",\"ui_flow\":\"clear\"},\"security_findings\":[],\"question\":null,\"brief\":\"# Email alerts brief\"}\n---REFINE_STATE_END---";
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Refine).await;
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(&success(BRIEF_OUTPUT), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Ready);
+        assert_eq!(spec.stage, SpecStage::Refine);
+        assert_eq!(spec.brief.as_deref(), Some("# Email alerts brief"));
+        assert_eq!(spec.brief_confirmed_at, None);
+        let state = spec.brief_state.expect("brief_state stored");
+        assert!(state.categories.all_clear());
+        assert!(state.security_findings.is_empty());
+        // A brief is not a question: the conversation is unchanged.
+        assert!(spec.refine_messages.is_empty());
+        assert_eq!(spec.draft_spec, None);
+        let history = sse.get_history(&spec_id).await;
+        assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "ready" })]);
+        assert!(events_of(&history, SSEEventType::Error).is_empty());
+    }
+
+    #[tokio::test]
     async fn refine_completion_with_invalid_output_fails_with_a_readable_error() {
         let (db, spec_id) = db_with_generating_spec(SpecStage::Refine).await;
         let sse = Arc::new(SSEEmitter::new());

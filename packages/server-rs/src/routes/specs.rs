@@ -1153,9 +1153,10 @@ async fn set_generating(state: &AppState, id: &str) -> Result<(), AppError> {
 }
 
 /// Undoes [`set_generating`] / `begin_refine_turn` after `start_agent`
-/// failed, putting the spec
-/// back to `previous` (draft, or ready if it had a draft) so the user can
-/// retry. If an agent is running for the spec, a concurrent request started
+/// failed (see `spec_service::restore_after_failed_start`): a refine-stage
+/// spec becomes `failed` so Retry re-runs the turn with the answer already
+/// stored; other stages go back to `previous` (draft, or ready if it had a
+/// draft). If an agent is running for the spec, a concurrent request started
 /// it and `generating` is accurate, so nothing changes. Best effort: the
 /// caller returns the start error either way.
 async fn restore_status_after_failed_start(state: &AppState, id: &str, previous: SpecStatus) {
@@ -1164,18 +1165,13 @@ async fn restore_status_after_failed_start(state: &AppState, id: &str, previous:
     }
 
     let spec_id = id.to_string();
-    let status_name = previous.as_str();
-    let update = UpdateSpecInput {
-        status: Some(previous),
-        ..Default::default()
-    };
     match state
         .db
-        .call(move |conn| spec_service::update_spec(conn, &spec_id, &update))
+        .call(move |conn| spec_service::restore_after_failed_start(conn, &spec_id, previous))
         .await
     {
-        Ok(_) => {
-            state.sse_emitter.emit_status(id, status_name).await;
+        Ok(spec) => {
+            state.sse_emitter.emit_status(id, spec.status.as_str()).await;
             state.data_emitter.emit_change("spec", "updated", Some(id));
         }
         Err(e) => {

@@ -416,29 +416,45 @@ pub fn delete_spec(conn: &Connection, id: &str) -> Result<Vec<String>, AppError>
 
 /// Deletes every spec of a repository, unlinking the tasks created from them
 /// (see [`delete_spec`]), so the repository itself can be deleted:
-/// `specs.repository_id` references it. Returns how many specs were deleted.
+/// `specs.repository_id` references it. Returns the IDs of the deleted specs,
+/// so the caller can remove their attachment directories once the
+/// transaction commits (the attachment rows go with the specs, the files do
+/// not).
 ///
 /// Part of a larger delete: run it in the caller's transaction.
-pub fn delete_specs_for_repository(conn: &Connection, repository_id: &str) -> Result<usize, AppError> {
+pub fn delete_specs_for_repository(conn: &Connection, repository_id: &str) -> Result<Vec<String>, AppError> {
     conn.execute(
         "UPDATE tasks SET spec_id = NULL \
          WHERE spec_id IN (SELECT id FROM specs WHERE repository_id = ?1)",
         [repository_id],
     )
     .map_err(AppError::Database)?;
-    conn.execute("DELETE FROM specs WHERE repository_id = ?1", [repository_id])
-        .map_err(AppError::Database)
+    delete_specs_returning_ids(conn, "DELETE FROM specs WHERE repository_id = ?1 RETURNING id", &[&repository_id])
 }
 
 /// Deletes every spec, unlinking all tasks created from one, so tasks and
 /// repositories can be deleted next: `specs.task_id` and
-/// `specs.repository_id` reference them. Returns how many specs were deleted.
+/// `specs.repository_id` reference them. Returns the IDs of the deleted specs
+/// (see [`delete_specs_for_repository`]).
 ///
 /// Part of a larger delete: run it in the caller's transaction.
-pub fn delete_all_specs(conn: &Connection) -> Result<usize, AppError> {
+pub fn delete_all_specs(conn: &Connection) -> Result<Vec<String>, AppError> {
     conn.execute("UPDATE tasks SET spec_id = NULL WHERE spec_id IS NOT NULL", [])
         .map_err(AppError::Database)?;
-    conn.execute("DELETE FROM specs", []).map_err(AppError::Database)
+    delete_specs_returning_ids(conn, "DELETE FROM specs RETURNING id", &[])
+}
+
+/// Runs a `DELETE … RETURNING id` on `specs` and collects the IDs.
+fn delete_specs_returning_ids(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::types::ToSql],
+) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn.prepare(sql).map_err(AppError::Database)?;
+    let rows = stmt
+        .query_map(params, |row| row.get(0))
+        .map_err(AppError::Database)?;
+    rows.collect::<Result<_, _>>().map_err(AppError::Database)
 }
 
 /// Marks a spec `cancelled`, but only if it is still `generating`, in one
@@ -464,10 +480,12 @@ pub const INTERRUPTED_RUN_MESSAGE: &str =
 /// `generating` spec was interrupted (crash, kill) and would otherwise show
 /// "Generating" forever.
 ///
-/// - `ready` if it has a non-empty draft (from its last successful run; ready
-///   without a task is refinable) or a task (it was approved: ready with a
-///   task is its approved state, while `draft` would let it be approved into
-///   a second task);
+/// - `failed` in stage `refine`, so Retry re-runs the interrupted turn from
+///   the stored conversation (see [`restore_after_failed_start`]);
+/// - otherwise `ready` if it has a non-empty draft (from its last successful
+///   run; ready without a task is refinable) or a task (it was approved: ready
+///   with a task is its approved state, while `draft` would let it be approved
+///   into a second task);
 /// - `draft` otherwise.
 ///
 /// Also persists one `warn` log event per reset spec through the same
@@ -482,6 +500,7 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
         let mut stmt = tx
             .prepare(
                 "UPDATE specs SET status = CASE \
+                     WHEN stage = ?5 THEN ?6 \
                      WHEN task_id IS NOT NULL OR TRIM(COALESCE(draft_spec, '')) <> '' THEN ?1 \
                      ELSE ?2 END, \
                  updated_at = ?3 \
@@ -496,6 +515,8 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
                     SpecStatus::Draft.as_str(),
                     now,
                     SpecStatus::Generating.as_str(),
+                    SpecStage::Refine.as_str(),
+                    SpecStatus::Failed.as_str(),
                 ],
                 |row| row.get(0),
             )
@@ -592,6 +613,9 @@ pub fn apply_refine_result(
             at: chrono::Utc::now().to_rfc3339(),
         });
         update.refine_messages = Some(messages);
+        // A new question means the brief is open again: an earlier proposal
+        // is stale and must not stay confirmable.
+        update.brief = Some(None);
     }
     if let Some(brief) = &result.brief {
         update.brief = Some(Some(brief.clone()));
@@ -602,9 +626,15 @@ pub fn apply_refine_result(
     Ok(updated)
 }
 
+/// Shown when the user confirms a brief while a category is still open.
+pub const BRIEF_HAS_OPEN_QUESTIONS: &str =
+    "The brief still has open questions. Answer the agent before confirming.";
+
 /// Confirms the proposed brief, optionally with the user's edit, and moves the
-/// spec to stage `generate`. Requires stage `refine`, no run in progress and a
-/// non-blank brief (the edit if given, otherwise the stored one).
+/// spec to stage `generate`. Requires stage `refine`, no run in progress, a
+/// non-blank brief (the edit if given, otherwise the stored one) and every
+/// category of the stored `brief_state` clear; an open category is a conflict
+/// with [`BRIEF_HAS_OPEN_QUESTIONS`].
 pub fn confirm_brief(
     conn: &Connection,
     spec_id: &str,
@@ -624,6 +654,13 @@ pub fn confirm_brief(
         return Err(AppError::Validation(
             "There is no brief to confirm yet. Answer the agent's questions first.".to_string(),
         ));
+    }
+    let all_clear = spec
+        .brief_state
+        .as_ref()
+        .is_some_and(|state| state.categories.all_clear());
+    if !all_clear {
+        return Err(AppError::Conflict(BRIEF_HAS_OPEN_QUESTIONS.to_string()));
     }
 
     let updated = update_spec(
@@ -749,6 +786,36 @@ pub fn begin_refine_turn(
         spec: updated,
         previous_status,
     })
+}
+
+/// Puts a spec back after its agent failed to start (undoes
+/// [`begin_refine_turn`] or a legacy run's status flip), in one transaction.
+///
+/// In stage `refine` the spec becomes `failed`, whatever it was before: Retry
+/// then re-runs the turn from the stored conversation, so an answer already
+/// saved by `begin_refine_turn` is neither lost nor sent (and stored) twice.
+/// Other stages go back to `previous_status`.
+pub fn restore_after_failed_start(
+    conn: &Connection,
+    spec_id: &str,
+    previous_status: SpecStatus,
+) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    let status = match spec.stage {
+        SpecStage::Refine => SpecStatus::Failed,
+        _ => previous_status,
+    };
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            status: Some(status),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
 }
 
 fn ensure_no_run_in_progress(spec: &Spec) -> Result<(), AppError> {
@@ -1250,27 +1317,60 @@ mod tests {
         assert!(get_spec_by_id(&conn, &spec.id).is_err());
     }
 
+    fn sorted(mut ids: Vec<String>) -> Vec<String> {
+        ids.sort();
+        ids
+    }
+
     #[test]
     fn test_delete_specs_for_repository_lets_the_repository_be_deleted() {
         let conn = migrated_db();
-        let (_, task_id) = approved_spec(&conn, "task-1");
-        spec_with_status(&conn, SpecStatus::Draft);
+        conn.execute(
+            "INSERT INTO repositories (id, name, url) VALUES ('repo-2', 'Other', 'file:///other')",
+            [],
+        )
+        .unwrap();
+        let (approved_id, task_id) = approved_spec(&conn, "task-1");
+        let draft = spec_with_status(&conn, SpecStatus::Draft);
+        let other = create_spec(
+            &conn,
+            &CreateSpecInput {
+                repository_id: "repo-2".into(),
+                user_input: "other idea".into(),
+                title: None,
+                agent_type: None,
+                agent_model: None,
+                agent_effort: None,
+            },
+        )
+        .unwrap();
 
-        assert_eq!(delete_specs_for_repository(&conn, "repo-1").unwrap(), 2);
+        let deleted = delete_specs_for_repository(&conn, "repo-1").unwrap();
 
+        // The ids of exactly the deleted specs, so the caller can remove
+        // their attachment directories.
+        assert_eq!(sorted(deleted), sorted(vec![approved_id, draft.id]));
         assert!(get_all_specs(&conn, Some("repo-1")).unwrap().is_empty());
+        assert!(get_spec_by_id(&conn, &other.id).is_ok());
         assert_eq!(task_spec_id(&conn, &task_id), None);
         conn.execute("DELETE FROM repositories WHERE id = 'repo-1'", []).unwrap();
     }
 
     #[test]
+    fn test_delete_specs_for_repository_without_specs_returns_no_ids() {
+        let conn = migrated_db();
+        assert!(delete_specs_for_repository(&conn, "repo-1").unwrap().is_empty());
+    }
+
+    #[test]
     fn test_delete_all_specs_lets_tasks_and_repositories_be_deleted() {
         let conn = migrated_db();
-        approved_spec(&conn, "task-1");
-        spec_with_status(&conn, SpecStatus::Draft);
+        let (approved_id, _) = approved_spec(&conn, "task-1");
+        let draft = spec_with_status(&conn, SpecStatus::Draft);
 
-        assert_eq!(delete_all_specs(&conn).unwrap(), 2);
+        let deleted = delete_all_specs(&conn).unwrap();
 
+        assert_eq!(sorted(deleted), sorted(vec![approved_id, draft.id]));
         conn.execute("DELETE FROM tasks", []).unwrap();
         conn.execute("DELETE FROM repositories", []).unwrap();
     }
@@ -1386,10 +1486,16 @@ mod tests {
         assert!(!set_status_unless_cancelled(&conn, "nonexistent", SpecStatus::Failed, None).unwrap());
     }
 
-    /// A `generating` spec with the given draft and task link.
-    fn generating_spec(conn: &Connection, draft: Option<&str>, task_id: Option<&str>) -> Spec {
+    /// A `generating` spec in the given stage, with the given draft and task link.
+    fn generating_spec(
+        conn: &Connection,
+        stage: SpecStage,
+        draft: Option<&str>,
+        task_id: Option<&str>,
+    ) -> Spec {
         let spec = spec_with_status(conn, SpecStatus::Generating);
         let update = UpdateSpecInput {
+            stage: Some(stage),
             draft_spec: Some(draft.map(String::from)),
             task_id: Some(task_id.map(String::from)),
             ..Default::default()
@@ -1404,7 +1510,7 @@ mod tests {
     #[test]
     fn test_reset_interrupted_spec_with_draft_becomes_ready() {
         let conn = setup_db();
-        let spec = generating_spec(&conn, Some("# Spec from the last run"), None);
+        let spec = generating_spec(&conn, SpecStage::Generate, Some("# Spec from the last run"), None);
 
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 1);
         let after = get_spec_by_id(&conn, &spec.id).unwrap();
@@ -1415,8 +1521,8 @@ mod tests {
     #[test]
     fn test_reset_interrupted_spec_without_draft_becomes_draft() {
         let conn = setup_db();
-        let no_draft = generating_spec(&conn, None, None);
-        let blank_draft = generating_spec(&conn, Some("   "), None);
+        let no_draft = generating_spec(&conn, SpecStage::Generate, None, None);
+        let blank_draft = generating_spec(&conn, SpecStage::Generate, Some("   "), None);
 
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 2);
         assert_eq!(status_of(&conn, &no_draft.id), SpecStatus::Draft);
@@ -1431,10 +1537,24 @@ mod tests {
             [],
         )
         .unwrap();
-        let spec = generating_spec(&conn, None, Some("task-1"));
+        let spec = generating_spec(&conn, SpecStage::Sent, None, Some("task-1"));
 
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 1);
         assert_eq!(status_of(&conn, &spec.id), SpecStatus::Ready);
+    }
+
+    #[test]
+    fn test_reset_interrupted_refine_spec_becomes_failed() {
+        let conn = setup_db();
+        // Neither a legacy draft nor a blank one makes it ready or draft: the
+        // user retries the turn, which re-runs the stored conversation.
+        let with_draft = generating_spec(&conn, SpecStage::Refine, Some("# Legacy spec"), None);
+        let without_draft = generating_spec(&conn, SpecStage::Refine, None, None);
+
+        assert_eq!(reset_interrupted_specs(&conn).unwrap(), 2);
+        assert_eq!(status_of(&conn, &with_draft.id), SpecStatus::Failed);
+        assert_eq!(status_of(&conn, &without_draft.id), SpecStatus::Failed);
+        assert_eq!(task_event_service::get_events_for_entity(&conn, &with_draft.id).unwrap().len(), 1);
     }
 
     #[test]
@@ -1460,7 +1580,7 @@ mod tests {
     #[test]
     fn test_reset_interrupted_specs_logs_a_warning_per_spec() {
         let conn = setup_db();
-        let spec = generating_spec(&conn, Some("# Spec"), None);
+        let spec = generating_spec(&conn, SpecStage::Generate, Some("# Spec"), None);
 
         reset_interrupted_specs(&conn).unwrap();
         let events = task_event_service::get_events_for_entity(&conn, &spec.id).unwrap();
@@ -1572,6 +1692,21 @@ mod tests {
     }
 
     #[test]
+    fn apply_refine_result_question_after_a_brief_clears_the_brief() {
+        let conn = migrated_db();
+        let spec = spec_with_proposed_brief(&conn, "# B");
+        set_status(&conn, &spec.id, SpecStatus::Generating);
+
+        let after = apply_refine_result(&conn, &spec.id, &question_result("Q2?")).unwrap();
+
+        // The agent reopened a question: the old brief is stale.
+        assert_eq!(after.brief, None);
+        assert_eq!(after.status, SpecStatus::Ready);
+        assert_eq!(after.refine_messages.last().map(|m| m.content.as_str()), Some("Q2?"));
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().brief, None);
+    }
+
+    #[test]
     fn apply_refine_result_does_not_resurrect_a_cancelled_spec() {
         let conn = migrated_db();
         let spec = spec_with_status(&conn, SpecStatus::Cancelled);
@@ -1654,6 +1789,51 @@ mod tests {
         let stored = get_spec_by_id(&conn, &proposed.id).unwrap();
         assert_eq!(stored.stage, SpecStage::Refine);
         assert_eq!(stored.brief.as_deref(), Some("# B"));
+        assert_eq!(stored.brief_confirmed_at, None);
+    }
+
+    #[test]
+    fn confirm_brief_with_open_categories_is_a_conflict() {
+        let conn = migrated_db();
+        let spec = spec_with_proposed_brief(&conn, "# B");
+        let mut open = categories(CategoryState::Clear);
+        open.ui_flow = CategoryState::Ambiguous;
+        let before = update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput {
+                brief_state: Some(Some(BriefState { categories: open, security_findings: vec![] })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        match confirm_brief(&conn, &spec.id, Some("# B edited")) {
+            Err(AppError::Conflict(msg)) => assert_eq!(msg, BRIEF_HAS_OPEN_QUESTIONS),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(stored.stage, SpecStage::Refine);
+        assert_eq!(stored.brief.as_deref(), Some("# B"));
+        assert_eq!(stored.brief_confirmed_at, None);
+        assert_eq!(stored.brief_state, before.brief_state);
+    }
+
+    #[test]
+    fn confirm_brief_without_a_brief_state_is_a_conflict() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Ready);
+        update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput { brief: Some(Some("# B".into())), ..Default::default() },
+        )
+        .unwrap();
+
+        assert!(matches!(confirm_brief(&conn, &spec.id, None), Err(AppError::Conflict(_))));
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(stored.stage, SpecStage::Refine);
         assert_eq!(stored.brief_confirmed_at, None);
     }
 
@@ -1878,12 +2058,55 @@ mod tests {
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 1);
 
         let after = get_spec_by_id(&conn, &spec.id).unwrap();
-        assert!(
-            matches!(after.status, SpecStatus::Ready | SpecStatus::Draft),
-            "status {:?}",
-            after.status
-        );
+        // Failed, so Retry re-runs the turn with the stored answer.
+        assert_eq!(after.status, SpecStatus::Failed);
         assert_eq!(after.stage, SpecStage::Refine);
         assert_eq!(after.refine_messages, before.refine_messages);
+        assert!(begin_refine_turn(&conn, &spec.id, None).is_ok());
+    }
+
+    #[test]
+    fn restore_after_failed_start_fails_a_refine_spec_so_retry_reuses_the_answer() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Generating);
+        apply_refine_result(&conn, &spec.id, &question_result("Q1?")).unwrap();
+        let started = begin_refine_turn(&conn, &spec.id, Some("A1")).unwrap();
+        assert_eq!(started.previous_status, SpecStatus::Ready);
+
+        let after = restore_after_failed_start(&conn, &spec.id, started.previous_status).unwrap();
+
+        assert_eq!(after.status, SpecStatus::Failed);
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().status, SpecStatus::Failed);
+        // Retry needs no new answer, and the answer is stored once.
+        let retried = begin_refine_turn(&conn, &spec.id, None).unwrap();
+        assert_eq!(user_messages(&retried.spec), vec!["A1"]);
+
+        // A first start that fails goes to failed too, not back to draft.
+        let fresh = spec_with_status(&conn, SpecStatus::Draft);
+        let started = begin_refine_turn(&conn, &fresh.id, None).unwrap();
+        let after = restore_after_failed_start(&conn, &fresh.id, started.previous_status).unwrap();
+        assert_eq!(after.status, SpecStatus::Failed);
+    }
+
+    #[test]
+    fn restore_after_failed_start_puts_back_the_previous_status_outside_refine() {
+        let conn = migrated_db();
+        for previous in [SpecStatus::Draft, SpecStatus::Ready] {
+            let spec = generating_spec(&conn, SpecStage::Generate, None, None);
+
+            let after = restore_after_failed_start(&conn, &spec.id, previous.clone()).unwrap();
+
+            assert_eq!(after.status, previous);
+            assert_eq!(status_of(&conn, &spec.id), previous);
+        }
+    }
+
+    #[test]
+    fn restore_after_failed_start_of_a_missing_spec_is_not_found() {
+        let conn = migrated_db();
+        assert!(matches!(
+            restore_after_failed_start(&conn, "nope", SpecStatus::Draft),
+            Err(AppError::NotFound(_))
+        ));
     }
 }
