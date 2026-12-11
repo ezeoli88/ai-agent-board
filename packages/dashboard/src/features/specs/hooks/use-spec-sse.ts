@@ -20,6 +20,12 @@ export interface SpecLogEntry {
 interface UseSpecSSEOptions {
   specId: string
   enabled?: boolean
+  /**
+   * The spec's status from the server. When it becomes `generating` after the
+   * previous stream has ended (the server closes it once a run is over), the
+   * hook opens a new one so the new run's output reaches the chat.
+   */
+  status?: string
 }
 
 interface UseSpecSSEReturn {
@@ -31,7 +37,12 @@ interface UseSpecSSEReturn {
   clearLogs: () => void
 }
 
-export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSpecSSEReturn {
+/**
+ * Streams a spec's agent output. The server replays the spec's whole history
+ * (chat, tool activity, logs) on every connection, so connecting is how the
+ * chat is loaded, whatever the spec's status.
+ */
+export function useSpecSSE({ specId, enabled = true, status }: UseSpecSSEOptions): UseSpecSSEReturn {
   const queryClient = useQueryClient()
   const [logs, setLogs] = useState<SpecLogEntry[]>([])
   const [chatMessages, setChatMessages] = useState<ChatMessageEvent[]>([])
@@ -42,6 +53,13 @@ export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSp
   const eventSourceRef = useRef<EventSource | null>(null)
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const receivedTerminalEventRef = useRef(false)
+  // Set on each new connection: its first event replaces what is on screen,
+  // because the server replays the full history. Replacing on the first event,
+  // not on connect, avoids flashing an empty chat.
+  const replaceOnNextEventRef = useRef(false)
+  // Bumped to open a new stream after the previous one ended.
+  const [connectionKey, setConnectionKey] = useState(0)
+  const prevStatusRef = useRef(status)
 
   const invalidateSpecQueries = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: specKeys.detail(specId) })
@@ -54,10 +72,32 @@ export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSp
     setToolActivities([])
   }, [])
 
+  // A run that starts after the stream ended (e.g. feedback on a ready spec)
+  // needs a new stream. A stream that is still open (a draft spec) already
+  // carries the new run's events, so it is kept.
+  useEffect(() => {
+    const prev = prevStatusRef.current
+    prevStatusRef.current = status
+    if (status !== 'generating' || prev === 'generating') return
+    const es = eventSourceRef.current
+    if (!es || es.readyState === EventSource.CLOSED) {
+      setConnectionKey((key) => key + 1)
+    }
+  }, [status])
+
   useEffect(() => {
     if (!enabled || !specId) {
       setConnectionStatus('disconnected')
       return
+    }
+
+    /** Clears the previous connection's entries before its replay is applied. */
+    function startReplayIfNeeded() {
+      if (!replaceOnNextEventRef.current) return
+      replaceOnNextEventRef.current = false
+      setLogs([])
+      setChatMessages([])
+      setToolActivities([])
     }
 
     function disconnect() {
@@ -75,6 +115,7 @@ export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSp
       disconnect()
 
       receivedTerminalEventRef.current = false
+      replaceOnNextEventRef.current = true
       setConnectionStatus('connecting')
 
       const baseUrl = import.meta.env.VITE_API_BASE_URL || window.location.origin
@@ -88,13 +129,13 @@ export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSp
 
         es.onopen = () => {
           setConnectionStatus('connected')
-          setIsAgentRunning(true)
         }
 
         // Handle 'log' event - new log entry from agent execution
         es.addEventListener('log', (event) => {
           try {
             const parsed = JSON.parse(event.data) as { timestamp: string; level: string; message: string; data?: unknown }
+            startReplayIfNeeded()
             setLogs(prev => [...prev, {
               id: generateId(),
               timestamp: parsed.timestamp,
@@ -111,10 +152,10 @@ export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSp
         es.addEventListener('status', (event) => {
           try {
             const parsed = JSON.parse(event.data) as { status: string }
-            // Spec is no longer running if status is terminal
-            if (['ready', 'failed', 'cancelled'].includes(parsed.status)) {
-              setIsAgentRunning(false)
-            }
+            startReplayIfNeeded()
+            // The server sends the current status after each replay and on
+            // every change, so it says whether an agent is running.
+            setIsAgentRunning(parsed.status === 'generating')
             invalidateSpecQueries()
           } catch (e) {
             console.error('Failed to parse spec status event:', e)
@@ -125,6 +166,7 @@ export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSp
         es.addEventListener('chat_message', (event: MessageEvent) => {
           try {
             const data = JSON.parse(event.data) as ChatMessageEvent
+            startReplayIfNeeded()
             setChatMessages(prev => [...prev, data])
             // Also add assistant messages to the log stream for visibility
             if (data.role === 'assistant' && data.content) {
@@ -147,6 +189,7 @@ export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSp
         es.addEventListener('error', (event) => {
           try {
             const parsed = JSON.parse((event as MessageEvent).data) as { message: string; code?: string }
+            startReplayIfNeeded()
             receivedTerminalEventRef.current = true
             setIsAgentRunning(false)
             // Add error to logs so user can see what went wrong
@@ -166,12 +209,14 @@ export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSp
         es.addEventListener('tool_activity', (event: MessageEvent) => {
           try {
             const data = JSON.parse(event.data) as ToolActivityEvent
+            startReplayIfNeeded()
             setToolActivities(prev => [...prev, data])
           } catch { /* ignore parse errors */ }
         })
 
         // Handle 'complete' event - agent finished
         es.addEventListener('complete', () => {
+          startReplayIfNeeded()
           receivedTerminalEventRef.current = true
           setIsAgentRunning(false)
           invalidateSpecQueries()
@@ -205,7 +250,7 @@ export function useSpecSSE({ specId, enabled = true }: UseSpecSSEOptions): UseSp
       disconnect()
       setConnectionStatus('disconnected')
     }
-  }, [specId, enabled, invalidateSpecQueries])
+  }, [specId, enabled, invalidateSpecQueries, connectionKey])
 
   return {
     logs,

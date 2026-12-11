@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import {
   MessageSquare,
   Terminal,
@@ -220,6 +220,42 @@ interface ChatEntry {
   data: ChatMessageEvent | ToolActivityEvent
 }
 
+/** A message the user sent, shown before the server's stored copy reaches the chat. */
+interface PendingUserMessage {
+  specId: string
+  event: ChatMessageEvent
+}
+
+/** How much earlier than the user's send the server's copy may be stamped (clock skew). */
+const ECHO_SKEW_MS = 60_000
+
+function toMillis(timestamp: string): number {
+  const ms = Date.parse(timestamp)
+  return Number.isNaN(ms) ? 0 : ms
+}
+
+/**
+ * Drops each pending message whose stored copy the server has already sent.
+ * The server stores the user's feedback without broadcasting it, so the copy
+ * arrives only when a new connection replays the history; until then the
+ * pending message is the only one on screen.
+ */
+function withoutEchoed(
+  pending: ChatMessageEvent[],
+  serverMessages: ChatMessageEvent[]
+): ChatMessageEvent[] {
+  const unmatched = serverMessages.filter((m) => m.role === 'user')
+  return pending.filter((p) => {
+    const sentAt = toMillis(p.timestamp)
+    const index = unmatched.findIndex(
+      (m) => m.content === p.content && toMillis(m.timestamp) >= sentAt - ECHO_SKEW_MS
+    )
+    if (index === -1) return true
+    unmatched.splice(index, 1)
+    return false
+  })
+}
+
 // ============================================================================
 // SpecChat (main component)
 // ============================================================================
@@ -227,7 +263,7 @@ interface ChatEntry {
 export function SpecChat({ spec, className, onViewSpec }: SpecChatProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
-  const [entries, setEntries] = useState<ChatEntry[]>([])
+  const [pendingMessages, setPendingMessages] = useState<PendingUserMessage[]>([])
 
   const isTerminal =
     spec.status === 'failed' || spec.status === 'cancelled' || (spec.status === 'ready' && !!spec.task_id)
@@ -241,33 +277,28 @@ export function SpecChat({ spec, className, onViewSpec }: SpecChatProps) {
         : 'This spec has been cancelled.'
     : undefined
 
-  // SSE connection: only connect if the spec is actively being refined
-  const { logs, chatMessages, toolActivities, isAgentRunning } = useSpecSSE({
-    specId: spec.id,
-    enabled: spec.status === 'generating',
-  })
+  // Connect in every status: the server replays the spec's chat history on
+  // connect, so a spec that left Draft (or was reopened) still shows its chat.
+  const sse = useSpecSSE({ specId: spec.id, status: spec.status })
+  const { logs, chatMessages, toolActivities } = sse
+  // The server status also counts, so a run whose stream has not connected
+  // still shows as running.
+  const isAgentRunning = sse.isAgentRunning || spec.status === 'generating'
 
-  // Build interleaved entries from SSE chat messages and tool activities
-  useEffect(() => {
-    const messageEntries: ChatEntry[] = chatMessages.map((m) => ({
-      type: 'message' as const,
-      data: m,
-    }))
-
-    const toolEntries: ChatEntry[] = toolActivities.map((t) => ({
-      type: 'tool' as const,
-      data: t,
-    }))
-
-    // Merge by timestamp to maintain chronological order
-    const all = [...messageEntries, ...toolEntries].sort((a, b) => {
-      const tsA = 'timestamp' in a.data ? a.data.timestamp : ''
-      const tsB = 'timestamp' in b.data ? b.data.timestamp : ''
-      return tsA.localeCompare(tsB)
-    })
-
-    setEntries(all)
-  }, [chatMessages, toolActivities])
+  // Interleave server messages, tool activity and not-yet-echoed user messages
+  const entries = useMemo<ChatEntry[]>(() => {
+    const pending = withoutEchoed(
+      pendingMessages.filter((p) => p.specId === spec.id).map((p) => p.event),
+      chatMessages
+    )
+    const all: ChatEntry[] = [
+      ...chatMessages.map((m) => ({ type: 'message' as const, data: m })),
+      ...pending.map((m) => ({ type: 'message' as const, data: m })),
+      ...toolActivities.map((t) => ({ type: 'tool' as const, data: t })),
+    ]
+    // Client and server stamp times in different ISO formats, so compare instants.
+    return all.sort((a, b) => toMillis(a.data.timestamp) - toMillis(b.data.timestamp))
+  }, [chatMessages, toolActivities, pendingMessages, spec.id])
 
   // Auto-scroll to bottom on new entries
   useEffect(() => {
@@ -284,8 +315,8 @@ export function SpecChat({ spec, className, onViewSpec }: SpecChatProps) {
       content,
       timestamp: new Date().toISOString(),
     }
-    setEntries((prev) => [...prev, { type: 'message', data: event }])
-  }, [])
+    setPendingMessages((prev) => [...prev, { specId: spec.id, event }])
+  }, [spec.id])
 
   const renderEntry = (entry: ChatEntry, index: number) => {
     if (entry.type === 'message') {
