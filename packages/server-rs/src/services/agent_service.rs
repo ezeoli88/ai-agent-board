@@ -6,9 +6,11 @@ use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
+use crate::agent::sdd_output::{parse_refine_result, RefineResult};
 use crate::agent::{AgentEntityContext, APIAgentRunner, APIRunnerOptions, CLIAgentRunner, CLIRunnerOptions};
 use crate::db::Database;
 use crate::error::AppError;
+use crate::models::sdd::SpecStage;
 use crate::models::task::TaskStatus;
 use crate::models::spec::SpecStatus;
 use crate::services::git_service::GitService;
@@ -443,6 +445,10 @@ async fn record_task_outcome(db: &Option<Database>, task_id: &str, outcome: Agen
 }
 
 /// Handles completion of a spec agent run.
+///
+/// A successful run of a spec in stage `refine` is one Q&A turn: its output
+/// must end with a `REFINE_STATE` block (see [`handle_refine_success`]). Runs
+/// in other stages, and failed runs, are handled as before.
 async fn handle_spec_completion(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     spec_id: &str,
@@ -452,6 +458,11 @@ async fn handle_spec_completion(
     match result {
         Ok(res) if res.success => {
             info!(spec_id = %spec_id, "Spec agent completed successfully");
+            if spec_stage(db, spec_id).await == Some(SpecStage::Refine) {
+                handle_refine_success(res, spec_id, sse, db).await;
+                return;
+            }
+
             let spec_content = res
                 .summary
                 .as_deref()
@@ -486,6 +497,84 @@ async fn handle_spec_completion(
 
             sse.emit_error(spec_id, &e.to_string()).await;
             sse.emit_status(spec_id, "failed").await;
+        }
+    }
+}
+
+/// The stage of a spec, or `None` when there is no database or the spec
+/// cannot be read (e.g. it was deleted mid-run; the default path then finds
+/// no row to update and emits nothing).
+async fn spec_stage(db: &Option<Database>, spec_id: &str) -> Option<SpecStage> {
+    let db = db.as_ref()?;
+    let id = spec_id.to_string();
+    match db.call(move |conn| spec_service::get_spec_by_id(conn, &id)).await {
+        Ok(spec) => Some(spec.stage),
+        Err(e) => {
+            warn!(spec_id = %spec_id, error = %e, "Could not read the spec after its agent run");
+            None
+        }
+    }
+}
+
+/// What a successful refine run returned, or why its output is unusable.
+fn refine_outcome(summary: Option<&str>) -> Result<RefineResult, String> {
+    summary
+        .ok_or_else(|| "missing REFINE_STATE block".to_string())
+        .and_then(parse_refine_result)
+}
+
+/// Finishes one refine turn: stores the agent's question or proposed brief
+/// and sets `ready`, or marks the run `failed` with a readable reason when
+/// the output has no valid `REFINE_STATE` block, so the user can retry.
+async fn handle_refine_success(
+    res: &crate::agent::AgentRunResult,
+    spec_id: &str,
+    sse: &Arc<SSEEmitter>,
+    db: &Option<Database>,
+) {
+    match refine_outcome(res.summary.as_deref()) {
+        Ok(outcome) => {
+            if !record_refine_result(db, spec_id, outcome).await {
+                return;
+            }
+            sse.emit_status(spec_id, "ready").await;
+            sse.emit_complete(spec_id, None, res.summary.as_deref()).await;
+        }
+        Err(reason) => {
+            let err = format!("Refine output was invalid: {reason}");
+            if !record_spec_outcome(db, spec_id, SpecStatus::Failed, None, Some(err.clone())).await {
+                return;
+            }
+            warn!(spec_id = %spec_id, error = %err, "Refine run failed");
+
+            sse.emit_error(spec_id, &err).await;
+            sse.emit_status(spec_id, "failed").await;
+        }
+    }
+}
+
+/// Stores a refine turn's result. Like [`record_spec_outcome`], returns
+/// `false` when the user cancelled (or deleted) the spec first, so the caller
+/// emits nothing, and `true` when the write fails, so the events still go out.
+async fn record_refine_result(db: &Option<Database>, spec_id: &str, outcome: RefineResult) -> bool {
+    let Some(db) = db else { return true };
+    let id = spec_id.to_string();
+    match db
+        .call(move |conn| spec_service::apply_refine_result(conn, &id, &outcome))
+        .await
+    {
+        Ok(spec) if spec.status == SpecStatus::Cancelled => {
+            info!(spec_id = %spec_id, "Spec was cancelled, ignoring refine result");
+            false
+        }
+        Ok(_) => true,
+        Err(AppError::NotFound(_)) => {
+            info!(spec_id = %spec_id, "Spec was deleted, ignoring refine result");
+            false
+        }
+        Err(e) => {
+            error!(spec_id = %spec_id, error = %e, "Failed to store the refine result");
+            true
         }
     }
 }
@@ -869,4 +958,167 @@ async fn get_changed_file_list(
     }
 
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::AgentRunResult;
+    use crate::models::sdd::{RefineRole, SpecStage};
+    use crate::models::spec::{CreateSpecInput, Spec, UpdateSpecInput};
+    use crate::utils::{SSEEvent, SSEEventType};
+
+    const QUESTION_OUTPUT: &str = "Checked the repo.\n---REFINE_STATE_START---\n{\"categories\":{\"problem\":\"clear\",\"user\":\"clear\",\"done_criteria\":\"ambiguous\",\"out_of_scope\":\"missing\",\"constraints\":\"clear\",\"ui_flow\":\"clear\"},\"security_findings\":[],\"question\":\"Which email provider?\",\"brief\":null}\n---REFINE_STATE_END---";
+
+    #[test]
+    fn refine_outcome_without_a_summary_is_a_missing_block() {
+        assert_eq!(refine_outcome(None).unwrap_err(), "missing REFINE_STATE block");
+    }
+
+    #[test]
+    fn refine_outcome_parses_a_valid_block() {
+        let result = refine_outcome(Some(QUESTION_OUTPUT)).unwrap();
+        assert_eq!(result.question.as_deref(), Some("Which email provider?"));
+        assert!(result.brief.is_none());
+    }
+
+    #[test]
+    fn refine_outcome_reports_invalid_output() {
+        assert_eq!(
+            refine_outcome(Some("I could not decide.")).unwrap_err(),
+            "missing REFINE_STATE block"
+        );
+    }
+
+    /// An in-memory database with every migration, one repository and one
+    /// `generating` spec in the given stage. Returns `(db, spec_id)`.
+    async fn db_with_generating_spec(stage: SpecStage) -> (Database, String) {
+        let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+        let spec_id = db
+            .call(move |conn| {
+                crate::db::migrations::run_migrations(conn)?;
+                conn.execute(
+                    "INSERT INTO repositories (id, name, url) VALUES ('repo-1', 'Repo', 'file:///repo')",
+                    [],
+                )?;
+                let spec = spec_service::create_spec(
+                    conn,
+                    &CreateSpecInput {
+                        repository_id: "repo-1".into(),
+                        user_input: "Email alerts".into(),
+                        title: None,
+                        agent_type: None,
+                        agent_model: None,
+                        agent_effort: None,
+                    },
+                )?;
+                spec_service::update_spec(
+                    conn,
+                    &spec.id,
+                    &UpdateSpecInput {
+                        status: Some(SpecStatus::Generating),
+                        stage: Some(stage),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(spec.id)
+            })
+            .await
+            .unwrap();
+        (db, spec_id)
+    }
+
+    async fn load(db: &Database, spec_id: &str) -> Spec {
+        let id = spec_id.to_string();
+        db.call(move |conn| spec_service::get_spec_by_id(conn, &id)).await.unwrap()
+    }
+
+    fn success(summary: &str) -> Result<AgentRunResult, AppError> {
+        Ok(AgentRunResult {
+            success: true,
+            pr_url: None,
+            error: None,
+            summary: Some(summary.to_string()),
+            changes_data: None,
+        })
+    }
+
+    fn events_of(history: &[SSEEvent], kind: SSEEventType) -> Vec<&serde_json::Value> {
+        history.iter().filter(|e| e.event_type == kind).map(|e| &e.data).collect()
+    }
+
+    #[tokio::test]
+    async fn refine_completion_with_a_question_stores_it_and_sets_ready() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Refine).await;
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(&success(QUESTION_OUTPUT), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Ready);
+        assert_eq!(spec.stage, SpecStage::Refine);
+        assert_eq!(spec.refine_messages.len(), 1);
+        assert_eq!(spec.refine_messages[0].role, RefineRole::Agent);
+        assert_eq!(spec.refine_messages[0].content, "Which email provider?");
+        // Refine never writes the legacy draft.
+        assert_eq!(spec.draft_spec, None);
+        let history = sse.get_history(&spec_id).await;
+        assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "ready" })]);
+        assert_eq!(events_of(&history, SSEEventType::Complete).len(), 1);
+        assert!(events_of(&history, SSEEventType::Error).is_empty());
+    }
+
+    #[tokio::test]
+    async fn refine_completion_with_invalid_output_fails_with_a_readable_error() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Refine).await;
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(&success("Done, no block."), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Failed);
+        assert!(spec.refine_messages.is_empty());
+        assert_eq!(spec.draft_spec, None);
+        let history = sse.get_history(&spec_id).await;
+        assert_eq!(
+            events_of(&history, SSEEventType::Error),
+            vec![&serde_json::json!({ "message": "Refine output was invalid: missing REFINE_STATE block" })]
+        );
+        assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
+        assert!(events_of(&history, SSEEventType::Complete).is_empty());
+    }
+
+    #[tokio::test]
+    async fn refine_completion_after_a_cancel_changes_nothing() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Refine).await;
+        let id = spec_id.clone();
+        db.call(move |conn| spec_service::cancel_if_generating(conn, &id)).await.unwrap();
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(&success(QUESTION_OUTPUT), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Cancelled);
+        assert!(spec.refine_messages.is_empty());
+        assert!(sse.get_history(&spec_id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn completion_outside_refine_keeps_writing_the_draft() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Generate).await;
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(
+            &success("---SPEC_START---\n# Spec\n---SPEC_END---"),
+            &spec_id,
+            &sse,
+            &Some(db.clone()),
+        )
+        .await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Ready);
+        assert_eq!(spec.draft_spec.as_deref(), Some("# Spec"));
+        assert!(spec.refine_messages.is_empty());
+    }
 }

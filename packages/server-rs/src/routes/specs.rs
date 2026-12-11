@@ -4,6 +4,7 @@
 //! refine, feedback, cancel, approve, and SSE log streaming.
 
 use std::convert::Infallible;
+use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -24,9 +25,13 @@ use tokio_stream::StreamExt;
 use tracing::{info, warn};
 
 use crate::agent::cli_prompts;
+use crate::agent::sdd_prompts::{
+    build_refine_prompt, FileAttachment, RefinePromptInput, TextAttachment, MAX_INLINE_TEXT_BYTES,
+};
 use crate::agent::types::AgentType;
 use crate::agent::{CLIRunnerOptions, AgentEntityContext};
 use crate::error::AppError;
+use crate::models::sdd::{RefineRole, SpecAttachment, SpecStage};
 use crate::models::spec::{ensure_spec_agent, CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
 use crate::services::agent_service::RunnerOptions;
 use crate::services::{repo_service, spec_attachment_service, spec_service, task_service};
@@ -52,6 +57,14 @@ struct SpecFeedbackBody {
     message: Option<String>,
 }
 
+/// Body for `POST /:id/confirm-brief`: the user's edit of the proposed brief,
+/// or `null` to confirm the stored text.
+#[derive(Debug, Deserialize)]
+struct ConfirmBriefBody {
+    #[serde(default)]
+    brief: Option<String>,
+}
+
 // ============================================================================
 // Router
 // ============================================================================
@@ -72,6 +85,8 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/feedback", post(send_feedback))
         .route("/{id}/cancel", post(cancel_spec))
         .route("/{id}/approve", post(approve_spec))
+        .route("/{id}/confirm-brief", post(confirm_brief))
+        .route("/{id}/reopen-brief", post(reopen_brief))
         .route("/{id}/logs", get(spec_logs_stream))
         // Attachments (uploads need more than axum's 2 MB default body limit)
         .route(
@@ -334,10 +349,14 @@ async fn delete_spec(
 
 /// POST /api/specs/:id/refine - Start or continue refining a spec.
 ///
-/// Validates status (draft, generating, or ready without a task), resolves
-/// the workspace, builds the prompt and runner options, and only then sets
-/// the status to generating and starts the agent. A failed lookup therefore
-/// leaves the spec as it was.
+/// In stage `refine` this starts one read-only Q&A turn (see
+/// [`refine_stage_prompt`]) for a spec that is `draft` (start) or `failed` /
+/// `cancelled` (retry). In other stages it validates status (draft,
+/// generating, or ready without a task) and runs the legacy spec prompt.
+///
+/// Either way it resolves the workspace, builds the prompt and runner
+/// options, and only then sets the status to generating and starts the
+/// agent. A failed lookup therefore leaves the spec as it was.
 async fn refine_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -351,7 +370,9 @@ async fn refine_spec(
         .await?;
 
     // Validate status
-    if spec.status != SpecStatus::Draft
+    if spec.stage == SpecStage::Refine {
+        ensure_can_start_refine(&spec.status)?;
+    } else if spec.status != SpecStatus::Draft
         && spec.status != SpecStatus::Generating
         && !(spec.status == SpecStatus::Ready && spec.task_id.is_none())
     {
@@ -368,82 +389,18 @@ async fn refine_spec(
         )));
     }
 
-    // Only agents that run read-only may refine (before the status change).
-    let agent_type = spec_agent_type(spec.agent_type.as_deref())?;
+    let setup = prepare_spec_run(&state, &spec).await?;
 
-    // Validate (hard error) and drop stale model/effort values the detected
-    // agent no longer offers (with a warning in the spec log). Done before the
-    // status change so a validation error doesn't leave the spec "generating".
-    let (model, effort) = agent_validation::resolve_agent_config_for_run(
-        &state,
-        &id,
-        &agent_type,
-        spec.agent_model.as_deref(),
-        spec.agent_effort.as_deref(),
-    )
-    .await?;
-
-    // Resolve workspace: get repo, find local path, build repo context
-    let repo_id = spec.repository_id.clone();
-    let repo = state
-        .db
-        .call(move |conn| repo_service::get_repository_by_id(conn, &repo_id))
-        .await?
-        .ok_or_else(|| {
-            AppError::NotFound(format!(
-                "Repository not found: {}",
-                spec.repository_id
-            ))
-        })?;
-
-    let workspace_path = repo_service::get_repo_local_path(&repo).ok_or_else(|| {
-        AppError::Validation(format!(
-            "Repository path not found for repo: {}",
-            repo.url
-        ))
-    })?;
-
-    // Build repository context string
-    let repo_context = build_repo_context(&repo);
-
-    let cwd_str = workspace_path
-        .to_str()
-        .unwrap_or("")
-        .to_string();
-
-    let prompt = refine_prompt(&spec, repo_context.as_deref(), &cwd_str);
-
-    // Build runner options. Spec agents are always CLIs (see
-    // `ensure_spec_agent`), run read-only.
-    let runner_options = RunnerOptions::CLI(CLIRunnerOptions {
-        entity_id: id.clone(),
-        agent_type,
-        prompt,
-        model,
-        effort,
-        cwd: workspace_path.clone(),
-        env: std::collections::HashMap::new(),
-        plan_only: true, // Spec agent is read-only
-        read_dirs: vec![],
-    });
+    let runner_options = if spec.stage == SpecStage::Refine {
+        let attachments = load_refine_attachments(&state, &id).await?;
+        refine_runner_options(&state, &spec, setup, &attachments)
+    } else {
+        let prompt = refine_prompt(&spec, setup.repo_context.as_deref(), &setup.cwd_str());
+        spec_runner_options(&id, setup, prompt, vec![])
+    };
 
     // Everything that can fail has been resolved: mark the spec generating.
-    let previous_status = spec.status.clone();
-    set_generating(&state, &id).await?;
-
-    // Start agent
-    if let Err(e) = state
-        .agent_service
-        .start_agent(AgentEntityContext::Spec { spec_id: id.clone() }, runner_options)
-        .await
-    {
-        restore_status_after_failed_start(&state, &id, previous_status).await;
-        return Err(e);
-    }
-
-    state
-        .data_emitter
-        .emit_change("spec", "updated", Some(&id));
+    launch_spec_run(&state, &id, spec.status.clone(), runner_options).await?;
 
     Ok(Json(json!({
         "status": "generating",
@@ -453,8 +410,11 @@ async fn refine_spec(
 
 /// POST /api/specs/:id/feedback - Send feedback to the spec agent.
 ///
-/// If the agent is running, sends feedback directly. If not, relaunches
-/// the agent with a resume prompt incorporating the feedback.
+/// In stage `refine` the message is the user's answer: it is refused while
+/// the agent is still running (its stdin may be closed, so the answer would
+/// be lost), otherwise it is saved to the conversation and a new refine turn
+/// starts. In other stages: if the agent is running, sends feedback directly;
+/// if not, relaunches the agent with a resume prompt incorporating it.
 async fn send_feedback(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -478,8 +438,47 @@ async fn send_feedback(
         }),
     };
 
+    let spec_id = id.clone();
+    let spec = state
+        .db
+        .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
+        .await?;
+
+    let agent_running = state.agent_service.is_running(&id).await;
+    // `generating` without a tracked agent is the moment between the status
+    // flip and `start_agent`: a run is about to start without this answer.
+    ensure_can_answer(
+        &spec.stage,
+        agent_running || spec.status == SpecStatus::Generating,
+    )?;
+
+    if spec.stage == SpecStage::Refine {
+        let setup = prepare_spec_run(&state, &spec).await?;
+        let attachments = load_refine_attachments(&state, &id).await?;
+
+        // Save the answer before starting the run, so a failed start does not
+        // lose it; the run's prompt is built from the updated conversation.
+        let spec_id = id.clone();
+        let answer = message.clone();
+        let spec = state
+            .db
+            .call(move |conn| {
+                spec_service::append_refine_message(conn, &spec_id, RefineRole::User, &answer)
+            })
+            .await?;
+        state.sse_emitter.store_event(&id, user_chat_event).await;
+
+        let runner_options = refine_runner_options(&state, &spec, setup, &attachments);
+        launch_spec_run(&state, &id, spec.status.clone(), runner_options).await?;
+
+        return Ok(Json(json!({
+            "status": "agent_resumed",
+            "message": "Agent resumed with your feedback"
+        })));
+    }
+
     // If agent is running, send feedback directly
-    if state.agent_service.is_running(&id).await {
+    if agent_running {
         state.agent_service.send_feedback(&id, &message).await?;
         state.sse_emitter.store_event(&id, user_chat_event).await;
 
@@ -491,11 +490,6 @@ async fn send_feedback(
     }
 
     // Agent is NOT running — relaunch with resume prompt
-    let spec_id = id.clone();
-    let spec = state
-        .db
-        .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
-        .await?;
 
     // Don't allow resume for terminal statuses
     let is_terminal = matches!(spec.status, SpecStatus::Failed | SpecStatus::Cancelled)
@@ -507,79 +501,64 @@ async fn send_feedback(
         )));
     }
 
-    // Only agents that run read-only may resume a spec.
-    let agent_type = spec_agent_type(spec.agent_type.as_deref())?;
-
-    let (model, effort) = agent_validation::resolve_agent_config_for_run(
-        &state,
-        &id,
-        &agent_type,
-        spec.agent_model.as_deref(),
-        spec.agent_effort.as_deref(),
-    )
-    .await?;
-
-    // Resolve workspace
-    let repo_id = spec.repository_id.clone();
-    let repo = state
-        .db
-        .call(move |conn| repo_service::get_repository_by_id(conn, &repo_id))
-        .await?
-        .ok_or_else(|| {
-            AppError::NotFound(format!(
-                "Repository not found: {}",
-                spec.repository_id
-            ))
-        })?;
-
-    let workspace_path = repo_service::get_repo_local_path(&repo).ok_or_else(|| {
-        AppError::Validation(format!(
-            "Repository path not found for repo: {}",
-            repo.url
-        ))
-    })?;
-
-    let repo_context = build_repo_context(&repo);
-    let cwd_str = workspace_path.to_str().unwrap_or("").to_string();
-
-    let prompt = resume_prompt(&spec, &message, repo_context.as_deref(), &cwd_str);
-
-    let runner_options = RunnerOptions::CLI(CLIRunnerOptions {
-        entity_id: id.clone(),
-        agent_type,
-        prompt,
-        model,
-        effort,
-        cwd: workspace_path.clone(),
-        env: std::collections::HashMap::new(),
-        plan_only: true,
-        read_dirs: vec![],
-    });
+    let setup = prepare_spec_run(&state, &spec).await?;
+    let prompt = resume_prompt(&spec, &message, setup.repo_context.as_deref(), &setup.cwd_str());
+    let runner_options = spec_runner_options(&id, setup, prompt, vec![]);
 
     // Everything that can fail has been resolved: store the user message and
     // mark the spec generating.
     state.sse_emitter.store_event(&id, user_chat_event).await;
 
-    let previous_status = spec.status.clone();
-    set_generating(&state, &id).await?;
-
-    if let Err(e) = state
-        .agent_service
-        .start_agent(AgentEntityContext::Spec { spec_id: id.clone() }, runner_options)
-        .await
-    {
-        restore_status_after_failed_start(&state, &id, previous_status).await;
-        return Err(e);
-    }
-
-    state
-        .data_emitter
-        .emit_change("spec", "updated", Some(&id));
+    launch_spec_run(&state, &id, spec.status.clone(), runner_options).await?;
 
     Ok(Json(json!({
         "status": "agent_resumed",
         "message": "Agent resumed with your feedback"
     })))
+}
+
+/// POST /api/specs/:id/confirm-brief - Confirm the proposed brief (body
+/// `{ "brief": string | null }`: the user's edit, or `null` to keep the
+/// stored text) and move the spec to stage `generate`.
+async fn confirm_brief(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmBriefBody>,
+) -> Result<Json<Spec>, AppError> {
+    info!(id = %id, "POST /specs/:id/confirm-brief");
+
+    let spec_id = id.clone();
+    let spec = state
+        .db
+        .call(move |conn| spec_service::confirm_brief(conn, &spec_id, body.brief.as_deref()))
+        .await?;
+
+    state
+        .data_emitter
+        .emit_change("spec", "updated", Some(&id));
+
+    Ok(Json(spec))
+}
+
+/// POST /api/specs/:id/reopen-brief - Take a confirmed brief back to the
+/// refine stage so the user can change it.
+async fn reopen_brief(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Spec>, AppError> {
+    info!(id = %id, "POST /specs/:id/reopen-brief");
+
+    let spec_id = id.clone();
+    let spec = state
+        .db
+        .call(move |conn| spec_service::reopen_brief(conn, &spec_id))
+        .await?;
+
+    state
+        .data_emitter
+        .emit_change("spec", "updated", Some(&id));
+
+    Ok(Json(spec))
 }
 
 /// POST /api/specs/:id/cancel - Cancel spec refinement.
@@ -813,7 +792,7 @@ async fn spec_logs_stream(
             match current_status.as_deref() {
                 Some("ready") => {
                     let data = serde_json::to_string(&json!({
-                        "message": "Spec approved and task created"
+                        "message": ready_complete_message(&spec.stage)
                     }))
                     .unwrap_or_default();
                     replay_events.push(Ok(Event::default().event("complete").data(data)));
@@ -872,6 +851,271 @@ async fn spec_logs_stream(
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/// What every spec run needs, resolved before anything changes, so a failed
+/// lookup leaves the spec as it was.
+struct SpecRunSetup {
+    agent_type: AgentType,
+    model: Option<String>,
+    effort: Option<String>,
+    workspace_path: PathBuf,
+    repo_context: Option<String>,
+}
+
+impl SpecRunSetup {
+    fn cwd_str(&self) -> String {
+        self.workspace_path.to_str().unwrap_or("").to_string()
+    }
+}
+
+/// Resolves the agent, model/effort and workspace for a spec run. Only agents
+/// that run read-only may run a spec; stale model/effort values the detected
+/// agent no longer offers are dropped (with a warning in the spec log).
+async fn prepare_spec_run(state: &AppState, spec: &Spec) -> Result<SpecRunSetup, AppError> {
+    let agent_type = spec_agent_type(spec.agent_type.as_deref())?;
+
+    let (model, effort) = agent_validation::resolve_agent_config_for_run(
+        state,
+        &spec.id,
+        &agent_type,
+        spec.agent_model.as_deref(),
+        spec.agent_effort.as_deref(),
+    )
+    .await?;
+
+    let repo_id = spec.repository_id.clone();
+    let repo = state
+        .db
+        .call(move |conn| repo_service::get_repository_by_id(conn, &repo_id))
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "Repository not found: {}",
+                spec.repository_id
+            ))
+        })?;
+
+    let workspace_path = repo_service::get_repo_local_path(&repo).ok_or_else(|| {
+        AppError::Validation(format!(
+            "Repository path not found for repo: {}",
+            repo.url
+        ))
+    })?;
+
+    Ok(SpecRunSetup {
+        agent_type,
+        model,
+        effort,
+        workspace_path,
+        repo_context: build_repo_context(&repo),
+    })
+}
+
+/// Runner options for a spec run. Spec agents are always CLIs (see
+/// `ensure_spec_agent`) and always run read-only.
+fn spec_runner_options(
+    id: &str,
+    setup: SpecRunSetup,
+    prompt: String,
+    read_dirs: Vec<PathBuf>,
+) -> RunnerOptions {
+    RunnerOptions::CLI(CLIRunnerOptions {
+        entity_id: id.to_string(),
+        agent_type: setup.agent_type,
+        prompt,
+        model: setup.model,
+        effort: setup.effort,
+        cwd: setup.workspace_path,
+        env: std::collections::HashMap::new(),
+        plan_only: true,
+        read_dirs,
+    })
+}
+
+/// Runner options for one refine turn of `spec`, which must already hold the
+/// conversation the turn answers.
+fn refine_runner_options(
+    state: &AppState,
+    spec: &Spec,
+    setup: SpecRunSetup,
+    attachments: &RefineAttachments,
+) -> RunnerOptions {
+    let prompt = refine_stage_prompt(spec, attachments, setup.repo_context.as_deref(), &setup.cwd_str());
+    let read_dirs = refine_read_dirs(&state.config.spec_attachments_dir, &spec.id, attachments);
+    spec_runner_options(&spec.id, setup, prompt, read_dirs)
+}
+
+/// Marks the spec `generating` and starts its agent. If the start fails the
+/// status goes back to `previous` and the start error is returned.
+async fn launch_spec_run(
+    state: &AppState,
+    id: &str,
+    previous: SpecStatus,
+    runner_options: RunnerOptions,
+) -> Result<(), AppError> {
+    set_generating(state, id).await?;
+
+    if let Err(e) = state
+        .agent_service
+        .start_agent(AgentEntityContext::Spec { spec_id: id.to_string() }, runner_options)
+        .await
+    {
+        restore_status_after_failed_start(state, id, previous).await;
+        return Err(e);
+    }
+
+    state.data_emitter.emit_change("spec", "updated", Some(id));
+    Ok(())
+}
+
+/// A refine run starts from `draft` (never run) or retries after `failed` or
+/// `cancelled`. A `ready` spec is waiting for the user's answer or for the
+/// brief to be confirmed; a `generating` one already has a run.
+fn ensure_can_start_refine(status: &SpecStatus) -> Result<(), AppError> {
+    match status {
+        SpecStatus::Draft | SpecStatus::Failed | SpecStatus::Cancelled => Ok(()),
+        other => Err(AppError::Validation(format!(
+            "Cannot refine spec with status: {other}. Valid statuses: draft, failed, cancelled"
+        ))),
+    }
+}
+
+/// In stage `refine` the user may only answer once the agent has finished
+/// its turn: the CLIs that read the prompt from stdin until EOF would never
+/// see an answer sent mid-run. Other stages keep today's behavior (feedback
+/// goes straight to a running agent).
+fn ensure_can_answer(stage: &SpecStage, agent_running: bool) -> Result<(), AppError> {
+    if *stage == SpecStage::Refine && agent_running {
+        return Err(AppError::Conflict(
+            "The agent is still thinking. Wait for its question before answering.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Text of the synthetic `complete` event the log stream sends for a `ready`
+/// spec: a refine spec is waiting for the user, a legacy one was approved.
+fn ready_complete_message(stage: &SpecStage) -> &'static str {
+    match stage {
+        SpecStage::Refine => "Waiting for your answer",
+        _ => "Spec approved and task created",
+    }
+}
+
+/// A spec's attachments as one refine turn receives them.
+#[derive(Debug, Default, PartialEq)]
+struct RefineAttachments {
+    /// `(filename, content)` of text attachments inlined in the prompt.
+    text: Vec<(String, String)>,
+    /// `(filename, absolute path)` of attachments the agent reads itself.
+    files: Vec<(String, String)>,
+}
+
+/// Attachment types whose content is inlined in the refine prompt.
+const INLINE_TEXT_EXTENSIONS: [&str; 4] = ["md", "txt", "html", "htm"];
+
+fn is_inline_text(filename: &str) -> bool {
+    filename
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| INLINE_TEXT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Splits attachments (in creation order) into inlined text and paths for the
+/// agent to read. Text files (read with `read`, lossy UTF-8) are inlined until
+/// the next one would push the total past `MAX_INLINE_TEXT_BYTES`; from then
+/// on text files go by path, like every image and PDF. A text file that cannot
+/// be read is skipped with a warning rather than failing the run.
+fn split_refine_attachments<F>(attachments: &[SpecAttachment], read: F) -> RefineAttachments
+where
+    F: Fn(&str) -> std::io::Result<Vec<u8>>,
+{
+    let mut out = RefineAttachments::default();
+    let mut inlined_bytes = 0usize;
+    let mut inlining = true;
+
+    for a in attachments {
+        let by_path = (a.filename.clone(), a.stored_path.clone());
+        if !inlining || !is_inline_text(&a.filename) {
+            out.files.push(by_path);
+            continue;
+        }
+        let content = match read(&a.stored_path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                warn!(
+                    spec_id = %a.spec_id,
+                    attachment = %a.filename,
+                    error = %e,
+                    "Skipping an attachment the refine run could not read"
+                );
+                continue;
+            }
+        };
+        if inlined_bytes + content.len() > MAX_INLINE_TEXT_BYTES {
+            inlining = false;
+            out.files.push(by_path);
+            continue;
+        }
+        inlined_bytes += content.len();
+        out.text.push((a.filename.clone(), content));
+    }
+    out
+}
+
+/// Lists a spec's attachments and reads the text ones (off the async runtime).
+async fn load_refine_attachments(state: &AppState, spec_id: &str) -> Result<RefineAttachments, AppError> {
+    let id = spec_id.to_string();
+    let attachments = state
+        .db
+        .call(move |conn| spec_attachment_service::list_attachments(conn, &id))
+        .await?;
+    Ok(tokio::task::spawn_blocking(move || {
+        split_refine_attachments(&attachments, |path| std::fs::read(path))
+    })
+    .await?)
+}
+
+/// Directories outside the repo a refine run may read: the spec's attachment
+/// directory, and only when the prompt lists files there for the agent to
+/// open (a spec without such files gets no extra directory, which also keeps
+/// a never-created directory away from the CLIs' `--add-dir`).
+fn refine_read_dirs(base_dir: &FsPath, spec_id: &str, attachments: &RefineAttachments) -> Vec<PathBuf> {
+    if attachments.files.is_empty() {
+        Vec::new()
+    } else {
+        vec![base_dir.join(spec_id)]
+    }
+}
+
+/// The prompt for one refine turn: the request, attachments, conversation,
+/// category state and current brief, all as stored on the spec.
+fn refine_stage_prompt(
+    spec: &Spec,
+    attachments: &RefineAttachments,
+    repo_context: Option<&str>,
+    cwd: &str,
+) -> String {
+    let text: Vec<TextAttachment> = attachments
+        .text
+        .iter()
+        .map(|(filename, content)| TextAttachment { filename, content })
+        .collect();
+    let files: Vec<FileAttachment> = attachments
+        .files
+        .iter()
+        .map(|(filename, path)| FileAttachment { filename, path })
+        .collect();
+    build_refine_prompt(&RefinePromptInput {
+        user_input: &spec.user_input,
+        text_attachments: &text,
+        file_attachments: &files,
+        messages: &spec.refine_messages,
+        brief_state: spec.brief_state.as_ref(),
+        current_brief: spec.brief.as_deref(),
+        repo_context,
+        workspace_path: cwd,
+    })
+}
 
 /// Marks a spec `generating` and tells its log stream. Called only once
 /// every lookup a run needs has succeeded.
@@ -1064,5 +1308,217 @@ mod tests {
         assert!(prompt.contains("USER EDIT"));
         assert!(!prompt.contains("OLD DRAFT"));
         assert!(prompt.contains("add tests"));
+    }
+
+    // ------------------------------------------------------------------------
+    // Refine stage
+    // ------------------------------------------------------------------------
+
+    use crate::agent::sdd_prompts::MAX_INLINE_TEXT_BYTES;
+    use crate::models::sdd::{
+        BriefCategories, BriefState, CategoryState, RefineMessage, RefineRole, SpecAttachment,
+    };
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn ensure_can_answer_rejects_an_answer_while_the_refine_agent_runs() {
+        match ensure_can_answer(&SpecStage::Refine, true) {
+            Err(AppError::Conflict(msg)) => assert_eq!(
+                msg,
+                "The agent is still thinking. Wait for its question before answering."
+            ),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert!(ensure_can_answer(&SpecStage::Refine, false).is_ok());
+    }
+
+    #[test]
+    fn ensure_can_answer_keeps_todays_behavior_outside_refine() {
+        for stage in [SpecStage::Generate, SpecStage::Validate, SpecStage::Sent, SpecStage::Closed] {
+            assert!(ensure_can_answer(&stage, true).is_ok(), "{stage}");
+            assert!(ensure_can_answer(&stage, false).is_ok(), "{stage}");
+        }
+    }
+
+    #[test]
+    fn ensure_can_start_refine_allows_start_and_retry_only() {
+        for status in [SpecStatus::Draft, SpecStatus::Failed, SpecStatus::Cancelled] {
+            assert!(ensure_can_start_refine(&status).is_ok(), "{status}");
+        }
+        for status in [SpecStatus::Ready, SpecStatus::Generating] {
+            assert!(
+                matches!(ensure_can_start_refine(&status), Err(AppError::Validation(_))),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn ready_message_depends_on_the_stage() {
+        assert_eq!(ready_complete_message(&SpecStage::Refine), "Waiting for your answer");
+        assert_eq!(ready_complete_message(&SpecStage::Sent), "Spec approved and task created");
+    }
+
+    fn attachment(filename: &str, path: &str) -> SpecAttachment {
+        SpecAttachment {
+            id: format!("id-{filename}"),
+            spec_id: "spec-1".into(),
+            filename: filename.into(),
+            mime_type: String::new(),
+            size_bytes: 0,
+            created_at: String::new(),
+            stored_path: path.into(),
+        }
+    }
+
+    /// A reader over in-memory files; any other path fails to read.
+    fn reader(files: &[(&str, Vec<u8>)]) -> impl Fn(&str) -> std::io::Result<Vec<u8>> {
+        let files: HashMap<String, Vec<u8>> =
+            files.iter().map(|(p, b)| (p.to_string(), b.clone())).collect();
+        move |path| {
+            files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        }
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn text_attachments_are_inlined_and_images_and_pdfs_go_by_path() {
+        let atts = [
+            attachment("notes.md", "/att/a-notes.md"),
+            attachment("wire.PNG", "/att/b-wire.PNG"),
+            attachment("page.HTM", "/att/c-page.HTM"),
+            attachment("spec.pdf", "/att/d-spec.pdf"),
+            attachment("photo.jpeg", "/att/e-photo.jpeg"),
+            attachment("todo.txt", "/att/f-todo.txt"),
+            attachment("site.html", "/att/g-site.html"),
+        ];
+        let read = reader(&[
+            ("/att/a-notes.md", b"# Notes".to_vec()),
+            ("/att/c-page.HTM", b"<p>hi</p>".to_vec()),
+            // Invalid UTF-8 is read lossily, not rejected.
+            ("/att/f-todo.txt", vec![b'o', b'k', 0xFF]),
+            ("/att/g-site.html", b"<b>x</b>".to_vec()),
+        ]);
+
+        let got = split_refine_attachments(&atts, read);
+
+        assert_eq!(
+            got.text,
+            pairs(&[
+                ("notes.md", "# Notes"),
+                ("page.HTM", "<p>hi</p>"),
+                ("todo.txt", "ok\u{FFFD}"),
+                ("site.html", "<b>x</b>"),
+            ])
+        );
+        assert_eq!(
+            got.files,
+            pairs(&[
+                ("wire.PNG", "/att/b-wire.PNG"),
+                ("spec.pdf", "/att/d-spec.pdf"),
+                ("photo.jpeg", "/att/e-photo.jpeg"),
+            ])
+        );
+    }
+
+    #[test]
+    fn text_past_the_inline_budget_goes_by_path_in_creation_order() {
+        let half = MAX_INLINE_TEXT_BYTES / 2;
+        let atts = [
+            attachment("a.md", "/att/a.md"),
+            attachment("b.md", "/att/b.md"),
+            attachment("c.txt", "/att/c.txt"),
+            attachment("d.txt", "/att/d.txt"),
+        ];
+        let read = reader(&[
+            ("/att/a.md", vec![b'a'; half]),
+            ("/att/b.md", vec![b'b'; half]),
+            // Would push the total one byte over the budget.
+            ("/att/c.txt", vec![b'c'; 1]),
+            // Small enough to fit, but inlining stopped at the first overflow.
+            ("/att/d.txt", Vec::new()),
+        ]);
+
+        let got = split_refine_attachments(&atts, read);
+
+        let inlined: Vec<&str> = got.text.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(inlined, vec!["a.md", "b.md"]);
+        assert_eq!(got.text.iter().map(|(_, c)| c.len()).sum::<usize>(), MAX_INLINE_TEXT_BYTES);
+        assert_eq!(got.files, pairs(&[("c.txt", "/att/c.txt"), ("d.txt", "/att/d.txt")]));
+    }
+
+    #[test]
+    fn an_unreadable_text_attachment_is_skipped() {
+        let atts = [attachment("gone.md", "/att/gone.md"), attachment("ok.md", "/att/ok.md")];
+        let got = split_refine_attachments(&atts, reader(&[("/att/ok.md", b"fine".to_vec())]));
+        assert_eq!(got.text, pairs(&[("ok.md", "fine")]));
+        assert!(got.files.is_empty());
+    }
+
+    #[test]
+    fn refine_read_dirs_grants_the_spec_dir_only_when_the_agent_must_read_files() {
+        let base = Path::new("/data/spec-attachments");
+        let mut atts = RefineAttachments::default();
+        atts.text.push(("notes.md".into(), "x".into()));
+        assert!(refine_read_dirs(base, "spec-1", &atts).is_empty());
+
+        atts.files.push(("wire.png".into(), "/data/spec-attachments/spec-1/a-wire.png".into()));
+        assert_eq!(
+            refine_read_dirs(base, "spec-1", &atts),
+            vec![PathBuf::from("/data/spec-attachments").join("spec-1")]
+        );
+    }
+
+    #[test]
+    fn refine_stage_prompt_carries_the_conversation_state_brief_and_attachments() {
+        let mut s = spec(Some("LEGACY DRAFT"), None);
+        s.user_input = "Email alerts for failed runs".into();
+        s.refine_messages = vec![
+            RefineMessage { role: RefineRole::Agent, content: "Which provider?".into(), at: "t".into() },
+            RefineMessage { role: RefineRole::User, content: "The one we use for resets".into(), at: "t".into() },
+        ];
+        s.brief_state = Some(BriefState {
+            categories: BriefCategories {
+                problem: CategoryState::Clear,
+                user: CategoryState::Clear,
+                done_criteria: CategoryState::Ambiguous,
+                out_of_scope: CategoryState::Missing,
+                constraints: CategoryState::Clear,
+                ui_flow: CategoryState::Clear,
+            },
+            security_findings: vec![],
+        });
+        s.brief = Some("# Email alerts\n\n## Problem\nUsers miss failures.".into());
+        let atts = RefineAttachments {
+            text: pairs(&[("notes.md", "NOTE BODY")]),
+            files: pairs(&[("wire.png", "C:/data/spec-attachments/spec-1/a-wire.png")]),
+        };
+
+        let prompt = refine_stage_prompt(&s, &atts, Some("## Repository: demo"), "C:/repo");
+
+        for needle in [
+            "Email alerts for failed runs",
+            "Which provider?",
+            "The one we use for resets",
+            "\"done_criteria\": \"ambiguous\"",
+            "Users miss failures.",
+            "notes.md",
+            "NOTE BODY",
+            "C:/data/spec-attachments/spec-1/a-wire.png",
+            "## Repository: demo",
+            "`C:/repo`",
+            "---REFINE_STATE_START---",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle}");
+        }
+        // The refine prompt replaces the legacy spec prompt entirely.
+        assert!(!prompt.contains("LEGACY DRAFT"));
     }
 }

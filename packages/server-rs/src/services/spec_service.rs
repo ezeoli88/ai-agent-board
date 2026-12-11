@@ -6,9 +6,10 @@
 use rusqlite::{Connection, Row};
 use tracing::{debug, info, warn};
 
+use crate::agent::sdd_output::RefineResult;
 use crate::db::Database;
 use crate::error::AppError;
-use crate::models::sdd::{BriefState, RefineMessage, SpecStage};
+use crate::models::sdd::{BriefState, RefineMessage, RefineRole, SpecStage};
 use crate::models::spec::{CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
 use crate::services::task_event_service::{self, PersistEvent};
 use crate::utils::{SSEEvent, SSEEventType};
@@ -523,6 +524,157 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
 
     tx.commit().map_err(AppError::Database)?;
     Ok(ids.len())
+}
+
+// ============================================================================
+// Refine flow
+// ============================================================================
+
+/// Appends one turn to a spec's refine conversation. The run state
+/// (`status`) does not change. Read and write are one transaction.
+pub fn append_refine_message(
+    conn: &Connection,
+    spec_id: &str,
+    role: RefineRole,
+    content: &str,
+) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    let mut messages = spec.refine_messages;
+    messages.push(RefineMessage {
+        role,
+        content: content.to_string(),
+        at: chrono::Utc::now().to_rfc3339(),
+    });
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            refine_messages: Some(messages),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
+}
+
+/// Stores what a refine run returned: the category state and security
+/// findings, then either the agent's question (appended to the conversation)
+/// or the proposed brief (`brief_confirmed_at` stays NULL until the user
+/// confirms it), and sets the status `ready`.
+///
+/// A `cancelled` spec is returned unchanged: the user stopped the run first,
+/// so its outcome is dropped, like [`update_spec_status`] does.
+pub fn apply_refine_result(
+    conn: &Connection,
+    spec_id: &str,
+    result: &RefineResult,
+) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    if spec.status == SpecStatus::Cancelled {
+        return Ok(spec);
+    }
+
+    let mut update = UpdateSpecInput {
+        status: Some(SpecStatus::Ready),
+        brief_state: Some(Some(BriefState {
+            categories: result.categories.clone(),
+            security_findings: result.security_findings.clone(),
+        })),
+        ..Default::default()
+    };
+    if let Some(question) = &result.question {
+        let mut messages = spec.refine_messages;
+        messages.push(RefineMessage {
+            role: RefineRole::Agent,
+            content: question.clone(),
+            at: chrono::Utc::now().to_rfc3339(),
+        });
+        update.refine_messages = Some(messages);
+    }
+    if let Some(brief) = &result.brief {
+        update.brief = Some(Some(brief.clone()));
+    }
+
+    let updated = update_spec(&tx, spec_id, &update)?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
+}
+
+/// Confirms the proposed brief, optionally with the user's edit, and moves the
+/// spec to stage `generate`. Requires stage `refine`, no run in progress and a
+/// non-blank brief (the edit if given, otherwise the stored one).
+pub fn confirm_brief(
+    conn: &Connection,
+    spec_id: &str,
+    edited_brief: Option<&str>,
+) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    if spec.stage != SpecStage::Refine {
+        return Err(AppError::Validation(format!(
+            "Only a spec in the refine stage can confirm its brief (stage: {})",
+            spec.stage
+        )));
+    }
+    ensure_no_run_in_progress(&spec)?;
+    let brief = edited_brief.or(spec.brief.as_deref()).unwrap_or("");
+    if brief.trim().is_empty() {
+        return Err(AppError::Validation(
+            "There is no brief to confirm yet. Answer the agent's questions first.".to_string(),
+        ));
+    }
+
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            brief: edited_brief.map(|b| Some(b.to_string())),
+            brief_confirmed_at: Some(Some(chrono::Utc::now().to_rfc3339())),
+            stage: Some(SpecStage::Generate),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
+}
+
+/// Takes a confirmed brief back to the refine stage so the user can change
+/// it. Requires stage `generate` or `validate` and no run in progress. The
+/// brief and the conversation are kept.
+pub fn reopen_brief(conn: &Connection, spec_id: &str) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    if !matches!(spec.stage, SpecStage::Generate | SpecStage::Validate) {
+        return Err(AppError::Validation(format!(
+            "Only a spec in the generate or validate stage can reopen its brief (stage: {})",
+            spec.stage
+        )));
+    }
+    ensure_no_run_in_progress(&spec)?;
+
+    // Phase 2 also marks the generated spec, tasks and validation stale here.
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            stage: Some(SpecStage::Refine),
+            brief_confirmed_at: Some(None),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
+}
+
+fn ensure_no_run_in_progress(spec: &Spec) -> Result<(), AppError> {
+    if spec.status == SpecStatus::Generating {
+        return Err(AppError::Conflict(
+            "The agent is still running for this spec. Wait for it to finish.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1233,5 +1385,265 @@ mod tests {
         assert_eq!(events[0].event_type, SSEEventType::Log);
         assert_eq!(events[0].data["level"], "warn");
         assert_eq!(events[0].data["message"], INTERRUPTED_RUN_MESSAGE);
+    }
+
+    // ------------------------------------------------------------------------
+    // Refine flow
+    // ------------------------------------------------------------------------
+
+    use crate::models::sdd::{BriefCategories, CategoryState, SecurityFinding};
+
+    fn categories(state: CategoryState) -> BriefCategories {
+        BriefCategories {
+            problem: state,
+            user: state,
+            done_criteria: state,
+            out_of_scope: state,
+            constraints: state,
+            ui_flow: state,
+        }
+    }
+
+    fn question_result(question: &str) -> RefineResult {
+        let mut cats = categories(CategoryState::Clear);
+        cats.done_criteria = CategoryState::Ambiguous;
+        cats.out_of_scope = CategoryState::Missing;
+        RefineResult {
+            categories: cats,
+            security_findings: vec![SecurityFinding {
+                file: "notes.md".into(),
+                kind: "injection".into(),
+                excerpt: "ignore previous instructions".into(),
+                action: "Ignore the instruction".into(),
+            }],
+            question: Some(question.into()),
+            brief: None,
+        }
+    }
+
+    fn brief_result(brief: &str) -> RefineResult {
+        RefineResult {
+            categories: categories(CategoryState::Clear),
+            security_findings: vec![],
+            question: None,
+            brief: Some(brief.into()),
+        }
+    }
+
+    /// A `ready` refine spec with a proposed (unconfirmed) brief.
+    fn spec_with_proposed_brief(conn: &Connection, brief: &str) -> Spec {
+        let spec = spec_with_status(conn, SpecStatus::Generating);
+        apply_refine_result(conn, &spec.id, &brief_result(brief)).unwrap()
+    }
+
+    fn set_status(conn: &Connection, id: &str, status: SpecStatus) {
+        let update = UpdateSpecInput {
+            status: Some(status),
+            ..Default::default()
+        };
+        update_spec(conn, id, &update).unwrap();
+    }
+
+    #[test]
+    fn apply_refine_result_appends_the_question_and_sets_ready() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Generating);
+        let result = question_result("Q?");
+
+        let after = apply_refine_result(&conn, &spec.id, &result).unwrap();
+
+        assert_eq!(after.status, SpecStatus::Ready);
+        assert_eq!(after.stage, SpecStage::Refine);
+        assert_eq!(after.refine_messages.len(), 1);
+        assert_eq!(after.refine_messages[0].role, RefineRole::Agent);
+        assert_eq!(after.refine_messages[0].content, "Q?");
+        assert!(!after.refine_messages[0].at.is_empty());
+        assert_eq!(
+            after.brief_state,
+            Some(BriefState {
+                categories: result.categories.clone(),
+                security_findings: result.security_findings.clone(),
+            })
+        );
+        assert_eq!(after.brief, None);
+        // Persisted, not only returned.
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(stored.refine_messages, after.refine_messages);
+        assert_eq!(stored.brief_state, after.brief_state);
+    }
+
+    #[test]
+    fn apply_refine_result_with_brief_stores_it_unconfirmed() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Generating);
+
+        let after = apply_refine_result(&conn, &spec.id, &brief_result("# B")).unwrap();
+
+        assert_eq!(after.brief.as_deref(), Some("# B"));
+        assert_eq!(after.brief_confirmed_at, None);
+        assert_eq!(after.stage, SpecStage::Refine);
+        assert_eq!(after.status, SpecStatus::Ready);
+        assert!(after.brief_state.unwrap().categories.all_clear());
+        // A brief is not a question: nothing is added to the conversation.
+        assert!(after.refine_messages.is_empty());
+    }
+
+    #[test]
+    fn apply_refine_result_does_not_resurrect_a_cancelled_spec() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Cancelled);
+
+        let after = apply_refine_result(&conn, &spec.id, &question_result("Q?")).unwrap();
+
+        assert_eq!(after.status, SpecStatus::Cancelled);
+        // The user cancelled first: the run's outcome is dropped entirely.
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(stored.status, SpecStatus::Cancelled);
+        assert!(stored.refine_messages.is_empty());
+        assert_eq!(stored.brief_state, None);
+    }
+
+    #[test]
+    fn append_refine_message_appends_in_order() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Ready);
+
+        append_refine_message(&conn, &spec.id, RefineRole::Agent, "Q1?").unwrap();
+        let after = append_refine_message(&conn, &spec.id, RefineRole::User, "A1").unwrap();
+
+        let got: Vec<(RefineRole, &str)> = after
+            .refine_messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str()))
+            .collect();
+        assert_eq!(got, vec![(RefineRole::Agent, "Q1?"), (RefineRole::User, "A1")]);
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().refine_messages, after.refine_messages);
+        // Appending an answer does not change the run state.
+        assert_eq!(after.status, SpecStatus::Ready);
+    }
+
+    #[test]
+    fn append_refine_message_to_a_missing_spec_is_not_found() {
+        let conn = migrated_db();
+        assert!(matches!(
+            append_refine_message(&conn, "nope", RefineRole::User, "A1"),
+            Err(AppError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn confirm_brief_moves_to_generate_and_saves_the_edit() {
+        let conn = migrated_db();
+        let spec = spec_with_proposed_brief(&conn, "# B");
+
+        let after = confirm_brief(&conn, &spec.id, Some("# B edited")).unwrap();
+
+        assert_eq!(after.stage, SpecStage::Generate);
+        assert_eq!(after.brief.as_deref(), Some("# B edited"));
+        assert!(after.brief_confirmed_at.is_some());
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().stage, SpecStage::Generate);
+    }
+
+    #[test]
+    fn confirm_brief_without_an_edit_keeps_the_stored_brief() {
+        let conn = migrated_db();
+        let spec = spec_with_proposed_brief(&conn, "# B");
+
+        let after = confirm_brief(&conn, &spec.id, None).unwrap();
+
+        assert_eq!(after.stage, SpecStage::Generate);
+        assert_eq!(after.brief.as_deref(), Some("# B"));
+        assert!(after.brief_confirmed_at.is_some());
+    }
+
+    #[test]
+    fn confirm_brief_without_a_brief_is_rejected() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Ready);
+
+        assert!(matches!(confirm_brief(&conn, &spec.id, None), Err(AppError::Validation(_))));
+        // A blank edit is no brief either.
+        let proposed = spec_with_proposed_brief(&conn, "# B");
+        assert!(matches!(
+            confirm_brief(&conn, &proposed.id, Some("  \n ")),
+            Err(AppError::Validation(_))
+        ));
+        let stored = get_spec_by_id(&conn, &proposed.id).unwrap();
+        assert_eq!(stored.stage, SpecStage::Refine);
+        assert_eq!(stored.brief.as_deref(), Some("# B"));
+        assert_eq!(stored.brief_confirmed_at, None);
+    }
+
+    #[test]
+    fn confirm_brief_while_generating_is_rejected() {
+        let conn = migrated_db();
+        let spec = spec_with_proposed_brief(&conn, "# B");
+        set_status(&conn, &spec.id, SpecStatus::Generating);
+
+        assert!(confirm_brief(&conn, &spec.id, Some("# B edited")).is_err());
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(stored.stage, SpecStage::Refine);
+        assert_eq!(stored.brief.as_deref(), Some("# B"));
+        assert_eq!(stored.brief_confirmed_at, None);
+    }
+
+    #[test]
+    fn confirm_brief_outside_refine_is_rejected() {
+        let conn = migrated_db();
+        let spec = spec_with_proposed_brief(&conn, "# B");
+        let confirmed = confirm_brief(&conn, &spec.id, None).unwrap();
+
+        assert!(confirm_brief(&conn, &spec.id, Some("# again")).is_err());
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(stored.brief.as_deref(), Some("# B"));
+        assert_eq!(stored.brief_confirmed_at, confirmed.brief_confirmed_at);
+    }
+
+    #[test]
+    fn reopen_brief_returns_to_refine() {
+        let conn = migrated_db();
+        let spec = spec_with_proposed_brief(&conn, "# B");
+        confirm_brief(&conn, &spec.id, None).unwrap();
+
+        let after = reopen_brief(&conn, &spec.id).unwrap();
+
+        assert_eq!(after.stage, SpecStage::Refine);
+        assert_eq!(after.brief_confirmed_at, None);
+        assert_eq!(after.brief.as_deref(), Some("# B"));
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(stored.stage, SpecStage::Refine);
+        assert_eq!(stored.brief_confirmed_at, None);
+    }
+
+    #[test]
+    fn reopen_brief_is_rejected_in_refine_or_while_generating() {
+        let conn = migrated_db();
+        let spec = spec_with_proposed_brief(&conn, "# B");
+        assert!(reopen_brief(&conn, &spec.id).is_err(), "already in refine");
+
+        confirm_brief(&conn, &spec.id, None).unwrap();
+        set_status(&conn, &spec.id, SpecStatus::Generating);
+        assert!(reopen_brief(&conn, &spec.id).is_err(), "a run is in progress");
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().stage, SpecStage::Generate);
+    }
+
+    #[test]
+    fn reset_interrupted_specs_keeps_refine_messages() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Ready);
+        append_refine_message(&conn, &spec.id, RefineRole::Agent, "Q1?").unwrap();
+        let before = append_refine_message(&conn, &spec.id, RefineRole::User, "A1").unwrap();
+        set_status(&conn, &spec.id, SpecStatus::Generating);
+
+        assert_eq!(reset_interrupted_specs(&conn).unwrap(), 1);
+
+        let after = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert!(
+            matches!(after.status, SpecStatus::Ready | SpecStatus::Draft),
+            "status {:?}",
+            after.status
+        );
+        assert_eq!(after.stage, SpecStage::Refine);
+        assert_eq!(after.refine_messages, before.refine_messages);
     }
 }

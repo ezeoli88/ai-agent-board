@@ -128,10 +128,19 @@ pub struct UpdateSpecInput {
     /// JSON `null` = explicitly set to NULL ("Default"); absent = unchanged.
     #[serde(default, deserialize_with = "crate::models::task::deserialize_nullable")]
     pub agent_effort: Option<Option<String>>,
+    // The SDD fields below move only through the refine flow
+    // (`spec_service::apply_refine_result`, `confirm_brief`, `reopen_brief`,
+    // `append_refine_message`): server code sets them, while a client body
+    // (`PATCH /api/specs/:id`) cannot.
+    #[serde(skip_deserializing)]
     pub stage: Option<SpecStage>,
+    #[serde(skip_deserializing)]
     pub brief: Option<Option<String>>,
+    #[serde(skip_deserializing)]
     pub brief_state: Option<Option<BriefState>>,
+    #[serde(skip_deserializing)]
     pub brief_confirmed_at: Option<Option<String>>,
+    #[serde(skip_deserializing)]
     pub refine_messages: Option<Vec<RefineMessage>>,
 }
 
@@ -150,6 +159,23 @@ mod tests {
                 other => panic!("{agent}: expected a validation error, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn update_input_ignores_fields_only_the_server_sets() {
+        let input: UpdateSpecInput = serde_json::from_str(
+            r##"{"title":"T","stage":"sent","brief":"# B","brief_confirmed_at":"2026-12-11T00:00:00Z",
+                "brief_state":{"categories":{"problem":"clear","user":"clear","done_criteria":"clear",
+                "out_of_scope":"clear","constraints":"clear","ui_flow":"clear"}},
+                "refine_messages":[{"role":"user","content":"x","at":"t"}]}"##,
+        )
+        .unwrap();
+        assert_eq!(input.title.as_deref(), Some("T"));
+        assert_eq!(input.stage, None);
+        assert_eq!(input.brief, None);
+        assert_eq!(input.brief_state, None);
+        assert_eq!(input.brief_confirmed_at, None);
+        assert_eq!(input.refine_messages, None);
     }
 
     #[test]
