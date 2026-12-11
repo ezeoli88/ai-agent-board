@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 
-use crate::models::sdd::{BriefCategories, SecurityFinding};
+use crate::models::sdd::{BriefCategories, GeneratedTask, SecurityFinding, ValidationGap};
 
 /// Text between the **last** `---{name}_START---` and the `---{name}_END---`
 /// that follows it, trimmed. `None` if either marker is missing or the block
@@ -49,6 +49,191 @@ pub fn parse_refine_result(output: &str) -> Result<RefineResult, String> {
     }
 }
 
+/// Most tasks one generate run may return.
+pub const MAX_GENERATED_TASKS: usize = 40;
+
+/// What a generate run returns: the spec document and its task list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerateResult {
+    pub spec: String,
+    pub tasks: Vec<GeneratedTask>,
+    pub notes: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GeneratedTasksJson {
+    tasks: Vec<GeneratedTask>,
+    notes: Option<String>,
+}
+
+/// Parses the `GENERATED_SPEC` and `GENERATED_TASKS` blocks a generate run ends
+/// with. Errors are shown to the user as "Generate output was invalid: {reason}".
+pub fn parse_generate_result(output: &str) -> Result<GenerateResult, String> {
+    let spec = extract_block(output, "GENERATED_SPEC").ok_or("missing GENERATED_SPEC block")?;
+    let tasks_block =
+        extract_block(output, "GENERATED_TASKS").ok_or("missing GENERATED_TASKS block")?;
+    let parsed: GeneratedTasksJson = serde_json::from_str(strip_code_fence(tasks_block))
+        .map_err(|e| format!("invalid GENERATED_TASKS JSON: {e}"))?;
+
+    if !spec.lines().any(|l| l.trim_end() == "## Out of scope (v1)") {
+        return Err("the spec has no `## Out of scope (v1)` section".into());
+    }
+    project_commands(spec)?;
+
+    let mut tasks = parsed.tasks;
+    if tasks.is_empty() {
+        return Err("the task list is empty".into());
+    }
+    if tasks.len() > MAX_GENERATED_TASKS {
+        return Err(format!(
+            "the task list has {} tasks; the limit is {MAX_GENERATED_TASKS}",
+            tasks.len()
+        ));
+    }
+    for (i, task) in tasks.iter_mut().enumerate() {
+        let n = i + 1;
+        let expected = format!("T{n:03}");
+        if task.id != expected {
+            return Err(format!("task {n} has id `{}`; expected `{expected}`", task.id));
+        }
+        task.title = task.title.trim().to_string();
+        task.description = task.description.trim().to_string();
+        task.user_story = non_blank(task.user_story.take());
+        if task.title.is_empty() {
+            return Err(format!("{} has no title", task.id));
+        }
+        if let Some(story) = &task.user_story {
+            if !is_user_story_ref(story) {
+                return Err(format!(
+                    "{} has user story `{story}`; use `US-<n>` or null",
+                    task.id
+                ));
+            }
+        }
+        if task.touches.is_empty() {
+            return Err(format!("{} has no touches", task.id));
+        }
+        if let Some(bad) = task.touches.iter().find(|p| !is_repo_relative_path(p)) {
+            return Err(format!(
+                "{} touches `{bad}`: use a repo-relative path with `/` and no globs",
+                task.id
+            ));
+        }
+    }
+
+    Ok(GenerateResult {
+        spec: spec.to_string(),
+        tasks,
+        notes: non_blank(parsed.notes),
+    })
+}
+
+/// `US-<n>` with at least one digit.
+fn is_user_story_ref(s: &str) -> bool {
+    s.strip_prefix("US-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_repo_relative_path(p: &str) -> bool {
+    !p.trim().is_empty()
+        && !p.starts_with('/')
+        && !p.contains(['\\', ':', '*', '?', '[', ']', '{', '}'])
+        && !p.contains("//")
+        && !p.split('/').any(|seg| seg == "..")
+}
+
+/// The commands the `## Project commands` section of a spec declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCommands {
+    pub install: String,
+    pub test: String,
+    pub lint: String,
+    pub build: String,
+}
+
+/// Reads `- <key>: <value>` lines from the `## Project commands` section, which
+/// runs from its heading to the next `## ` heading. Values are returned trimmed.
+pub fn project_commands(spec: &str) -> Result<ProjectCommands, String> {
+    let mut lines = spec.lines().skip_while(|l| l.trim_end() != "## Project commands");
+    if lines.next().is_none() {
+        return Err("the spec has no `## Project commands` section".into());
+    }
+    let section: Vec<&str> = lines.take_while(|l| !l.starts_with("## ")).collect();
+    let find = |key: &str| -> Result<String, String> {
+        let prefix = format!("- {key}:");
+        section
+            .iter()
+            .filter_map(|l| l.trim().strip_prefix(&prefix))
+            .map(str::trim)
+            .find(|v| !v.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("`## Project commands` has no `{key}` line"))
+    };
+    Ok(ProjectCommands {
+        install: find("install")?,
+        test: find("test")?,
+        lint: find("lint")?,
+        build: find("build")?,
+    })
+}
+
+/// What a validate run returns: how much of the brief the spec and tasks cover,
+/// the gaps found and what is already covered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidateResult {
+    pub coverage: u32,
+    pub gaps: Vec<ValidationGap>,
+    pub covered: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ValidationJson {
+    coverage: u32,
+    gap_count: usize,
+    gaps: Vec<ValidationGap>,
+    #[serde(default)]
+    covered: Vec<String>,
+}
+
+/// Parses the `VALIDATION` block a validate run ends with.
+pub fn parse_validate_result(output: &str) -> Result<ValidateResult, String> {
+    let block = extract_block(output, "VALIDATION").ok_or("missing VALIDATION block")?;
+    let parsed: ValidationJson = serde_json::from_str(strip_code_fence(block))
+        .map_err(|e| format!("invalid VALIDATION JSON: {e}"))?;
+    if parsed.coverage > 100 {
+        return Err(format!("coverage {} is not between 0 and 100", parsed.coverage));
+    }
+    if parsed.gap_count != parsed.gaps.len() {
+        return Err(format!(
+            "gap_count is {} but {} gaps are listed",
+            parsed.gap_count,
+            parsed.gaps.len()
+        ));
+    }
+    let mut gaps = parsed.gaps;
+    for (i, gap) in gaps.iter_mut().enumerate() {
+        let n = i + 1;
+        let expected = format!("V{n:03}");
+        if gap.id != expected {
+            return Err(format!("gap {n} has id `{}`; expected `{expected}`", gap.id));
+        }
+        gap.description = gap.description.trim().to_string();
+        if gap.description.is_empty() {
+            return Err(format!("{} has no description", gap.id));
+        }
+    }
+    Ok(ValidateResult {
+        coverage: parsed.coverage,
+        gaps,
+        covered: parsed
+            .covered
+            .into_iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect(),
+    })
+}
+
 /// Models often wrap JSON in a Markdown code fence even when told not to;
 /// accept ```` ```json … ``` ```` around the block's JSON.
 fn strip_code_fence(block: &str) -> &str {
@@ -69,7 +254,7 @@ fn non_blank(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::sdd::CategoryState;
+    use crate::models::sdd::{CategoryState, GapArtifact, GapKind};
 
     const OK_Q: &str = "Thinking…\n---REFINE_STATE_START---\n{\"categories\":{\"problem\":\"clear\",\"user\":\"clear\",\"done_criteria\":\"ambiguous\",\"out_of_scope\":\"missing\",\"constraints\":\"missing\",\"ui_flow\":\"clear\"},\"question\":\"Which email provider?\",\"brief\":null}\n---REFINE_STATE_END---";
 
@@ -180,5 +365,202 @@ mod tests {
         assert_eq!(extract_block("hi ---X_END---", "X"), None);
         // The last start marker wins, even when its block is the unclosed one.
         assert_eq!(extract_block("---X_START---a---X_END--- ---X_START---b", "X"), None);
+    }
+
+    const SPEC: &str = "# Alerts\n\n## User stories\n- US-1: as a user\n\n## Out of scope (v1)\n- SMS\n\n## Approach\nUse a queue.\n\n## Project commands\n- install: `npm ci`\n- test: `npm test`\n- lint: N/A — no linter\n- build: `npm run build`\n";
+
+    fn task(id: &str, story: &str, touches: &str) -> String {
+        format!(
+            "{{\"id\":\"{id}\",\"title\":\" Do it \",\"description\":\" d \",\"user_story\":{story},\"touches\":{touches}}}"
+        )
+    }
+
+    fn gen_out(spec: &str, tasks_json: &str) -> String {
+        format!(
+            "---GENERATED_SPEC_START---\n{spec}\n---GENERATED_SPEC_END---\n---GENERATED_TASKS_START---\n{tasks_json}\n---GENERATED_TASKS_END---\n"
+        )
+    }
+
+    fn gen_tasks(tasks: &[String]) -> String {
+        format!("{{\"tasks\":[{}],\"notes\":\"  n  \"}}", tasks.join(","))
+    }
+
+    fn one_task(story: &str, touches: &str) -> String {
+        gen_out(SPEC, &gen_tasks(&[task("T001", story, touches)]))
+    }
+
+    #[test]
+    fn generate_parses_crlf_prose_and_fenced_json() {
+        let json = gen_tasks(&[task("T001", "\"US-1\"", "[\"package.json\"]"), task("T002", "null", "[\"src/a.rs\"]")]);
+        let out = format!("Here you go\n{}", gen_out(SPEC, &format!("```json\n{json}\n```")))
+            .replace('\n', "\r\n");
+        let r = parse_generate_result(&out).unwrap();
+        assert!(r.spec.starts_with("# Alerts"));
+        assert_eq!(r.tasks.len(), 2);
+        assert_eq!(r.tasks[0].title, "Do it");
+        assert_eq!(r.tasks[0].description, "d");
+        assert_eq!(r.tasks[0].user_story.as_deref(), Some("US-1"));
+        assert_eq!(r.tasks[1].user_story, None);
+        assert_eq!(r.tasks[0].touches, vec!["package.json".to_string()]);
+        assert_eq!(r.notes.as_deref(), Some("n"));
+    }
+
+    #[test]
+    fn generate_blank_notes_become_none() {
+        let out = gen_out(SPEC, &gen_tasks(&[task("T001", "null", "[\"a\"]")]).replace("  n  ", "  "));
+        assert_eq!(parse_generate_result(&out).unwrap().notes, None);
+    }
+
+    #[test]
+    fn generate_last_tasks_block_wins() {
+        let out = format!(
+            "---GENERATED_TASKS_START---\n{{oops\n---GENERATED_TASKS_END---\n{}",
+            one_task("null", "[\"a\"]")
+        );
+        assert!(parse_generate_result(&out).is_ok());
+    }
+
+    fn gen_err(out: &str) -> String {
+        parse_generate_result(out).unwrap_err()
+    }
+
+    #[test]
+    fn generate_block_and_json_errors() {
+        assert_eq!(gen_err("nothing"), "missing GENERATED_SPEC block");
+        let spec_only = "---GENERATED_SPEC_START---\n# S\n---GENERATED_SPEC_END---";
+        assert_eq!(gen_err(spec_only), "missing GENERATED_TASKS block");
+        assert!(gen_err(&gen_out(SPEC, "{oops")).starts_with("invalid GENERATED_TASKS JSON: "));
+    }
+
+    #[test]
+    fn generate_spec_section_errors() {
+        let no_oos = SPEC.replace("## Out of scope (v1)", "## Out of scope");
+        let tasks = gen_tasks(&[task("T001", "null", "[\"a\"]")]);
+        assert_eq!(
+            gen_err(&gen_out(&no_oos, &tasks)),
+            "the spec has no `## Out of scope (v1)` section"
+        );
+        let no_cmds = SPEC.replace("## Project commands", "## Commands");
+        assert_eq!(
+            gen_err(&gen_out(&no_cmds, &tasks)),
+            "the spec has no `## Project commands` section"
+        );
+        let no_lint = SPEC.replace("- lint: N/A — no linter\n", "");
+        assert_eq!(
+            gen_err(&gen_out(&no_lint, &tasks)),
+            "`## Project commands` has no `lint` line"
+        );
+    }
+
+    #[test]
+    fn project_commands_returns_values_as_written() {
+        let c = project_commands(SPEC).unwrap();
+        assert_eq!(c.install, "`npm ci`");
+        assert_eq!(c.test, "`npm test`");
+        assert_eq!(c.lint, "N/A — no linter");
+        assert_eq!(c.build, "`npm run build`");
+    }
+
+    #[test]
+    fn project_commands_stops_at_the_next_section_and_needs_a_value() {
+        let spec = "## Project commands\n- install: `a`\n- test: `b`\n- lint:   \n## Other\n- lint: `c`\n- build: `d`\n";
+        assert_eq!(
+            project_commands(spec).unwrap_err(),
+            "`## Project commands` has no `lint` line"
+        );
+    }
+
+    #[test]
+    fn generate_task_list_size_errors() {
+        assert_eq!(gen_err(&gen_out(SPEC, &gen_tasks(&[]))), "the task list is empty");
+        let many: Vec<String> = (1..=41)
+            .map(|i| task(&format!("T{i:03}"), "null", "[\"a\"]"))
+            .collect();
+        assert_eq!(
+            gen_err(&gen_out(SPEC, &gen_tasks(&many))),
+            "the task list has 41 tasks; the limit is 40"
+        );
+    }
+
+    #[test]
+    fn generate_per_task_errors() {
+        let ids = gen_tasks(&[task("T001", "null", "[\"a\"]"), task("T003", "null", "[\"a\"]")]);
+        assert_eq!(
+            gen_err(&gen_out(SPEC, &ids)),
+            "task 2 has id `T003`; expected `T002`"
+        );
+        let blank_title = one_task("null", "[\"a\"]").replace(" Do it ", "  ");
+        assert_eq!(gen_err(&blank_title), "T001 has no title");
+        assert_eq!(
+            gen_err(&one_task("\"story 1\"", "[\"a\"]")),
+            "T001 has user story `story 1`; use `US-<n>` or null"
+        );
+        assert!(parse_generate_result(&one_task("\"  \"", "[\"a\"]")).is_ok());
+        assert_eq!(gen_err(&one_task("null", "[]")), "T001 has no touches");
+        for bad in ["../secret", "/etc/x", "src\\\\a.rs", "src/*.ts", "C:/x", "a//b", "a/../b", " "] {
+            let shown = bad.replace("\\\\", "\\");
+            let err = gen_err(&one_task("null", &format!("[\"{bad}\"]")));
+            assert_eq!(
+                err,
+                format!("T001 touches `{shown}`: use a repo-relative path with `/` and no globs"),
+                "path {bad}"
+            );
+        }
+    }
+
+    fn val(json: &str) -> String {
+        format!("x\n---VALIDATION_START---\n{json}\n---VALIDATION_END---")
+    }
+
+    const GAP: &str = "{\"id\":\"V001\",\"kind\":\"missing\",\"artifact\":\"tasks\",\"description\":\" No task \"}";
+
+    #[test]
+    fn validate_parses_a_valid_result() {
+        let s = val(&format!(
+            "```json\n{{\"coverage\":80,\"gap_count\":1,\"gaps\":[{GAP}],\"covered\":[\" a \",\"  \",\"b\"]}}\n```"
+        ));
+        let r = parse_validate_result(&s).unwrap();
+        assert_eq!(r.coverage, 80);
+        assert_eq!(r.gaps.len(), 1);
+        assert_eq!(r.gaps[0].kind, GapKind::Missing);
+        assert_eq!(r.gaps[0].artifact, GapArtifact::Tasks);
+        assert_eq!(r.gaps[0].description, "No task");
+        assert_eq!(r.covered, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn validate_zero_gaps_is_ok_and_covered_defaults() {
+        let r = parse_validate_result(&val("{\"coverage\":100,\"gap_count\":0,\"gaps\":[]}")).unwrap();
+        assert!(r.gaps.is_empty() && r.covered.is_empty());
+    }
+
+    #[test]
+    fn validate_errors() {
+        assert_eq!(parse_validate_result("none").unwrap_err(), "missing VALIDATION block");
+        assert!(parse_validate_result(&val("{oops"))
+            .unwrap_err()
+            .starts_with("invalid VALIDATION JSON"));
+        let partly = format!("{{\"coverage\":80,\"gap_count\":1,\"gaps\":[{}]}}", GAP.replace("missing", "partly"));
+        assert!(parse_validate_result(&val(&partly)).unwrap_err().starts_with("invalid VALIDATION JSON"));
+        let neg = "{\"coverage\":-1,\"gap_count\":0,\"gaps\":[]}";
+        assert!(parse_validate_result(&val(neg)).unwrap_err().starts_with("invalid VALIDATION JSON"));
+        assert_eq!(
+            parse_validate_result(&val("{\"coverage\":101,\"gap_count\":0,\"gaps\":[]}")).unwrap_err(),
+            "coverage 101 is not between 0 and 100"
+        );
+        assert_eq!(
+            parse_validate_result(&val(&format!("{{\"coverage\":50,\"gap_count\":2,\"gaps\":[{GAP}]}}"))).unwrap_err(),
+            "gap_count is 2 but 1 gaps are listed"
+        );
+        let bad_id = GAP.replace("V001", "V002");
+        assert_eq!(
+            parse_validate_result(&val(&format!("{{\"coverage\":50,\"gap_count\":1,\"gaps\":[{bad_id}]}}"))).unwrap_err(),
+            "gap 1 has id `V002`; expected `V001`"
+        );
+        let blank = GAP.replace(" No task ", " ");
+        assert_eq!(
+            parse_validate_result(&val(&format!("{{\"coverage\":50,\"gap_count\":1,\"gaps\":[{blank}]}}"))).unwrap_err(),
+            "V001 has no description"
+        );
     }
 }
