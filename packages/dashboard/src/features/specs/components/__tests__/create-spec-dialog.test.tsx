@@ -1,3 +1,4 @@
+import { createMockSpec } from '@/test/fixtures'
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
 import { screen, waitFor, within } from '@/test/test-utils'
 import { renderWithProviders, userEvent } from '@/test/test-utils'
@@ -64,21 +65,9 @@ function captureCreateSpecPayload() {
   server.use(
     http.post('*/api/specs', async ({ request }) => {
       captured.body = (await request.json()) as Record<string, unknown>
-      return HttpResponse.json({
-        id: 'spec-1',
-        repository_id: 'repo-1',
-        title: 'Spec',
-        user_input: 'Spec',
-        draft_spec: null,
-        final_spec: null,
-        agent_type: 'claude-code',
-        agent_model: 'claude-opus-4-5',
-        agent_effort: null,
-        status: 'draft',
-        task_id: null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      })
+      return HttpResponse.json(
+        createMockSpec({ agent_model: 'claude-opus-4-5' })
+      )
     }),
     http.post('*/api/specs/:id/refine', () => HttpResponse.json({ status: 'generating' }))
   )

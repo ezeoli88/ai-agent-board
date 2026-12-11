@@ -1,3 +1,4 @@
+import { createMockSpec } from '@/test/fixtures'
 import { beforeAll, describe, it, expect, vi } from 'vitest'
 import { act, screen, waitFor } from '@/test/test-utils'
 import { renderWithProviders, userEvent } from '@/test/test-utils'
@@ -19,21 +20,12 @@ function latestEventSource(): FakeEventSource {
 }
 
 function buildSpec(status: SpecStatus): Spec {
-  return {
-    id: 'spec-1',
-    repository_id: 'repo-1',
+  return createMockSpec({
     title: 'quiero migrar esto a java',
     user_input: 'quiero migrar esto a java',
     draft_spec: '# Spec',
-    final_spec: null,
-    agent_type: 'claude-code',
-    agent_model: null,
-    agent_effort: null,
     status,
-    task_id: null,
-    created_at: '2026-12-11T09:00:00Z',
-    updated_at: '2026-12-11T09:00:00Z',
-  }
+  })
 }
 
 function chat(id: string, role: 'user' | 'assistant', content: string, timestamp: string) {

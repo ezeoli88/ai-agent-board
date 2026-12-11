@@ -34,3 +34,28 @@ export function useApproveSpec() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: specKeys.all }),
   })
 }
+
+function invalidateSpec(queryClient: ReturnType<typeof useQueryClient>, id: string) {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: specKeys.detail(id) }),
+    queryClient.invalidateQueries({ queryKey: specKeys.lists() }),
+  ])
+}
+
+/** Confirms the brief; `brief` is the (possibly edited) text, or null to keep the agent's. */
+export function useConfirmBrief() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, brief }: { id: string; brief: string | null }) =>
+      specsApi.confirmBrief(id, brief),
+    onSuccess: (_data, { id }) => invalidateSpec(queryClient, id),
+  })
+}
+
+export function useReopenBrief() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => specsApi.reopenBrief(id),
+    onSuccess: (_data, id) => invalidateSpec(queryClient, id),
+  })
+}

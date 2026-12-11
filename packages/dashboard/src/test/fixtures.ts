@@ -1,4 +1,5 @@
 import type { Task, TaskStatus } from '@/features/tasks/types'
+import type { Spec } from '@/features/specs/types'
 
 let taskCounter = 0
 
@@ -29,6 +30,34 @@ export function createMockTask(overrides: Partial<Task> & { status?: TaskStatus 
     repo_url: '',
     ...overrides,
   } as Task
+}
+
+/**
+ * Creates a mock Spec with sensible defaults (stage 'refine', no brief).
+ * Override any field via `overrides`.
+ */
+export function createMockSpec(overrides: Partial<Spec> = {}): Spec {
+  return {
+    id: 'spec-1',
+    repository_id: 'repo-1',
+    title: 'Test Spec',
+    user_input: 'Test spec input',
+    draft_spec: null,
+    final_spec: null,
+    agent_type: 'claude-code',
+    agent_model: null,
+    agent_effort: null,
+    status: 'draft',
+    stage: 'refine',
+    brief: null,
+    brief_state: null,
+    brief_confirmed_at: null,
+    refine_messages: [],
+    task_id: null,
+    created_at: '2026-12-11T09:00:00Z',
+    updated_at: '2026-12-11T09:00:00Z',
+    ...overrides,
+  }
 }
 
 export function resetTaskCounter() {

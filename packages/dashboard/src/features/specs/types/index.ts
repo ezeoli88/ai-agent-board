@@ -1,5 +1,25 @@
-export type { Spec, SpecStatus, CreateSpecInput, UpdateSpecInput } from '@dash-agent/shared'
-export { SPEC_STATUSES } from '@dash-agent/shared'
+export type {
+  Spec,
+  SpecStatus,
+  SpecStage,
+  SpecAgentType,
+  SpecAttachment,
+  BriefCategory,
+  BriefState,
+  CategoryState,
+  RefineMessage,
+  SecurityFinding,
+  CreateSpecInput,
+  UpdateSpecInput,
+} from '@dash-agent/shared'
+export {
+  SPEC_STATUSES,
+  SPEC_STAGES,
+  SPEC_AGENT_TYPES,
+  BRIEF_CATEGORIES,
+  MAX_ATTACHMENT_BYTES,
+  ALLOWED_ATTACHMENT_EXTENSIONS,
+} from '@dash-agent/shared'
 import type { SpecStatus } from '@dash-agent/shared'
 
 export const SPEC_STATUS_LABELS: Record<SpecStatus, string> = {

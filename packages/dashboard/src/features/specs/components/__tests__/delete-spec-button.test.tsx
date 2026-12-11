@@ -1,3 +1,4 @@
+import { createMockSpec } from '@/test/fixtures'
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
 import { screen, waitFor, within } from '@/test/test-utils'
 import { renderWithProviders, renderWithRouterProviders, userEvent } from '@/test/test-utils'
@@ -29,21 +30,12 @@ vi.mock('sonner', () => ({
 // ---------------------------------------------------------------------------
 
 function buildSpec(status: SpecStatus, taskId: string | null = null): Spec {
-  return {
-    id: 'spec-1',
-    repository_id: 'repo-1',
+  return createMockSpec({
     title: 'Migrate to Java',
     user_input: 'Migrate to Java',
-    draft_spec: null,
-    final_spec: null,
-    agent_type: 'claude-code',
-    agent_model: null,
-    agent_effort: null,
     status,
     task_id: taskId,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  }
+  })
 }
 
 /** Serves GET and DELETE /api/specs/:id against shared state. */

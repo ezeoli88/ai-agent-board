@@ -1,3 +1,4 @@
+import { createMockSpec } from '@/test/fixtures'
 import { beforeAll, describe, it, expect, vi } from 'vitest'
 import { renderWithRouterProviders, screen, userEvent, waitFor } from '@/test/test-utils'
 import { http, HttpResponse } from 'msw'
@@ -7,22 +8,13 @@ import { useSpecUIStore } from '../../stores/spec-ui-store'
 import { SpecDrawer } from '../spec-drawer'
 
 function buildSpec(overrides: Partial<Spec> = {}): Spec {
-  return {
-    id: 'spec-1',
-    repository_id: 'repo-1',
+  return createMockSpec({
     title: 'quiero migrar esto a java',
     user_input: 'quiero migrar esto a java',
     draft_spec: '# Title\n\n| a | b |\n|---|---|\n| 1 | 2 |',
-    final_spec: null,
-    agent_type: 'claude-code',
-    agent_model: null,
-    agent_effort: null,
     status: 'ready',
-    task_id: null,
-    created_at: '2026-12-11T09:00:00Z',
-    updated_at: '2026-12-11T09:00:00Z',
     ...overrides,
-  }
+  })
 }
 
 function renderOpenDrawer(spec: Spec = buildSpec()) {

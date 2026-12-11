@@ -8,7 +8,12 @@ import type {
   PRClosedResponse,
   PRCommentsResponse,
 } from "@/features/tasks/types";
-import type { Spec, CreateSpecInput, UpdateSpecInput } from "@/features/specs/types";
+import type {
+  Spec,
+  SpecAttachment,
+  CreateSpecInput,
+  UpdateSpecInput,
+} from "@/features/specs/types";
 import type { ActionResponse, CleanupWorktreeResponse } from "@/types/api";
 import { getAuthToken } from "./auth";
 
@@ -102,8 +107,10 @@ async function request<T>(
   const url = buildUrl(endpoint, params);
 
   const authToken = getAuthToken();
+  // FormData: el browser fija el Content-Type multipart con su boundary
+  const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
   const headers: HeadersInit = {
-    "Content-Type": "application/json",
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
     ...customHeaders,
   };
@@ -112,7 +119,7 @@ async function request<T>(
     ...restOptions,
     headers,
     cache: "no-store",
-    body: body ? JSON.stringify(body) : undefined,
+    body: isFormData ? body : body ? JSON.stringify(body) : undefined,
   };
 
   try {
@@ -346,6 +353,24 @@ export const specsApi = {
 
   approve: (id: string) =>
     apiClient.post<{ task: unknown }>(`/specs/${id}/approve`),
+
+  listAttachments: (id: string) =>
+    apiClient.get<SpecAttachment[]>(`/specs/${id}/attachments`),
+
+  uploadAttachments: (id: string, files: File[]) => {
+    const form = new FormData();
+    for (const file of files) form.append("file", file, file.name);
+    return apiClient.post<SpecAttachment[]>(`/specs/${id}/attachments`, form);
+  },
+
+  deleteAttachment: (id: string, attachmentId: string) =>
+    apiClient.delete<void>(`/specs/${id}/attachments/${attachmentId}`),
+
+  confirmBrief: (id: string, brief: string | null) =>
+    apiClient.post<Spec>(`/specs/${id}/confirm-brief`, { brief }),
+
+  reopenBrief: (id: string) =>
+    apiClient.post<Spec>(`/specs/${id}/reopen-brief`),
 };
 
 // Export types for consumers
