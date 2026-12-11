@@ -25,7 +25,8 @@ fn get_current_schema_version(conn: &Connection) -> Result<i64, AppError> {
 /// Matches the exact same schema as the TypeScript server.
 /// Specs that already produced a task predate the SDD flow: they are `sent`.
 /// Also repeated verbatim at the end of migration 15's `sql`.
-#[cfg(test)]
+// Only read by the drift-guard test; the SQL itself must contain this text.
+#[allow(dead_code)]
 const MIGRATION_15_BACKFILL: &str = "UPDATE specs SET stage = 'sent' WHERE task_id IS NOT NULL;";
 
 pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
@@ -43,7 +44,45 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     let current_version = get_current_schema_version(conn)?;
     info!(version = current_version, "Current schema version");
 
-    let migrations = vec![
+    let migrations = migrations();
+
+    for migration in &migrations {
+        if migration.version > current_version {
+            info!(
+                version = migration.version,
+                description = migration.description,
+                "Applying migration"
+            );
+
+            conn.execute_batch("BEGIN TRANSACTION")
+                .map_err(AppError::Database)?;
+
+            match conn.execute_batch(migration.sql) {
+                Ok(()) => {
+                    conn.execute(
+                        "INSERT INTO schema_versions (version) VALUES (?1)",
+                        [migration.version],
+                    )
+                    .map_err(AppError::Database)?;
+                    conn.execute_batch("COMMIT").map_err(AppError::Database)?;
+                    info!(version = migration.version, "Migration applied successfully");
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(AppError::Database(e));
+                }
+            }
+        }
+    }
+
+    let final_version = get_current_schema_version(conn)?;
+    info!(version = final_version, "Database migrations complete");
+    Ok(())
+}
+
+/// Every migration, in order.
+fn migrations() -> Vec<Migration> {
+    vec![
         Migration {
             version: 1,
             description: "Create tasks table",
@@ -271,40 +310,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
                 UPDATE specs SET stage = 'sent' WHERE task_id IS NOT NULL;
             ",
         },
-    ];
-
-    for migration in &migrations {
-        if migration.version > current_version {
-            info!(
-                version = migration.version,
-                description = migration.description,
-                "Applying migration"
-            );
-
-            conn.execute_batch("BEGIN TRANSACTION")
-                .map_err(AppError::Database)?;
-
-            match conn.execute_batch(migration.sql) {
-                Ok(()) => {
-                    conn.execute(
-                        "INSERT INTO schema_versions (version) VALUES (?1)",
-                        [migration.version],
-                    )
-                    .map_err(AppError::Database)?;
-                    conn.execute_batch("COMMIT").map_err(AppError::Database)?;
-                    info!(version = migration.version, "Migration applied successfully");
-                }
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(AppError::Database(e));
-                }
-            }
-        }
-    }
-
-    let final_version = get_current_schema_version(conn)?;
-    info!(version = final_version, "Database migrations complete");
-    Ok(())
+    ]
 }
 
 #[cfg(test)]
@@ -361,6 +367,11 @@ mod tests {
              UPDATE specs SET task_id = 'task-x' WHERE id = 's1';",
         )
         .unwrap();
+        let m15 = migrations().into_iter().find(|m| m.version == 15).unwrap();
+        assert!(
+            m15.sql.contains(MIGRATION_15_BACKFILL),
+            "migration 15 sql must embed MIGRATION_15_BACKFILL verbatim"
+        );
         conn.execute_batch(MIGRATION_15_BACKFILL).unwrap();
         let stage: String = conn
             .query_row("SELECT stage FROM specs WHERE id='s1'", [], |r| r.get(0))
