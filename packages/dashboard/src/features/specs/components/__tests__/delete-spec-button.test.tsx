@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
 import { screen, waitFor, within } from '@/test/test-utils'
-import { renderWithProviders, userEvent } from '@/test/test-utils'
+import { renderWithProviders, renderWithRouterProviders, userEvent } from '@/test/test-utils'
 import { http, HttpResponse } from 'msw'
 import { toast } from 'sonner'
 import { server } from '@/test/msw-server'
@@ -169,7 +169,7 @@ describe('SpecDrawer — Delete control', () => {
     'shows the control when the spec is %s and has no task',
     async (status) => {
       mockSpecApi(status)
-      renderWithProviders(<SpecDrawer />)
+      renderWithRouterProviders(<SpecDrawer />)
 
       expect(await screen.findByText(SPEC_STATUS_LABELS[status])).toBeInTheDocument()
       expect(screen.getByRole('button', { name: /delete/i })).toBeInTheDocument()
@@ -178,7 +178,7 @@ describe('SpecDrawer — Delete control', () => {
 
   it('hides the control while the agent is generating (Stop agent is shown instead)', async () => {
     mockSpecApi('generating')
-    renderWithProviders(<SpecDrawer />)
+    renderWithRouterProviders(<SpecDrawer />)
 
     expect(await screen.findByRole('button', { name: /stop agent/i })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /delete/i })).not.toBeInTheDocument()
@@ -186,7 +186,7 @@ describe('SpecDrawer — Delete control', () => {
 
   it('shows the control when a task was created from the spec (the task stays)', async () => {
     mockSpecApi('ready', 'task-1')
-    renderWithProviders(<SpecDrawer />)
+    renderWithRouterProviders(<SpecDrawer />)
 
     expect(await screen.findByText(SPEC_STATUS_LABELS.ready)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /delete/i })).toBeInTheDocument()
@@ -195,7 +195,7 @@ describe('SpecDrawer — Delete control', () => {
   it('closes the drawer after deleting the spec', async () => {
     const api = mockSpecApi('draft')
     const user = userEvent.setup()
-    renderWithProviders(<SpecDrawer />)
+    renderWithRouterProviders(<SpecDrawer />)
 
     const dialog = await openConfirmDialog(user)
     await user.click(within(dialog).getByRole('button', { name: /delete spec/i }))

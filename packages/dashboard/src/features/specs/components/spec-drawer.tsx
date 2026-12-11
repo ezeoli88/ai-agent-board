@@ -2,6 +2,8 @@
 
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { VisuallyHidden } from 'radix-ui'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { Maximize2 } from 'lucide-react'
 import {
   Sheet,
   SheetContent,
@@ -16,7 +18,7 @@ import {
   TabsContent,
 } from '@/components/ui/tabs'
 import { Skeleton } from '@/components/ui/skeleton'
-import { cn } from '@/lib/utils'
+import { Markdown } from '@/components/shared/markdown'
 import { useSpec } from '../hooks/use-spec'
 import { useSpecUIStore } from '../stores/spec-ui-store'
 import { SpecStatusBadge } from './spec-status-badge'
@@ -38,6 +40,7 @@ const MAX_WIDTH_VW = 0.5
 export function SpecDrawer() {
   const drawerSpecId = useSpecUIStore((state) => state.drawerSpecId)
   const closeDrawer = useSpecUIStore((state) => state.closeDrawer)
+  const navigate = useNavigate()
 
   const isOpen = !!drawerSpecId
   const { data: spec, isLoading } = useSpec(drawerSpecId)
@@ -82,6 +85,12 @@ export function SpecDrawer() {
       setActiveTab('chat')
     }
   }, [drawerSpecId])
+
+  // The full page reads better than the narrow drawer for a long spec.
+  const openSpecPage = (specId: string) => {
+    closeDrawer()
+    navigate({ to: '/specs/$specId', params: { specId } })
+  }
 
   const handleOpenChange = (open: boolean) => {
     if (!open) {
@@ -163,7 +172,7 @@ export function SpecDrawer() {
               >
                 <SpecChat
                   spec={spec}
-                  onViewSpec={() => setActiveTab('spec')}
+                  onViewSpec={() => openSpecPage(spec.id)}
                   className="h-full"
                 />
               </TabsContent>
@@ -172,7 +181,7 @@ export function SpecDrawer() {
                 value="spec"
                 className="flex-1 min-h-0 mt-0"
               >
-                <SpecPreview spec={spec} />
+                <SpecPreview spec={spec} onOpenFullPage={closeDrawer} />
               </TabsContent>
             </Tabs>
           </>
@@ -186,7 +195,13 @@ export function SpecDrawer() {
 // SpecPreview - read-only preview of draft_spec or final_spec
 // ============================================================================
 
-function SpecPreview({ spec }: { spec: NonNullable<ReturnType<typeof useSpec>['data']> }) {
+function SpecPreview({
+  spec,
+  onOpenFullPage,
+}: {
+  spec: NonNullable<ReturnType<typeof useSpec>['data']>
+  onOpenFullPage: () => void
+}) {
   const content = spec.final_spec || spec.draft_spec
 
   if (!content) {
@@ -203,34 +218,24 @@ function SpecPreview({ spec }: { spec: NonNullable<ReturnType<typeof useSpec>['d
   }
 
   return (
-    <div className="flex-1 overflow-y-auto h-full">
-      <div className="p-4">
-        <div className="prose prose-sm dark:prose-invert max-w-none">
-          <MarkdownContent content={content} />
+    <div className="flex flex-col h-full">
+      <div className="flex justify-end border-b px-4 py-2 flex-shrink-0">
+        <Link
+          to="/specs/$specId"
+          params={{ specId: spec.id }}
+          onClick={onOpenFullPage}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+        >
+          <Maximize2 className="size-3.5" />
+          Open full page
+        </Link>
+      </div>
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        <div className="p-4">
+          <Markdown content={content} />
         </div>
       </div>
     </div>
-  )
-}
-
-// ============================================================================
-// MarkdownContent - lightweight markdown renderer
-// ============================================================================
-
-/**
- * Renders markdown content as formatted HTML. Uses a simple approach
- * with pre-formatted text and basic styling. For a full-featured markdown
- * renderer, a library like react-markdown could be used, but this keeps
- * the bundle lean since specs are mostly structured text.
- */
-function MarkdownContent({ content }: { content: string }) {
-  return (
-    <pre className={cn(
-      'whitespace-pre-wrap font-sans text-sm leading-relaxed',
-      'text-foreground'
-    )}>
-      {content}
-    </pre>
   )
 }
 

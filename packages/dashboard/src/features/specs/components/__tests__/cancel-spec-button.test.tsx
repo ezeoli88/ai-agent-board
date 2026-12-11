@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
 import { screen, waitFor, within } from '@/test/test-utils'
-import { renderWithProviders, userEvent } from '@/test/test-utils'
+import { renderWithProviders, renderWithRouterProviders, userEvent } from '@/test/test-utils'
 import { http, HttpResponse, delay } from 'msw'
 import { toast } from 'sonner'
 import { server } from '@/test/msw-server'
@@ -176,7 +176,7 @@ describe('SpecDrawer — Stop agent control', () => {
 
   it('shows the control while the spec is generating', async () => {
     mockSpecApi('generating')
-    renderWithProviders(<SpecDrawer />)
+    renderWithRouterProviders(<SpecDrawer />)
 
     expect(await screen.findByRole('button', { name: /stop agent/i })).toBeInTheDocument()
   })
@@ -185,7 +185,7 @@ describe('SpecDrawer — Stop agent control', () => {
     'hides the control when the spec is %s',
     async (status) => {
       mockSpecApi(status)
-      renderWithProviders(<SpecDrawer />)
+      renderWithRouterProviders(<SpecDrawer />)
 
       // Wait for the spec to load: the header badge shows its status label.
       expect(await screen.findByText(SPEC_STATUS_LABELS[status])).toBeInTheDocument()
@@ -196,7 +196,7 @@ describe('SpecDrawer — Stop agent control', () => {
   it('refreshes the badge to Cancelled and removes the control after cancelling', async () => {
     const api = mockSpecApi('generating')
     const user = userEvent.setup()
-    renderWithProviders(<SpecDrawer />)
+    renderWithRouterProviders(<SpecDrawer />)
 
     const dialog = await openConfirmDialog(user)
     await user.click(within(dialog).getByRole('button', { name: /stop agent/i }))

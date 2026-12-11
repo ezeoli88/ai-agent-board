@@ -47,6 +47,16 @@ vi.mock('@/app/settings/page', () => ({
   default: () => <div data-testid="settings-page">Settings Page</div>,
 }))
 
+// The spec pages pull in the Markdown renderer, whose import alone can take
+// several seconds under a parallel test run.
+vi.mock('@/app/specs/page', () => ({
+  default: () => <div data-testid="specs-page">Specs Page</div>,
+}))
+
+vi.mock('@/app/specs/[specId]/page', () => ({
+  default: () => <div data-testid="spec-detail-page">Spec Detail Page</div>,
+}))
+
 vi.mock('@/lib/auth', () => ({
   getAuthToken: vi.fn(() => 'test-token'),
 }))

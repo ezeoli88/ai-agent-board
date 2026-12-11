@@ -1,11 +1,12 @@
 'use client'
 
-import { useState, useCallback, useMemo } from 'react'
+import { useState, useCallback } from 'react'
 import { Eye, Pencil, Save, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
+import { Markdown } from '@/components/shared/markdown'
 import { useUpdateSpec } from '../hooks/use-spec-mutations'
 import { toast } from 'sonner'
 
@@ -17,117 +18,6 @@ interface SpecEditorProps {
   content: string | null
   /** Whether editing is allowed (e.g., disabled for approved/terminal specs) */
   readOnly?: boolean
-}
-
-/**
- * Renders a basic markdown preview. Handles headings, bold, italic, inline code,
- * fenced code blocks, unordered/ordered lists, horizontal rules, links, and
- * blockquotes. Not a full-featured markdown parser, but sufficient for spec
- * documents without pulling in a dependency.
- */
-function renderMarkdownToHtml(markdown: string): string {
-  let html = markdown
-
-  // Escape HTML entities to prevent XSS
-  html = html
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-
-  // Fenced code blocks (```lang\n...\n```)
-  html = html.replace(
-    /```(\w*)\n([\s\S]*?)```/g,
-    (_match, _lang, code) =>
-      `<pre class="rounded-md bg-muted p-4 overflow-x-auto text-sm font-mono my-3"><code>${code.trim()}</code></pre>`
-  )
-
-  // Inline code (`...`)
-  html = html.replace(
-    /`([^`]+)`/g,
-    '<code class="rounded bg-muted px-1.5 py-0.5 text-sm font-mono">$1</code>'
-  )
-
-  // Headings (# through ####)
-  html = html.replace(
-    /^#### (.+)$/gm,
-    '<h4 class="text-base font-semibold mt-4 mb-2">$1</h4>'
-  )
-  html = html.replace(
-    /^### (.+)$/gm,
-    '<h3 class="text-lg font-semibold mt-5 mb-2">$1</h3>'
-  )
-  html = html.replace(
-    /^## (.+)$/gm,
-    '<h2 class="text-xl font-semibold mt-6 mb-3">$1</h2>'
-  )
-  html = html.replace(
-    /^# (.+)$/gm,
-    '<h1 class="text-2xl font-bold mt-6 mb-3">$1</h1>'
-  )
-
-  // Horizontal rule
-  html = html.replace(
-    /^---+$/gm,
-    '<hr class="my-4 border-border" />'
-  )
-
-  // Bold (**text** or __text__)
-  html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-  html = html.replace(/__(.+?)__/g, '<strong>$1</strong>')
-
-  // Italic (*text* or _text_) - avoid matching inside words with underscores
-  html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>')
-  html = html.replace(/(?<!\w)_([^_]+)_(?!\w)/g, '<em>$1</em>')
-
-  // Links [text](url)
-  html = html.replace(
-    /\[([^\]]+)\]\(([^)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer" class="text-primary underline underline-offset-2 hover:text-primary/80">$1</a>'
-  )
-
-  // Blockquotes (&gt; because we already escaped HTML)
-  html = html.replace(
-    /^&gt; (.+)$/gm,
-    '<blockquote class="border-l-4 border-border pl-4 italic text-muted-foreground my-2">$1</blockquote>'
-  )
-
-  // Unordered lists (- item or * item)
-  html = html.replace(
-    /^(?:[*-]) (.+)$/gm,
-    '<li class="ml-4 list-disc">$1</li>'
-  )
-
-  // Ordered lists (1. item)
-  html = html.replace(
-    /^\d+\. (.+)$/gm,
-    '<li class="ml-4 list-decimal">$1</li>'
-  )
-
-  // Wrap consecutive <li> elements in <ul> / <ol>
-  html = html.replace(
-    /((?:<li class="ml-4 list-disc">.*<\/li>\n?)+)/g,
-    '<ul class="my-2 space-y-1">$1</ul>'
-  )
-  html = html.replace(
-    /((?:<li class="ml-4 list-decimal">.*<\/li>\n?)+)/g,
-    '<ol class="my-2 space-y-1">$1</ol>'
-  )
-
-  // Paragraphs: wrap remaining non-empty lines that aren't already HTML elements
-  const lines = html.split('\n')
-  const processed = lines.map((line) => {
-    const trimmed = line.trim()
-    if (!trimmed) return ''
-    // Skip lines that are already HTML elements
-    if (/^<(h[1-6]|pre|code|ul|ol|li|blockquote|hr|div|p)[\s>]/i.test(trimmed)) {
-      return line
-    }
-    return `<p class="my-1.5 leading-relaxed">${trimmed}</p>`
-  })
-
-  html = processed.join('\n')
-
-  return html
 }
 
 export function SpecEditor({ specId, content, readOnly = false }: SpecEditorProps) {
@@ -165,12 +55,6 @@ export function SpecEditor({ specId, content, readOnly = false }: SpecEditorProp
     }
     setMode(newMode)
   }, [readOnly, content])
-
-  const renderedHtml = useMemo(() => {
-    const textToRender = mode === 'preview' ? (content ?? '') : editedContent
-    if (!textToRender) return ''
-    return renderMarkdownToHtml(textToRender)
-  }, [mode, content, editedContent])
 
   const isEmpty = !content && !editedContent
 
@@ -238,10 +122,7 @@ export function SpecEditor({ specId, content, readOnly = false }: SpecEditorProp
                 </p>
               </div>
             ) : (
-              <div
-                className="prose prose-sm dark:prose-invert max-w-none"
-                dangerouslySetInnerHTML={{ __html: renderedHtml }}
-              />
+              <Markdown content={content ?? ''} />
             )}
           </div>
         )}
