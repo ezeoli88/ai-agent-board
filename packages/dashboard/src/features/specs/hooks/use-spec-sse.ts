@@ -165,6 +165,9 @@ export function useSpecSSE({ specId, enabled = true, status }: UseSpecSSEOptions
             // first status of a connection follows its replay, so it is kept.
             if (parsed.status === 'generating' && previous !== undefined && previous !== 'generating') {
               setLogs([])
+              // The earlier run's error or complete no longer applies: a stream
+              // that drops during this run must reconnect.
+              receivedTerminalEventRef.current = false
             }
             // The server sends the current status after each replay and on
             // every change, so it says whether an agent is running.

@@ -409,8 +409,8 @@ async fn refine_spec(
     let attachments = load_refine_attachments(&state, &id).await?;
     // Everything slow is done: claim the turn (re-checks stage and status).
     let started = begin_refine_turn(&state, &id, None).await?;
-    let runner_options = refine_runner_options(&state, &started.spec, setup, &attachments);
-    start_spec_agent(&state, &id, started.previous_status, runner_options).await?;
+    let run = refine_runner_options(&state, &started.spec, setup, &attachments);
+    start_spec_agent(&state, &id, started.previous_status, run).await?;
 
     Ok(Json(json!({
         "status": "generating",
@@ -486,8 +486,8 @@ async fn send_feedback(
     let started = begin_refine_turn(&state, &id, Some(message)).await?;
     state.sse_emitter.store_event(&id, user_chat_event).await;
 
-    let runner_options = refine_runner_options(&state, &started.spec, setup, &attachments);
-    start_spec_agent(&state, &id, started.previous_status, runner_options).await?;
+    let run = refine_runner_options(&state, &started.spec, setup, &attachments);
+    start_spec_agent(&state, &id, started.previous_status, run).await?;
 
     Ok(Json(json!({
         "status": "agent_resumed",
@@ -927,6 +927,17 @@ pub(crate) struct SpecRunSetup {
     effort: Option<String>,
     workspace_path: PathBuf,
     pub(crate) repo_context: Option<String>,
+    /// Stored model/effort values that were dropped. Shown in the log right
+    /// after the run's `status: generating` (see [`start_spec_agent`]): the
+    /// log replay starts there, so an earlier warning would be hidden.
+    warnings: Vec<String>,
+}
+
+/// A spec run ready to start: the agent's options and the warnings to show
+/// in the run's log.
+pub(crate) struct SpecRun {
+    pub(crate) runner_options: RunnerOptions,
+    pub(crate) warnings: Vec<String>,
 }
 
 impl SpecRunSetup {
@@ -942,9 +953,8 @@ impl SpecRunSetup {
 pub(crate) async fn prepare_spec_run(state: &AppState, spec: &Spec) -> Result<SpecRunSetup, AppError> {
     let agent_type = spec_agent_type(spec.agent_type.as_deref())?;
 
-    let (model, effort) = agent_validation::resolve_agent_config_for_run(
+    let config = agent_validation::resolve_agent_config(
         state,
-        &spec.id,
         &agent_type,
         spec.agent_model.as_deref(),
         spec.agent_effort.as_deref(),
@@ -972,10 +982,11 @@ pub(crate) async fn prepare_spec_run(state: &AppState, spec: &Spec) -> Result<Sp
 
     Ok(SpecRunSetup {
         agent_type,
-        model,
-        effort,
+        model: config.model,
+        effort: config.effort,
         workspace_path,
         repo_context: build_repo_context(&repo),
+        warnings: config.warnings,
     })
 }
 
@@ -986,18 +997,21 @@ pub(crate) fn spec_runner_options(
     setup: SpecRunSetup,
     prompt: String,
     read_dirs: Vec<PathBuf>,
-) -> RunnerOptions {
-    RunnerOptions::CLI(CLIRunnerOptions {
-        entity_id: id.to_string(),
-        agent_type: setup.agent_type,
-        prompt,
-        model: setup.model,
-        effort: setup.effort,
-        cwd: setup.workspace_path,
-        env: std::collections::HashMap::new(),
-        plan_only: true,
-        read_dirs,
-    })
+) -> SpecRun {
+    SpecRun {
+        runner_options: RunnerOptions::CLI(CLIRunnerOptions {
+            entity_id: id.to_string(),
+            agent_type: setup.agent_type,
+            prompt,
+            model: setup.model,
+            effort: setup.effort,
+            cwd: setup.workspace_path,
+            env: std::collections::HashMap::new(),
+            plan_only: true,
+            read_dirs,
+        }),
+        warnings: setup.warnings,
+    }
 }
 
 /// Runner options for one refine turn of `spec`, which must already hold the
@@ -1007,7 +1021,7 @@ fn refine_runner_options(
     spec: &Spec,
     setup: SpecRunSetup,
     attachments: &RefineAttachments,
-) -> RunnerOptions {
+) -> SpecRun {
     let prompt = refine_stage_prompt(spec, attachments, setup.repo_context.as_deref(), &setup.cwd_str());
     let read_dirs = refine_read_dirs(&state.config.spec_attachments_dir, &spec.id, attachments);
     spec_runner_options(&spec.id, setup, prompt, read_dirs)
@@ -1033,17 +1047,23 @@ async fn begin_refine_turn(
 /// `error` (after the run's `status: generating`, so the log stream replays it
 /// as the run's failure reason after a reload), the spec is put back (see
 /// [`restore_status_after_failed_start`]) and the start error is returned.
+/// The run's warnings (dropped model/effort) are logged right after the
+/// `generating` status, inside the run the log replays.
 pub(crate) async fn start_spec_agent(
     state: &AppState,
     id: &str,
     previous: SpecStatus,
-    runner_options: RunnerOptions,
+    run: SpecRun,
 ) -> Result<(), AppError> {
     state.sse_emitter.emit_status(id, "generating").await;
+    for warning in &run.warnings {
+        tracing::warn!(spec_id = %id, "{warning}");
+        state.sse_emitter.emit_log(id, "warn", warning, None).await;
+    }
 
     if let Err(e) = state
         .agent_service
-        .start_agent(AgentEntityContext::Spec { spec_id: id.to_string() }, runner_options)
+        .start_agent(AgentEntityContext::Spec { spec_id: id.to_string() }, run.runner_options)
         .await
     {
         state

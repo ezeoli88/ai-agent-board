@@ -241,6 +241,28 @@ describe('useSpecSSE', () => {
     expect(messages(result.current.logs)).toEqual(['RUN 2'])
   })
 
+  it('reconnects when the stream drops during a retry that followed a failed run', () => {
+    renderHook(() => useSpecSSE({ specId: 'spec-1', status: 'generating' }), {
+      wrapper: createWrapper(),
+    })
+    const es = latestEventSource()
+    act(() => {
+      es.simulateOpen()
+      es.simulateMessage('status', JSON.stringify({ status: 'generating' }))
+      es.simulateMessage('error', JSON.stringify({ message: 'Generate output was invalid' }))
+      es.simulateMessage('status', JSON.stringify({ status: 'failed' }))
+      // Retry: a new run on the same stream.
+      es.simulateMessage('status', JSON.stringify({ status: 'generating' }))
+      es.simulateError()
+    })
+
+    act(() => {
+      vi.advanceTimersByTime(3000)
+    })
+
+    expect(allEventSources()).toHaveLength(2)
+  })
+
   it('keeps using the open stream when a draft spec starts generating', () => {
     const { rerender } = renderHook(
       ({ status }) => useSpecSSE({ specId: 'spec-1', status }),

@@ -50,8 +50,8 @@ pub(crate) async fn launch_generate(
         .call(move |conn| spec_service::begin_generate_run(conn, &id, adjustment.as_deref()))
         .await?;
     let prompt = generate_prompt(&started.spec, setup.repo_context.as_deref(), &setup.cwd_str());
-    let runner_options = spec_runner_options(spec_id, setup, prompt, vec![]);
-    start_spec_agent(state, spec_id, started.previous_status, runner_options).await?;
+    let run = spec_runner_options(spec_id, setup, prompt, vec![]);
+    start_spec_agent(state, spec_id, started.previous_status, run).await?;
     Ok(started.spec)
 }
 
@@ -70,8 +70,8 @@ pub(crate) async fn start_validate(state: &AppState, spec_id: &str) -> Result<Sp
         .call(move |conn| spec_service::begin_validate_run(conn, &id))
         .await?;
     let prompt = validate_prompt(&started.spec, setup.repo_context.as_deref(), &setup.cwd_str());
-    let runner_options = spec_runner_options(spec_id, setup, prompt, vec![]);
-    start_spec_agent(state, spec_id, started.previous_status, runner_options).await?;
+    let run = spec_runner_options(spec_id, setup, prompt, vec![]);
+    start_spec_agent(state, spec_id, started.previous_status, run).await?;
     Ok(started.spec)
 }
 

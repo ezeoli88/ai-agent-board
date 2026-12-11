@@ -177,14 +177,7 @@ pub async fn resolve_agent_config_for_run(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), AppError> {
-    validate_agent_config(model, effort)?;
-
-    if model.is_none() && effort.is_none() {
-        return Ok((None, None));
-    }
-
-    let agents = agent_detection_service::detect_installed_agents(Some(&state.db)).await;
-    let sanitized = sanitize_against_catalog(agent_type.as_str(), model, effort, &agents);
+    let sanitized = resolve_agent_config(state, agent_type, model, effort).await?;
 
     for warning in &sanitized.warnings {
         tracing::warn!(entity_id = %entity_id, agent = %agent_type, "{warning}");
@@ -195,6 +188,25 @@ pub async fn resolve_agent_config_for_run(
     }
 
     Ok((sanitized.model, sanitized.effort))
+}
+
+/// Like [`resolve_agent_config_for_run`] but emits nothing: the caller shows
+/// `warnings` itself, at the point of its choosing (a spec run shows them
+/// after its run boundary, or the replay would hide them).
+pub async fn resolve_agent_config(
+    state: &AppState,
+    agent_type: &AgentType,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<SanitizedAgentConfig, AppError> {
+    validate_agent_config(model, effort)?;
+
+    if model.is_none() && effort.is_none() {
+        return Ok(SanitizedAgentConfig { model: None, effort: None, warnings: Vec::new() });
+    }
+
+    let agents = agent_detection_service::detect_installed_agents(Some(&state.db)).await;
+    Ok(sanitize_against_catalog(agent_type.as_str(), model, effort, &agents))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import { cn } from '@/lib/utils'
 import type { SpecLogEntry } from '../../hooks/use-spec-sse'
 
@@ -41,7 +41,8 @@ export function SpecRunLog({ logs }: SpecRunLogProps) {
   const listRef = useRef<HTMLOListElement>(null)
   const followRef = useRef(true)
 
-  useEffect(() => {
+  // Before paint, so a new entry never shows for a frame at the old scroll.
+  useLayoutEffect(() => {
     const list = listRef.current
     if (list && followRef.current) list.scrollTop = list.scrollHeight
   }, [logs])

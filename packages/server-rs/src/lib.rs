@@ -1274,6 +1274,53 @@ mod router_tests {
         })
     }
 
+    /// A run that never starts (see [`unused_runner_options`]) carrying `warnings`.
+    fn unused_run(id: &str, warnings: Vec<String>) -> routes::specs::SpecRun {
+        routes::specs::SpecRun { runner_options: unused_runner_options(id), warnings }
+    }
+
+    #[tokio::test]
+    async fn dropped_model_warnings_are_replayed_after_the_run_boundary() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Generating)).await;
+        state.agent_service.track_for_test(&id).await;
+        let warning = "Model 'old-model' is not available for Claude Code; running with the agent's default model instead.";
+
+        routes::specs::start_spec_agent(
+            &state,
+            &id,
+            SpecStatus::Ready,
+            unused_run(&id, vec![warning.to_string()]),
+        )
+        .await
+        .unwrap_err();
+
+        let history = state.sse_emitter.get_history(&id).await;
+        let kinds: Vec<_> = history.iter().map(|e| e.event_type.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![SSEEventType::Status, SSEEventType::Log, SSEEventType::Error],
+            "{history:?}"
+        );
+        assert_eq!(history[0].data["status"], "generating");
+        assert_eq!(history[1].data["level"], "warn");
+        assert_eq!(history[1].data["message"], warning);
+
+        // The stored run replays the warning (it follows the run boundary).
+        state
+            .db
+            .call({
+                let id = id.clone();
+                move |conn| {
+                    let failed = UpdateSpecInput { status: Some(SpecStatus::Failed), ..Default::default() };
+                    spec_service::update_spec(conn, &id, &failed)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(replayed_messages(&state, &id, "log").await, vec![warning]);
+    }
+
     #[tokio::test]
     async fn a_failed_agent_start_is_stored_as_the_runs_failure_reason() {
         let state = migrated_test_state(&unique_data_dir()).await;
@@ -1285,7 +1332,7 @@ mod router_tests {
             &state,
             &id,
             SpecStatus::Ready,
-            unused_runner_options(&id),
+            unused_run(&id, vec![]),
         )
         .await
         .unwrap_err();
