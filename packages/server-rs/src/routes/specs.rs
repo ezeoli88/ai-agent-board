@@ -1360,6 +1360,10 @@ mod tests {
             generate_messages: Vec::new(),
             validation: None,
             validation_override: None,
+            branch_name: None,
+            base_branch: None,
+            base_commit: None,
+            pr_task_id: None,
         }
     }
 

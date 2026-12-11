@@ -320,6 +320,24 @@ fn migrations() -> Vec<Migration> {
                 ALTER TABLE specs ADD COLUMN validation_override TEXT;
             ",
         },
+        Migration {
+            version: 17,
+            description: "SDD: implement chain",
+            sql: "
+                ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'standard';
+                ALTER TABLE tasks ADD COLUMN spec_order INTEGER;
+                ALTER TABLE tasks ADD COLUMN touches TEXT;
+                ALTER TABLE tasks ADD COLUMN commit_sha TEXT;
+                ALTER TABLE tasks ADD COLUMN extra_files TEXT;
+                ALTER TABLE tasks ADD COLUMN verification TEXT;
+                ALTER TABLE tasks ADD COLUMN run_note TEXT;
+
+                ALTER TABLE specs ADD COLUMN branch_name TEXT;
+                ALTER TABLE specs ADD COLUMN base_branch TEXT;
+                ALTER TABLE specs ADD COLUMN base_commit TEXT;
+                ALTER TABLE specs ADD COLUMN pr_task_id TEXT;
+            ",
+        },
     ]
 }
 
@@ -373,6 +391,52 @@ mod tests {
             assert!(cols.contains(&c.to_string()), "missing specs.{c}");
         }
         assert!(get_current_schema_version(&conn).unwrap() >= 16);
+    }
+
+    #[test]
+    fn migration_17_adds_chain_columns_and_old_rows_read_as_standard() {
+        use crate::services::task_service;
+
+        // A phase-2 database: migrations up to 16 only.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        // Apply 1..=16 through the same list the app uses.
+        for m in migrations().into_iter().filter(|m| m.version <= 16) {
+            conn.execute_batch(m.sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO repositories (id, name, url) VALUES ('r','R','file:///r');
+             INSERT INTO specs (id, repository_id, title, user_input, status, created_at, updated_at)
+             VALUES ('s1','r','t','u','ready','now','now');
+             INSERT INTO tasks (id, title, description, repo_url, status, created_at, updated_at)
+             VALUES ('old','T','D','u','done','now','now');",
+        )
+        .unwrap();
+
+        for m in migrations().into_iter().filter(|m| m.version == 17) {
+            conn.execute_batch(m.sql).unwrap();
+        }
+
+        let tasks = column_names(&conn, "tasks");
+        for c in ["kind", "spec_order", "touches", "commit_sha", "extra_files", "verification", "run_note"] {
+            assert!(tasks.contains(&c.to_string()), "missing tasks.{c}");
+        }
+        let specs = column_names(&conn, "specs");
+        for c in ["branch_name", "base_branch", "base_commit", "pr_task_id"] {
+            assert!(specs.contains(&c.to_string()), "missing specs.{c}");
+        }
+
+        let old = task_service::get_task_by_id(&conn, "old").unwrap();
+        assert_eq!(old.kind, crate::models::task::TaskKind::Standard);
+        assert!(old.touches.is_empty());
+        assert!(old.extra_files.is_empty());
+        assert_eq!(old.spec_order, None);
+        assert_eq!(old.verification, None);
+
+        // The full run reaches 17.
+        let full = Connection::open_in_memory().unwrap();
+        run_migrations(&full).unwrap();
+        assert!(get_current_schema_version(&full).unwrap() >= 17);
     }
 
     #[test]

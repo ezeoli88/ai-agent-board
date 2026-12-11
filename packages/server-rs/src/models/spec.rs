@@ -93,6 +93,14 @@ pub struct Spec {
     pub generate_messages: Vec<RefineMessage>,
     pub validation: Option<Validation>,
     pub validation_override: Option<ValidationOverride>,
+    /// Branch the implement chain commits to (`spec/<slug>-<id8>`).
+    pub branch_name: Option<String>,
+    /// Branch the chain was started from.
+    pub base_branch: Option<String>,
+    /// Commit the chain was started from.
+    pub base_commit: Option<String>,
+    /// The spec's PR card task.
+    pub pr_task_id: Option<String>,
 }
 
 impl Spec {
@@ -163,6 +171,15 @@ pub struct UpdateSpecInput {
     pub validation: Option<Option<Validation>>,
     #[serde(skip_deserializing)]
     pub validation_override: Option<Option<ValidationOverride>>,
+    // The implement-chain fields below are set only by the chain's server code.
+    #[serde(skip_deserializing)]
+    pub branch_name: Option<Option<String>>,
+    #[serde(skip_deserializing)]
+    pub base_branch: Option<Option<String>>,
+    #[serde(skip_deserializing)]
+    pub base_commit: Option<Option<String>>,
+    #[serde(skip_deserializing)]
+    pub pr_task_id: Option<Option<String>>,
 }
 
 #[cfg(test)]
@@ -193,7 +210,8 @@ mod tests {
                 "generated_tasks":[{"id":"T001","title":"t","user_story":null,"touches":["a"]}],
                 "generate_messages":[{"role":"user","content":"x","at":"t"}],
                 "validation":{"iteration":1,"coverage":1,"gaps":[],"created_at":"t"},
-                "validation_override":{"iteration":1,"at":"t"}}"##,
+                "validation_override":{"iteration":1,"at":"t"},
+                "branch_name":"b","base_branch":"main","base_commit":"abc","pr_task_id":"t1"}"##,
         )
         .unwrap();
         assert_eq!(input.title.as_deref(), Some("T"));
@@ -208,6 +226,10 @@ mod tests {
         assert_eq!(input.generate_messages, None);
         assert_eq!(input.validation, None);
         assert_eq!(input.validation_override, None);
+        assert_eq!(input.branch_name, None);
+        assert_eq!(input.base_branch, None);
+        assert_eq!(input.base_commit, None);
+        assert_eq!(input.pr_task_id, None);
     }
 
     #[test]

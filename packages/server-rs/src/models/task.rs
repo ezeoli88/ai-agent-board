@@ -104,6 +104,58 @@ impl std::str::FromStr for TaskStatus {
     }
 }
 
+/// What a task is for. Standard tasks are the original single-agent flow; the
+/// other two belong to a spec's implement chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TaskKind {
+    #[default]
+    #[serde(rename = "standard")]
+    Standard,
+    #[serde(rename = "spec_task")]
+    SpecTask,
+    #[serde(rename = "spec_pr")]
+    SpecPr,
+}
+
+impl TaskKind {
+    /// The database/API string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::SpecTask => "spec_task",
+            Self::SpecPr => "spec_pr",
+        }
+    }
+}
+
+impl std::fmt::Display for TaskKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TaskKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "standard" => Ok(Self::Standard),
+            "spec_task" => Ok(Self::SpecTask),
+            "spec_pr" => Ok(Self::SpecPr),
+            other => Err(format!("unknown task kind: '{other}'")),
+        }
+    }
+}
+
+/// What the agent reported when it verified a spec's PR card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecPrVerification {
+    pub result: String,
+    pub tests: String,
+    pub notes: String,
+    pub dirty_files: Vec<String>,
+}
+
 /// Complete Task entity with all fields from the two-agent workflow.
 ///
 /// Maps 1:1 to the `tasks` SQLite table. JSON fields (context_files,
@@ -161,6 +213,22 @@ pub struct Task {
     pub base_commit: Option<String>,
     /// Link to the spec that generated this task.
     pub spec_id: Option<String>,
+
+    // -- Implement chain fields (spec tasks and spec PR cards) --
+    /// Standard task, spec task or spec PR card. Old rows are `standard`.
+    pub kind: TaskKind,
+    /// Position of a spec task in its spec's chain.
+    pub spec_order: Option<i64>,
+    /// Files the task is expected to touch (JSON array in DB).
+    pub touches: Vec<String>,
+    /// Commit the task's run produced.
+    pub commit_sha: Option<String>,
+    /// Files the run changed beyond `touches` (JSON array in DB).
+    pub extra_files: Vec<String>,
+    /// Verification result of a spec PR card (JSON object in DB).
+    pub verification: Option<SpecPrVerification>,
+    /// Note about the last run (why it stopped, what the agent said).
+    pub run_note: Option<String>,
 
     // -- Status and metadata --
     /// Current status of the task.
@@ -267,6 +335,16 @@ pub struct UpdateTaskInput {
     pub conflict_files: Option<Option<String>>,
     /// Nullable: `Some(None)` means explicitly set to NULL.
     pub base_commit: Option<Option<String>>,
+
+    // Implement chain fields
+    pub kind: Option<TaskKind>,
+    /// Nullable: `Some(None)` means explicitly set to NULL.
+    pub commit_sha: Option<Option<String>>,
+    pub extra_files: Option<Vec<String>>,
+    /// Nullable: `Some(None)` means explicitly set to NULL.
+    pub verification: Option<Option<SpecPrVerification>>,
+    /// Nullable: `Some(None)` means explicitly set to NULL.
+    pub run_note: Option<Option<String>>,
 }
 
 #[cfg(test)]

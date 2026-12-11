@@ -12,7 +12,7 @@ use rusqlite::{Connection, Row};
 use tracing::{debug, info, warn};
 
 use crate::error::AppError;
-use crate::models::task::{Task, TaskStatus, UpdateTaskInput};
+use crate::models::task::{Task, TaskKind, TaskStatus, UpdateTaskInput};
 
 // ============================================================================
 // Service-specific input type
@@ -38,6 +38,26 @@ pub struct CreateTaskServiceInput {
     pub agent_model: Option<String>,
     pub agent_effort: Option<String>,
     pub spec_id: Option<String>,
+}
+
+/// Input for a row of a spec's implement chain: a spec task or the spec's PR
+/// card. Carries every field those rows start with.
+#[derive(Debug, Clone)]
+pub struct ChainTaskInput {
+    pub kind: TaskKind,
+    pub spec_id: String,
+    pub repository_id: String,
+    pub title: String,
+    pub description: String,
+    pub spec_order: Option<i64>,
+    pub touches: Vec<String>,
+    pub status: TaskStatus,
+    pub branch_name: Option<String>,
+    pub target_branch: String,
+    pub base_commit: Option<String>,
+    pub agent_type: Option<String>,
+    pub agent_model: Option<String>,
+    pub agent_effort: Option<String>,
 }
 
 /// Convert from the API model's CreateTaskInput to the service-level input.
@@ -69,7 +89,8 @@ const TASK_COLUMNS: &str = "\
     status, pr_url, error, created_at, updated_at, \
     repository_id, user_input, generated_spec, generated_spec_at, \
     final_spec, spec_approved_at, was_spec_edited, branch_name, pr_number, \
-    agent_type, agent_model, changes_data, conflict_files, base_commit, spec_id, agent_effort";
+    agent_type, agent_model, changes_data, conflict_files, base_commit, spec_id, agent_effort, \
+    kind, spec_order, touches, commit_sha, extra_files, verification, run_note";
 
 /// Whitelist of columns allowed in UPDATE operations (matches TS ALLOWED_UPDATE_COLUMNS).
 const ALLOWED_UPDATE_COLUMNS: &[&str] = &[
@@ -98,6 +119,11 @@ const ALLOWED_UPDATE_COLUMNS: &[&str] = &[
     "conflict_files",
     "base_commit",
     "spec_id",
+    "kind",
+    "commit_sha",
+    "extra_files",
+    "verification",
+    "run_note",
 ];
 
 // ============================================================================
@@ -114,6 +140,15 @@ fn safe_parse_json_array(value: Option<String>) -> Vec<String> {
     }
 }
 
+/// Reads a nullable JSON object column, returning `None` for NULL, blank or invalid JSON.
+fn safe_parse_json<T: serde::de::DeserializeOwned>(value: Option<String>) -> Option<T> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str(s).ok())
+}
+
 /// Maps a `rusqlite::Row` (from a SELECT with `TASK_COLUMNS` order) to a [`Task`].
 ///
 /// Column order must match `TASK_COLUMNS`:
@@ -122,7 +157,8 @@ fn safe_parse_json_array(value: Option<String>) -> Vec<String> {
 ///   12:repository_id, 13:user_input, 14:generated_spec, 15:generated_spec_at,
 ///   16:final_spec, 17:spec_approved_at, 18:was_spec_edited, 19:branch_name,
 ///   20:pr_number, 21:agent_type, 22:agent_model, 23:changes_data, 24:conflict_files,
-///   25:base_commit, 26:spec_id, 27:agent_effort
+///   25:base_commit, 26:spec_id, 27:agent_effort, 28:kind, 29:spec_order, 30:touches,
+///   31:commit_sha, 32:extra_files, 33:verification, 34:run_note
 pub fn row_to_task(row: &Row) -> Result<Task, rusqlite::Error> {
     let status_str: String = row.get(7)?;
     let status: TaskStatus = status_str.parse().map_err(|e: String| {
@@ -162,6 +198,16 @@ pub fn row_to_task(row: &Row) -> Result<Task, rusqlite::Error> {
         base_commit: row.get(25)?,
         spec_id: row.get(26)?,
         agent_effort: row.get(27)?,
+        kind: row
+            .get::<_, Option<String>>(28)?
+            .and_then(|k| k.parse().ok())
+            .unwrap_or_default(),
+        spec_order: row.get(29)?,
+        touches: safe_parse_json_array(row.get(30)?),
+        commit_sha: row.get(31)?,
+        extra_files: safe_parse_json_array(row.get(32)?),
+        verification: safe_parse_json(row.get(33)?),
+        run_note: row.get(34)?,
     })
 }
 
@@ -290,6 +336,62 @@ pub fn create_task(
     let task = get_task_by_id(conn, &id)?;
     info!(id = %id, status = %initial_status, "Task created successfully");
     Ok(task)
+}
+
+/// Creates a spec task or a spec's PR card.
+pub fn create_chain_task(conn: &Connection, input: &ChainTaskInput) -> Result<Task, AppError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    let touches = serde_json::to_string(&input.touches)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize touches: {e}")))?;
+
+    info!(id = %id, kind = %input.kind, spec_id = %input.spec_id, "Creating chain task");
+
+    conn.execute(
+        "INSERT INTO tasks (
+            id, title, description, repo_url, target_branch, context_files,
+            status, created_at, updated_at, repository_id, was_spec_edited,
+            agent_type, agent_model, agent_effort, spec_id, branch_name, base_commit,
+            kind, spec_order, touches
+        ) VALUES (?1, ?2, ?3, '', ?4, '[]', ?5, ?6, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        rusqlite::params![
+            id,
+            input.title,
+            input.description,
+            input.target_branch,
+            input.status.as_str(),
+            now,
+            input.repository_id,
+            input.agent_type.as_deref(),
+            input.agent_model.as_deref(),
+            input.agent_effort.as_deref(),
+            input.spec_id,
+            input.branch_name.as_deref(),
+            input.base_commit.as_deref(),
+            input.kind.as_str(),
+            input.spec_order,
+            touches,
+        ],
+    )
+    .map_err(AppError::Database)?;
+
+    get_task_by_id(conn, &id)
+}
+
+/// A spec's chain rows: `spec_task` rows by `spec_order`, then the `spec_pr` card.
+pub fn list_spec_tasks(conn: &Connection, spec_id: &str) -> Result<Vec<Task>, AppError> {
+    let sql = format!(
+        "SELECT {TASK_COLUMNS} FROM tasks
+         WHERE spec_id = ?1 AND kind IN ('spec_task', 'spec_pr')
+         ORDER BY CASE kind WHEN 'spec_task' THEN 0 ELSE 1 END, spec_order ASC, created_at ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(AppError::Database)?;
+    let tasks = stmt
+        .query_map([spec_id], row_to_task)
+        .map_err(AppError::Database)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::Database)?;
+    Ok(tasks)
 }
 
 /// Retrieves all tasks, ordered by creation date (newest first).
@@ -454,6 +556,41 @@ pub fn update_task(
     add_nullable_field!(changes_data, "changes_data");
     add_nullable_field!(conflict_files, "conflict_files");
     add_nullable_field!(base_commit, "base_commit");
+    add_nullable_field!(commit_sha, "commit_sha");
+    add_nullable_field!(run_note, "run_note");
+
+    // kind: Option<TaskKind> -> store as string
+    if let Some(kind) = input.kind {
+        if ALLOWED_UPDATE_COLUMNS.contains(&"kind") {
+            sets.push(format!("kind = ?{}", idx));
+            values.push(Box::new(kind.as_str().to_string()));
+            idx += 1;
+        }
+    }
+
+    // extra_files: serialize Vec<String> to JSON
+    if let Some(ref files) = input.extra_files {
+        if ALLOWED_UPDATE_COLUMNS.contains(&"extra_files") {
+            let json = serde_json::to_string(files).unwrap_or_else(|_| "[]".to_string());
+            sets.push(format!("extra_files = ?{}", idx));
+            values.push(Box::new(json));
+            idx += 1;
+        }
+    }
+
+    // verification: Option<Option<SpecPrVerification>> -> JSON or NULL
+    if let Some(ref val) = input.verification {
+        if ALLOWED_UPDATE_COLUMNS.contains(&"verification") {
+            let json = val
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize verification: {e}")))?;
+            sets.push(format!("verification = ?{}", idx));
+            values.push(Box::new(json));
+            idx += 1;
+        }
+    }
 
     // pr_number: Option<Option<i64>>
     if let Some(ref val) = input.pr_number {
@@ -701,6 +838,7 @@ pub fn approve_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::task::SpecPrVerification;
     use rusqlite::Connection;
 
     /// Sets up an in-memory database with the tasks table matching all migrations.
@@ -735,7 +873,14 @@ mod tests {
                 conflict_files TEXT,
                 base_commit TEXT,
                 spec_id TEXT,
-                agent_effort TEXT
+                agent_effort TEXT,
+                kind TEXT NOT NULL DEFAULT 'standard',
+                spec_order INTEGER,
+                touches TEXT,
+                commit_sha TEXT,
+                extra_files TEXT,
+                verification TEXT,
+                run_note TEXT
             );
             CREATE INDEX idx_tasks_status ON tasks(status);
             CREATE INDEX idx_tasks_created_at ON tasks(created_at);
@@ -1147,6 +1292,148 @@ mod tests {
         };
         let task = update_task(&conn, &task.id, &update).unwrap();
         assert_eq!(task.agent_effort.as_deref(), Some("xhigh"));
+    }
+
+    fn chain_input(kind: TaskKind, spec_id: &str, order: Option<i64>, title: &str) -> ChainTaskInput {
+        ChainTaskInput {
+            kind,
+            spec_id: spec_id.to_string(),
+            repository_id: "repo-1".to_string(),
+            title: title.to_string(),
+            description: format!("desc {title}"),
+            spec_order: order,
+            touches: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+            status: TaskStatus::Draft,
+            branch_name: Some("spec/x-12345678".to_string()),
+            target_branch: "develop".to_string(),
+            base_commit: Some("abc123".to_string()),
+            agent_type: Some("codex".to_string()),
+            agent_model: Some("gpt-5".to_string()),
+            agent_effort: Some("high".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_create_chain_task_round_trips_every_field() {
+        let conn = setup_db();
+        let input = chain_input(TaskKind::SpecTask, "spec-1", Some(3), "Do it");
+        let task = create_chain_task(&conn, &input).unwrap();
+        let loaded = get_task_by_id(&conn, &task.id).unwrap();
+        assert_eq!(loaded.kind, TaskKind::SpecTask);
+        assert_eq!(loaded.spec_id.as_deref(), Some("spec-1"));
+        assert_eq!(loaded.repository_id.as_deref(), Some("repo-1"));
+        assert_eq!(loaded.title, "Do it");
+        assert_eq!(loaded.description, "desc Do it");
+        assert_eq!(loaded.spec_order, Some(3));
+        assert_eq!(loaded.touches, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(loaded.status, TaskStatus::Draft);
+        assert_eq!(loaded.branch_name.as_deref(), Some("spec/x-12345678"));
+        assert_eq!(loaded.target_branch, "develop");
+        assert_eq!(loaded.base_commit.as_deref(), Some("abc123"));
+        assert_eq!(loaded.agent_type.as_deref(), Some("codex"));
+        assert_eq!(loaded.agent_model.as_deref(), Some("gpt-5"));
+        assert_eq!(loaded.agent_effort.as_deref(), Some("high"));
+        assert_eq!(loaded.commit_sha, None);
+        assert!(loaded.extra_files.is_empty());
+        assert_eq!(loaded.verification, None);
+        assert_eq!(loaded.run_note, None);
+    }
+
+    #[test]
+    fn test_update_task_writes_chain_fields() {
+        let conn = setup_db();
+        let task = create_chain_task(&conn, &chain_input(TaskKind::SpecPr, "spec-1", None, "PR")).unwrap();
+        let verification = SpecPrVerification {
+            result: "done".into(),
+            tests: "pass".into(),
+            notes: "all green".into(),
+            dirty_files: vec!["x.txt".into()],
+        };
+        let update = UpdateTaskInput {
+            commit_sha: Some(Some("deadbeef".into())),
+            extra_files: Some(vec!["extra.rs".into()]),
+            verification: Some(Some(verification.clone())),
+            run_note: Some(Some("note".into())),
+            base_commit: Some(Some("fff".into())),
+            ..Default::default()
+        };
+        let t = update_task(&conn, &task.id, &update).unwrap();
+        assert_eq!(t.commit_sha.as_deref(), Some("deadbeef"));
+        assert_eq!(t.extra_files, vec!["extra.rs"]);
+        assert_eq!(t.verification, Some(verification));
+        assert_eq!(t.run_note.as_deref(), Some("note"));
+        assert_eq!(t.base_commit.as_deref(), Some("fff"));
+
+        let clear = UpdateTaskInput {
+            commit_sha: Some(None),
+            verification: Some(None),
+            run_note: Some(None),
+            kind: Some(TaskKind::SpecTask),
+            ..Default::default()
+        };
+        let t = update_task(&conn, &task.id, &clear).unwrap();
+        assert_eq!(t.commit_sha, None);
+        assert_eq!(t.verification, None);
+        assert_eq!(t.run_note, None);
+        assert_eq!(t.kind, TaskKind::SpecTask);
+    }
+
+    #[test]
+    fn test_list_spec_tasks_orders_by_spec_order_with_pr_last() {
+        let conn = setup_db();
+        // Insert out of order, PR card first.
+        create_chain_task(&conn, &chain_input(TaskKind::SpecPr, "spec-1", None, "PR")).unwrap();
+        create_chain_task(&conn, &chain_input(TaskKind::SpecTask, "spec-1", Some(2), "second")).unwrap();
+        create_chain_task(&conn, &chain_input(TaskKind::SpecTask, "spec-1", Some(1), "first")).unwrap();
+        create_chain_task(&conn, &chain_input(TaskKind::SpecTask, "spec-2", Some(1), "other spec")).unwrap();
+        // A standard task linked to the same spec is not part of the chain.
+        create_task(
+            &conn,
+            &CreateTaskServiceInput {
+                repository_id: Some("repo-1".into()),
+                user_input: Some("standard".into()),
+                spec_id: Some("spec-1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let titles: Vec<String> = list_spec_tasks(&conn, "spec-1")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        assert_eq!(titles, vec!["first", "second", "PR"]);
+        assert!(list_spec_tasks(&conn, "nope").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_invalid_chain_json_reads_as_empty() {
+        let conn = setup_db();
+        let task = create_chain_task(&conn, &chain_input(TaskKind::SpecTask, "spec-1", Some(1), "t")).unwrap();
+        conn.execute(
+            "UPDATE tasks SET touches = 'not json', extra_files = '{oops', verification = '[1,2' WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+        let t = get_task_by_id(&conn, &task.id).unwrap();
+        assert!(t.touches.is_empty());
+        assert!(t.extra_files.is_empty());
+        assert_eq!(t.verification, None);
+
+        conn.execute("UPDATE tasks SET touches = NULL, extra_files = NULL, verification = NULL, kind = 'bogus' WHERE id = ?1", [&task.id]).unwrap();
+        let t = get_task_by_id(&conn, &task.id).unwrap();
+        assert!(t.touches.is_empty());
+        assert_eq!(t.kind, TaskKind::Standard);
+    }
+
+    #[test]
+    fn test_standard_task_defaults_to_standard_kind() {
+        let conn = setup_db();
+        let task = task_with_status(&conn, TaskStatus::Draft, None);
+        assert_eq!(task.kind, TaskKind::Standard);
+        assert!(task.touches.is_empty());
+        assert_eq!(task.spec_order, None);
     }
 
     fn task_with_status(conn: &Connection, status: TaskStatus, error: Option<&str>) -> Task {

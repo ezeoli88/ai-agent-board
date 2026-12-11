@@ -232,6 +232,10 @@ mod tests {
                 stale: false,
             }),
             validation_override: None,
+            branch_name: None,
+            base_branch: None,
+            base_commit: None,
+            pr_task_id: None,
         }
     }
 

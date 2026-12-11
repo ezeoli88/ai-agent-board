@@ -24,7 +24,8 @@ const SPEC_COLUMNS: &str = "\
     id, repository_id, title, user_input, draft_spec, final_spec, \
     agent_type, agent_model, status, task_id, created_at, updated_at, approved_at, \
     agent_effort, stage, brief, brief_state, brief_confirmed_at, refine_messages, \
-    generated_tasks, generate_messages, validation, validation_override";
+    generated_tasks, generate_messages, validation, validation_override, \
+    branch_name, base_branch, base_commit, pr_task_id";
 
 // ============================================================================
 // Helpers
@@ -37,7 +38,8 @@ const SPEC_COLUMNS: &str = "\
 ///   6:agent_type, 7:agent_model, 8:status, 9:task_id, 10:created_at,
 ///   11:updated_at, 12:approved_at, 13:agent_effort, 14:stage, 15:brief,
 ///   16:brief_state, 17:brief_confirmed_at, 18:refine_messages, 19:generated_tasks,
-///   20:generate_messages, 21:validation, 22:validation_override
+///   20:generate_messages, 21:validation, 22:validation_override, 23:branch_name,
+///   24:base_branch, 25:base_commit, 26:pr_task_id
 fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
     let status_str: String = row.get(8)?;
     let status: SpecStatus = status_str.parse().map_err(|e: String| {
@@ -87,6 +89,10 @@ fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
         generate_messages,
         validation,
         validation_override,
+        branch_name: row.get(23)?,
+        base_branch: row.get(24)?,
+        base_commit: row.get(25)?,
+        pr_task_id: row.get(26)?,
     })
 }
 
@@ -385,6 +391,21 @@ pub fn update_spec(
         values.push(Box::new(json));
         idx += 1;
     }
+
+    // Implement-chain fields: Option<Option<String>>
+    macro_rules! add_chain_field {
+        ($field:ident, $col:literal) => {
+            if let Some(ref val) = input.$field {
+                sets.push(format!("{} = ?{}", $col, idx));
+                values.push(Box::new(val.clone()));
+                idx += 1;
+            }
+        };
+    }
+    add_chain_field!(branch_name, "branch_name");
+    add_chain_field!(base_branch, "base_branch");
+    add_chain_field!(base_commit, "base_commit");
+    add_chain_field!(pr_task_id, "pr_task_id");
 
     if sets.is_empty() {
         // Nothing to update, return existing spec
@@ -1314,6 +1335,10 @@ mod tests {
                 generate_messages TEXT,
                 validation TEXT,
                 validation_override TEXT,
+                branch_name TEXT,
+                base_branch TEXT,
+                base_commit TEXT,
+                pr_task_id TEXT,
                 FOREIGN KEY (repository_id) REFERENCES repositories(id),
                 FOREIGN KEY (task_id) REFERENCES tasks(id)
             );
@@ -1521,6 +1546,51 @@ mod tests {
         };
         let updated = update_spec(&conn, &spec.id, &update).unwrap();
         assert_eq!(updated.agent_effort, None);
+    }
+
+    #[test]
+    fn test_update_spec_writes_chain_fields() {
+        let conn = setup_db();
+        let spec = create_spec(
+            &conn,
+            &CreateSpecInput {
+                repository_id: "repo-1".to_string(),
+                user_input: "Chain".to_string(),
+                title: None,
+                agent_type: None,
+                agent_model: None,
+                agent_effort: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(spec.branch_name, None);
+        assert_eq!(spec.pr_task_id, None);
+
+        let updated = update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput {
+                branch_name: Some(Some("spec/chain-12345678".into())),
+                base_branch: Some(Some("main".into())),
+                base_commit: Some(Some("abc".into())),
+                pr_task_id: Some(Some("task-9".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.branch_name.as_deref(), Some("spec/chain-12345678"));
+        assert_eq!(updated.base_branch.as_deref(), Some("main"));
+        assert_eq!(updated.base_commit.as_deref(), Some("abc"));
+        assert_eq!(updated.pr_task_id.as_deref(), Some("task-9"));
+
+        let cleared = update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput { pr_task_id: Some(None), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(cleared.pr_task_id, None);
+        assert_eq!(cleared.branch_name.as_deref(), Some("spec/chain-12345678"));
     }
 
     #[test]
