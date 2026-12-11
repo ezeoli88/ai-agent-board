@@ -1,4 +1,5 @@
 import { SpecBoardView, SpecDrawer, CreateSpecDialog } from '@/features/specs'
+import { TaskDrawer } from '@/features/tasks/components'
 
 export default function SpecsPage() {
   return (
@@ -8,6 +9,8 @@ export default function SpecsPage() {
       </div>
       <CreateSpecDialog />
       <SpecDrawer />
+      {/* A Result card opens its linked task here, without leaving Specs. */}
+      <TaskDrawer />
     </>
   )
 }
