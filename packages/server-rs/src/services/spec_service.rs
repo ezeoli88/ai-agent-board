@@ -668,6 +668,84 @@ pub fn reopen_brief(conn: &Connection, spec_id: &str) -> Result<Spec, AppError> 
     Ok(updated)
 }
 
+/// Shown when the user answers while a refine turn is running or starting.
+pub const AGENT_STILL_THINKING: &str =
+    "The agent is still thinking. Wait for its question before answering.";
+
+/// A refine run starts from `draft` (never run) or retries after `failed` or
+/// `cancelled`. A `ready` spec is waiting for the user's answer or for the
+/// brief to be confirmed; a `generating` one already has a run.
+pub fn ensure_can_start_refine(status: &SpecStatus) -> Result<(), AppError> {
+    match status {
+        SpecStatus::Draft | SpecStatus::Failed | SpecStatus::Cancelled => Ok(()),
+        other => Err(AppError::Validation(format!(
+            "Cannot refine spec with status: {other}. Valid statuses: draft, failed, cancelled"
+        ))),
+    }
+}
+
+/// A refine turn [`begin_refine_turn`] marked `generating`.
+#[derive(Debug)]
+pub struct StartedRefineTurn {
+    /// The spec as stored now: `generating`, with the answer appended.
+    pub spec: Spec,
+    /// The status before, to put back if the agent fails to start.
+    pub previous_status: SpecStatus,
+}
+
+/// Claims a refine turn in one transaction, so nothing can change the spec
+/// between the check and the claim: requires stage `refine` and no run in
+/// progress, appends the user's `answer` if given (the feedback path), and
+/// sets the status `generating`. Without an answer (start / retry) the status
+/// must also be `draft`, `failed` or `cancelled`.
+///
+/// Callers do the slow work (agent validation, attachment reads) first, then
+/// call this, then start the agent and put `previous_status` back if the
+/// start fails. A second call right after a successful one is refused, so a
+/// double submit stores the answer once.
+pub fn begin_refine_turn(
+    conn: &Connection,
+    spec_id: &str,
+    answer: Option<&str>,
+) -> Result<StartedRefineTurn, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    if spec.stage != SpecStage::Refine {
+        return Err(AppError::Conflict(format!(
+            "The spec left the refine stage (stage: {}). Reload it.",
+            spec.stage
+        )));
+    }
+    match answer {
+        Some(_) if spec.status == SpecStatus::Generating => {
+            return Err(AppError::Conflict(AGENT_STILL_THINKING.to_string()));
+        }
+        Some(_) => {}
+        None => ensure_can_start_refine(&spec.status)?,
+    }
+
+    let previous_status = spec.status.clone();
+    let mut update = UpdateSpecInput {
+        status: Some(SpecStatus::Generating),
+        ..Default::default()
+    };
+    if let Some(answer) = answer {
+        let mut messages = spec.refine_messages;
+        messages.push(RefineMessage {
+            role: RefineRole::User,
+            content: answer.to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+        });
+        update.refine_messages = Some(messages);
+    }
+    let updated = update_spec(&tx, spec_id, &update)?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(StartedRefineTurn {
+        spec: updated,
+        previous_status,
+    })
+}
+
 fn ensure_no_run_in_progress(spec: &Spec) -> Result<(), AppError> {
     if spec.status == SpecStatus::Generating {
         return Err(AppError::Conflict(
@@ -1625,6 +1703,115 @@ mod tests {
         set_status(&conn, &spec.id, SpecStatus::Generating);
         assert!(reopen_brief(&conn, &spec.id).is_err(), "a run is in progress");
         assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().stage, SpecStage::Generate);
+    }
+
+    fn user_messages(spec: &Spec) -> Vec<&str> {
+        spec.refine_messages
+            .iter()
+            .filter(|m| m.role == RefineRole::User)
+            .map(|m| m.content.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn ensure_can_start_refine_allows_start_and_retry_only() {
+        for status in [SpecStatus::Draft, SpecStatus::Failed, SpecStatus::Cancelled] {
+            assert!(ensure_can_start_refine(&status).is_ok(), "{status}");
+        }
+        for status in [SpecStatus::Ready, SpecStatus::Generating] {
+            assert!(
+                matches!(ensure_can_start_refine(&status), Err(AppError::Validation(_))),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn begin_refine_turn_with_an_answer_appends_it_once_and_sets_generating() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Generating);
+        apply_refine_result(&conn, &spec.id, &question_result("Q1?")).unwrap();
+
+        let started = begin_refine_turn(&conn, &spec.id, Some("A1")).unwrap();
+
+        assert_eq!(started.previous_status, SpecStatus::Ready);
+        assert_eq!(started.spec.status, SpecStatus::Generating);
+        let got: Vec<(RefineRole, &str)> = started
+            .spec
+            .refine_messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str()))
+            .collect();
+        assert_eq!(got, vec![(RefineRole::Agent, "Q1?"), (RefineRole::User, "A1")]);
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(stored.status, SpecStatus::Generating);
+        assert_eq!(stored.refine_messages, started.spec.refine_messages);
+    }
+
+    #[test]
+    fn begin_refine_turn_rejects_a_spec_that_is_generating() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Generating);
+
+        match begin_refine_turn(&conn, &spec.id, Some("A1")) {
+            Err(AppError::Conflict(msg)) => assert_eq!(msg, AGENT_STILL_THINKING),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert!(begin_refine_turn(&conn, &spec.id, None).is_err());
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert!(stored.refine_messages.is_empty());
+        assert_eq!(stored.status, SpecStatus::Generating);
+    }
+
+    #[test]
+    fn begin_refine_turn_rejects_a_spec_outside_refine() {
+        let conn = migrated_db();
+        let spec = spec_with_proposed_brief(&conn, "# B");
+        // Confirmed while the turn was starting.
+        confirm_brief(&conn, &spec.id, None).unwrap();
+
+        assert!(begin_refine_turn(&conn, &spec.id, Some("A1")).is_err());
+        set_status(&conn, &spec.id, SpecStatus::Failed);
+        assert!(begin_refine_turn(&conn, &spec.id, None).is_err());
+
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(stored.stage, SpecStage::Generate);
+        assert_eq!(stored.status, SpecStatus::Failed);
+        assert!(stored.refine_messages.is_empty());
+    }
+
+    #[test]
+    fn a_second_begin_refine_turn_right_after_the_first_is_rejected() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Generating);
+        apply_refine_result(&conn, &spec.id, &question_result("Q1?")).unwrap();
+
+        begin_refine_turn(&conn, &spec.id, Some("A1")).unwrap();
+        assert!(matches!(
+            begin_refine_turn(&conn, &spec.id, Some("A1")),
+            Err(AppError::Conflict(_))
+        ));
+        assert!(begin_refine_turn(&conn, &spec.id, None).is_err());
+
+        let stored = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(user_messages(&stored), vec!["A1"]);
+        assert_eq!(stored.status, SpecStatus::Generating);
+    }
+
+    #[test]
+    fn begin_refine_turn_without_an_answer_starts_or_retries_without_a_message() {
+        let conn = migrated_db();
+        for status in [SpecStatus::Draft, SpecStatus::Failed, SpecStatus::Cancelled] {
+            let spec = spec_with_status(&conn, status.clone());
+            let started = begin_refine_turn(&conn, &spec.id, None).unwrap();
+            assert_eq!(started.previous_status, status);
+            assert_eq!(started.spec.status, SpecStatus::Generating);
+            assert!(started.spec.refine_messages.is_empty());
+        }
+        // A ready spec waits for the user's answer or confirmation.
+        let ready = spec_with_status(&conn, SpecStatus::Ready);
+        assert!(matches!(begin_refine_turn(&conn, &ready.id, None), Err(AppError::Validation(_))));
+        assert_eq!(get_spec_by_id(&conn, &ready.id).unwrap().status, SpecStatus::Ready);
     }
 
     #[test]
