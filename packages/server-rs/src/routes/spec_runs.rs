@@ -1,5 +1,6 @@
 //! Generate and validate runs of a spec, and the listener that starts a
-//! validation on its own once a generate run has finished.
+//! validation on its own once a generate run has finished (and moves a spec's
+//! implement chain on once one of its task runs has finished).
 //!
 //! Both runs follow the refine run's pattern: cheap checks, then the slow
 //! lookups ([`prepare_spec_run`]), then an atomic `begin_*` claim in
@@ -16,6 +17,7 @@ use crate::agent::sdd_prompts::{
 use crate::agent::AgentEntityContext;
 use crate::error::AppError;
 use crate::models::spec::Spec;
+use crate::routes::spec_chain;
 use crate::routes::specs::{prepare_spec_run, spec_runner_options, start_spec_agent, SpecRunSetup};
 use crate::services::spec_service;
 use crate::AppState;
@@ -75,18 +77,20 @@ pub(crate) async fn start_validate(state: &AppState, spec_id: &str) -> Result<Sp
     Ok(started.spec)
 }
 
-/// Listens for ended agent runs and starts a validation after a generate
-/// run left a spec that needs one (see `spec_service::needs_auto_validate`).
-/// Runs until every sender is gone.
+/// Listens for ended agent runs. Runs until every sender is gone.
 ///
-/// Every ended run arrives here (success, failure, cancel), so the spec's
-/// stored state decides: a failed or cancelled generate, or a finished
-/// validate, needs nothing. Task runs are ignored.
+/// Every ended run arrives here (success, failure, cancel), after its outcome
+/// was stored, so the stored state decides:
+/// - a spec run: a validation starts after a generate run left a spec that
+///   needs one (see `spec_service::needs_auto_validate`); a failed or
+///   cancelled generate, or a finished validate, needs nothing;
+/// - a task run: a spec task's chain moves on or stops (see
+///   [`spec_chain::chain_run_finished`]); other tasks need nothing.
 pub async fn handle_finished_runs(state: AppState, mut rx: UnboundedReceiver<AgentEntityContext>) {
     while let Some(ctx) = rx.recv().await {
         match ctx {
             AgentEntityContext::Spec { spec_id } => auto_validate(&state, &spec_id).await,
-            AgentEntityContext::Task { .. } => {}
+            AgentEntityContext::Task { task_id } => spec_chain::chain_run_finished(&state, &task_id).await,
         }
     }
 }

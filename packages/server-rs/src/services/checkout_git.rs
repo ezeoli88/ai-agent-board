@@ -19,9 +19,6 @@
 //! through [`git_command`]. In test builds that function panics unless the
 //! repository is a throwaway repo under `std::env::temp_dir()`.
 
-// Most helpers are only called by the implement chain, which later tasks wire in.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::path::Path;
 use std::process::Stdio;
 
@@ -429,6 +426,7 @@ async fn blob_text(repo: &Path, rev: &str, path: &str) -> Option<String> {
 }
 
 /// The url of the `origin` remote, or `None` when there is no `origin`.
+#[cfg_attr(not(test), allow(dead_code))] // Wired by PR creation (a later phase 3 task).
 pub(crate) async fn origin_url(repo: &Path) -> Result<Option<String>, AppError> {
     let output = run_git(repo, &["remote", "get-url", "origin"]).await?;
     match output.code {
@@ -444,6 +442,7 @@ pub(crate) async fn origin_url(repo: &Path) -> Result<Option<String>, AppError> 
 
 /// Pushes `refs/heads/<name>` to the same ref on `origin` (never forced).
 /// Git never prompts for credentials (`GIT_TERMINAL_PROMPT=0`).
+#[cfg_attr(not(test), allow(dead_code))] // Wired by PR creation (a later phase 3 task).
 pub(crate) async fn push_branch(repo: &Path, name: &str) -> Result<(), AppError> {
     let refspec = format!("refs/heads/{name}:refs/heads/{name}");
     run_git_ok(repo, &["push", "origin", &refspec], "Push failed").await?;

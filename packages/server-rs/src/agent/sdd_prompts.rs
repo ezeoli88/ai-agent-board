@@ -558,7 +558,6 @@ pub fn build_validate_prompt(input: &ValidatePromptInput) -> String {
 // ---------------------------------------------------------------------------
 
 /// A task of the spec that is already done, with the commit that holds it.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoneTask {
     pub id: String,
@@ -567,7 +566,6 @@ pub struct DoneTask {
 }
 
 /// Everything one implement run (one spec task) needs.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 #[derive(Debug, Clone, Copy)]
 pub struct ImplementPromptInput<'a> {
     pub brief: &'a str,
@@ -581,7 +579,6 @@ pub struct ImplementPromptInput<'a> {
 }
 
 /// Everything one verification run needs.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 #[derive(Debug, Clone, Copy)]
 pub struct VerificationPromptInput<'a> {
     pub spec_doc: &'a str,
@@ -714,7 +711,6 @@ fn brief_and_spec_sections(brief: &str, spec: &str) -> [String; 2] {
 /// Builds the prompt for one implement run: the agent builds a single spec
 /// task test-first in the user's checkout, never runs git (the server commits)
 /// and ends with a `TASK_RESULT` block.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 pub fn build_implement_prompt(input: &ImplementPromptInput) -> String {
     let task_json = serde_json::to_string_pretty(input.task).unwrap_or_default();
     let [brief, spec] = brief_and_spec_sections(input.brief, input.spec_doc);
@@ -745,7 +741,6 @@ pub fn build_implement_prompt(input: &ImplementPromptInput) -> String {
 /// Builds the prompt for the verification run after the last task: the agent
 /// runs the project's commands, fixes nothing and reports each outcome in a
 /// `TASK_RESULT` block.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 pub fn build_verification_prompt(input: &VerificationPromptInput) -> String {
     [
         VERIFICATION_ROLE.to_string(),

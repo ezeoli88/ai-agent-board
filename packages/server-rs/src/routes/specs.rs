@@ -2,8 +2,9 @@
 //!
 //! Implements CRUD plus lifecycle endpoints for the Spec Agent feature:
 //! refine, confirm/reopen brief, generate, validate, override, feedback,
-//! cancel, approve, and SSE log streaming. Generate/validate runs live in
-//! [`super::spec_runs`].
+//! cancel, send to Tasks, and SSE log streaming. Generate/validate runs live
+//! in [`super::spec_runs`]; Send to Tasks and the implement chain in
+//! [`super::spec_chain`].
 
 use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
@@ -34,9 +35,9 @@ use crate::agent::{CLIRunnerOptions, AgentEntityContext};
 use crate::error::AppError;
 use crate::models::sdd::{SpecAttachment, SpecStage};
 use crate::models::spec::{ensure_spec_agent, CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
-use crate::routes::spec_runs;
+use crate::routes::{spec_chain, spec_runs};
 use crate::services::agent_service::RunnerOptions;
-use crate::services::{repo_service, spec_attachment_service, spec_service, task_service};
+use crate::services::{repo_service, spec_attachment_service, spec_service};
 use crate::utils::agent_validation;
 use crate::utils::{SSEEvent, SSEEventType};
 use crate::AppState;
@@ -86,7 +87,7 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/refine", post(refine_spec))
         .route("/{id}/feedback", post(send_feedback))
         .route("/{id}/cancel", post(cancel_spec))
-        .route("/{id}/approve", post(approve_spec))
+        .route("/{id}/send", post(spec_chain::send_spec))
         .route("/{id}/confirm-brief", post(confirm_brief))
         .route("/{id}/reopen-brief", post(reopen_brief))
         .route("/{id}/generate", post(generate_spec))
@@ -664,103 +665,6 @@ async fn cancel_spec(
         .emit_change("spec", "updated", Some(&id));
 
     Ok(Json(json!({ "status": "cancelled" })))
-}
-
-/// POST /api/specs/:id/approve - Approve the spec and create a Task.
-///
-/// Takes final_spec or draft_spec, creates a Task via task_service,
-/// and updates the spec with the task_id and approved status.
-async fn approve_spec(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<impl IntoResponse, AppError> {
-    info!(id = %id, "POST /specs/:id/approve");
-
-    let spec_id = id.clone();
-    let spec = state
-        .db
-        .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
-        .await?;
-
-    // Get the spec content (prefer final_spec, fallback to draft_spec)
-    let spec_content = spec
-        .final_spec
-        .as_ref()
-        .or(spec.draft_spec.as_ref())
-        .ok_or_else(|| {
-            AppError::Validation("No spec content to approve. Generate a spec first.".to_string())
-        })?
-        .clone();
-
-    // Create a task from the spec
-    let task_input = task_service::CreateTaskServiceInput {
-        repository_id: Some(spec.repository_id.clone()),
-        user_input: Some(spec_content.clone()),
-        title: Some(spec.title.clone()),
-        description: Some(spec_content),
-        agent_type: spec.agent_type.clone(),
-        agent_model: spec.agent_model.clone(),
-        agent_effort: spec.agent_effort.clone(),
-        spec_id: Some(spec.id.clone()),
-        ..Default::default()
-    };
-
-    let task = state
-        .db
-        .call(move |conn| task_service::create_task(conn, &task_input))
-        .await?;
-
-    // Approve the task immediately (skip PM agent phase)
-    let task_id = task.id.clone();
-    let approved_task = state
-        .db
-        .call(move |conn| {
-            task_service::update_task(
-                conn,
-                &task_id,
-                &crate::models::task::UpdateTaskInput {
-                    status: Some(crate::models::task::TaskStatus::Approved),
-                    ..Default::default()
-                },
-            )
-        })
-        .await?;
-
-    // Update spec with task_id and approved status
-    let now = chrono::Utc::now().to_rfc3339();
-    let spec_id = id.clone();
-    let task_id_for_spec = task.id.clone();
-    state
-        .db
-        .call(move |conn| {
-            spec_service::update_spec(
-                conn,
-                &spec_id,
-                &UpdateSpecInput {
-                    status: Some(SpecStatus::Ready),
-                    task_id: Some(Some(task_id_for_spec)),
-                    approved_at: Some(Some(now)),
-                    ..Default::default()
-                },
-            )
-        })
-        .await?;
-
-    state
-        .data_emitter
-        .emit_change("spec", "updated", Some(&id));
-    state
-        .data_emitter
-        .emit_change("task", "created", Some(&task.id));
-
-    Ok(Json(json!({
-        "status": "ready",
-        "task": {
-            "id": approved_task.id,
-            "title": approved_task.title,
-            "status": approved_task.status.as_str(),
-        }
-    })))
 }
 
 /// GET /api/specs/:id/logs - SSE stream of spec log events.

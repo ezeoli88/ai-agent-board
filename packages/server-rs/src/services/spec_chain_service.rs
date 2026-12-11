@@ -6,8 +6,6 @@
 //! UPDATE statements. Because the database connection is serialized behind one
 //! mutex (`Database::call`), a transaction on it is atomic for the
 //! `CHAIN_RUNNING` check plus the claim.
-// Wired by tasks 5-8 (git, runs, routes).
-#![allow(dead_code)]
 
 use rusqlite::Connection;
 
@@ -15,10 +13,13 @@ use crate::error::AppError;
 use crate::models::sdd::SpecStage;
 use crate::models::spec::{Spec, SpecStatus, UpdateSpecInput};
 use crate::models::task::{SpecPrVerification, Task, TaskKind, TaskStatus};
+use crate::services::task_event_service::{self, PersistEvent};
 use crate::services::task_service::{self, ChainTaskInput};
 use crate::services::spec_service;
+use crate::utils::{SSEEvent, SSEEventType};
 
-const RESTART_NOTE: &str = "Interrupted by a server restart. Retry to run it again.";
+/// Why a restart left a chain task failed (or a PR card's run unfinished).
+pub(crate) const RESTART_NOTE: &str = "Interrupted by a server restart. Retry to run it again.";
 
 /// What the chain is allowed to start from, decided by the caller (git).
 #[derive(Debug, Clone)]
@@ -130,7 +131,7 @@ fn json<T: serde::Serialize>(value: &T) -> Result<String, AppError> {
 }
 
 /// Refuses while another spec of the same repository runs its chain.
-fn ensure_no_other_chain_running(
+pub(crate) fn ensure_no_other_chain_running(
     conn: &Connection,
     repository_id: &str,
     spec_id: &str,
@@ -611,7 +612,9 @@ pub fn close_spec_for_pr(conn: &Connection, task_id: &str, merged: bool) -> Resu
 // ---------------------------------------------------------------- restart
 
 /// After a restart nothing is running: settle every chain row left `coding`
-/// and every spec left `generating`. Returns the task ids changed.
+/// and every spec left `generating`. Each changed task's log gets an `error`
+/// event saying why its run stopped (persisted with the changes, as the SSE
+/// emitter would store it). Returns the task ids changed.
 pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
     let mut changed = Vec::new();
@@ -672,6 +675,22 @@ pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppErr
         [now()],
     )
     .map_err(db)?;
+
+    let at = now();
+    let events: Vec<PersistEvent> = changed
+        .iter()
+        .map(|id| PersistEvent {
+            entity_id: id.clone(),
+            entity_type: "task".to_string(),
+            // Same shape as `SSEEmitter::emit_error`.
+            event: SSEEvent {
+                event_type: SSEEventType::Error,
+                data: serde_json::json!({ "message": RESTART_NOTE }),
+            },
+            timestamp: at.clone(),
+        })
+        .collect();
+    task_event_service::insert_events(&tx, &events)?;
 
     tx.commit().map_err(db)?;
     Ok(changed)
@@ -1263,6 +1282,16 @@ mod tests {
         let mut expected = vec![tasks_a[1].id.clone(), card_b.id.clone(), card_c.id.clone()];
         expected.sort();
         assert_eq!(changed, expected);
+        // Each changed task's log says why its run stopped.
+        for id in &expected {
+            let events = crate::services::task_event_service::get_events_for_entity(&conn, id).unwrap();
+            assert_eq!(events.len(), 1, "{id}");
+            assert_eq!(events[0].event_type, crate::utils::SSEEventType::Error, "{id}");
+            assert_eq!(events[0].data["message"], note, "{id}");
+        }
+        assert!(crate::services::task_event_service::get_events_for_entity(&conn, &tasks_a[0].id)
+            .unwrap()
+            .is_empty());
 
         let a = task_of(&conn, &tasks_a[1].id);
         assert_eq!((a.status, a.error.as_deref()), (TaskStatus::Failed, Some(note)));

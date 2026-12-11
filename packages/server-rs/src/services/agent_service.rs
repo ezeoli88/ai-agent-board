@@ -75,6 +75,53 @@ pub enum RunnerOptions {
     API(APIRunnerOptions),
 }
 
+/// Test-only record of one agent start the service captured instead of
+/// running (see [`AgentService::capture_starts_for_test`]).
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedStart {
+    pub(crate) entity_id: String,
+    /// `task` or `spec`.
+    pub(crate) entity_type: String,
+    pub(crate) agent_type: crate::agent::AgentType,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) prompt: String,
+    /// `None` for an API runner, which has no plan-only mode.
+    pub(crate) plan_only: Option<bool>,
+}
+
+#[cfg(test)]
+impl CapturedStart {
+    fn new(entity_context: &AgentEntityContext, options: &RunnerOptions) -> Self {
+        let entity_id = entity_context.entity_id().to_string();
+        let entity_type = entity_context.entity_type().to_string();
+        match options {
+            RunnerOptions::CLI(o) => Self {
+                entity_id,
+                entity_type,
+                agent_type: o.agent_type.clone(),
+                model: o.model.clone(),
+                effort: o.effort.clone(),
+                cwd: o.cwd.clone(),
+                prompt: o.prompt.clone(),
+                plan_only: Some(o.plan_only),
+            },
+            RunnerOptions::API(o) => Self {
+                entity_id,
+                entity_type,
+                agent_type: o.agent_type.clone(),
+                model: o.model.clone(),
+                effort: o.effort.clone(),
+                cwd: o.cwd.clone(),
+                prompt: o.prompt.clone(),
+                plan_only: None,
+            },
+        }
+    }
+}
+
 /// Service for managing agent execution.
 ///
 /// Handles starting, stopping, monitoring, and sending feedback to agent runners.
@@ -87,6 +134,10 @@ pub struct AgentService {
     db: Option<Database>,
     /// Told about every run that ended, once it is no longer active.
     run_finished: Option<tokio::sync::mpsc::UnboundedSender<AgentEntityContext>>,
+    /// Test-only: `Some` once [`Self::capture_starts_for_test`] was called;
+    /// every start is then recorded here instead of run.
+    #[cfg(test)]
+    captured_starts: std::sync::Mutex<Option<Vec<CapturedStart>>>,
 }
 
 impl AgentService {
@@ -99,6 +150,8 @@ impl AgentService {
             data_emitter,
             db: None,
             run_finished: None,
+            #[cfg(test)]
+            captured_starts: std::sync::Mutex::new(None),
         }
     }
 
@@ -134,6 +187,14 @@ impl AgentService {
                     entity_context.entity_type(),
                     entity_id
                 )));
+            }
+        }
+
+        #[cfg(test)]
+        {
+            if self.capture_start(&entity_context, &options) {
+                self.track_for_test(&entity_id).await;
+                return Ok(());
             }
         }
 
@@ -264,6 +325,38 @@ impl AgentService {
                 feedback_tx,
             },
         );
+    }
+
+    /// Test-only: from now on `start_agent` spawns nothing. After its usual
+    /// "already running" check it records the start (see
+    /// [`Self::captured_starts`]) and tracks the entity as running, like
+    /// [`Self::track_for_test`]. No run ends, so no completion handler and no
+    /// run-finished notification follow.
+    #[cfg(test)]
+    pub(crate) fn capture_starts_for_test(&self) {
+        let mut captured = self.captured_starts.lock().expect("captured starts lock");
+        captured.get_or_insert_with(Vec::new);
+    }
+
+    /// Test-only: every start captured since [`Self::capture_starts_for_test`],
+    /// oldest first.
+    #[cfg(test)]
+    pub(crate) fn captured_starts(&self) -> Vec<CapturedStart> {
+        let captured = self.captured_starts.lock().expect("captured starts lock");
+        captured.clone().unwrap_or_default()
+    }
+
+    /// Test-only: records the start when capturing; `false` otherwise.
+    #[cfg(test)]
+    fn capture_start(&self, entity_context: &AgentEntityContext, options: &RunnerOptions) -> bool {
+        let mut captured = self.captured_starts.lock().expect("captured starts lock");
+        match captured.as_mut() {
+            Some(starts) => {
+                starts.push(CapturedStart::new(entity_context, options));
+                true
+            }
+            None => false,
+        }
     }
 
     /// Records a log entry for a task.
@@ -1893,6 +1986,80 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
         notify_run_finished(&Some(tx), AgentEntityContext::Spec { spec_id: "s1".into() });
+    }
+
+    #[tokio::test]
+    async fn captured_starts_record_the_run_and_track_it_without_spawning() {
+        let mut service = AgentService::new(Arc::new(SSEEmitter::new()), Arc::new(DataEventEmitter::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        service.set_run_finished_sender(tx);
+        service.capture_starts_for_test();
+        // A directory that does not exist: even a real spawn could not run here.
+        let cwd = std::env::temp_dir().join(format!("agent-board-capture-test-{}", uuid::Uuid::new_v4()));
+        let options = || {
+            RunnerOptions::CLI(CLIRunnerOptions {
+                entity_id: "task-1".into(),
+                agent_type: crate::agent::AgentType::Codex,
+                prompt: "PROMPT".into(),
+                model: Some("m1".into()),
+                effort: Some("high".into()),
+                cwd: cwd.clone(),
+                env: HashMap::new(),
+                plan_only: false,
+                read_dirs: vec![],
+            })
+        };
+
+        service
+            .start_agent(AgentEntityContext::Task { task_id: "task-1".into() }, options())
+            .await
+            .unwrap();
+
+        let starts = service.captured_starts();
+        assert_eq!(starts.len(), 1);
+        let start = &starts[0];
+        assert_eq!((start.entity_id.as_str(), start.entity_type.as_str()), ("task-1", "task"));
+        assert_eq!(start.agent_type, crate::agent::AgentType::Codex);
+        assert_eq!(start.model.as_deref(), Some("m1"));
+        assert_eq!(start.effort.as_deref(), Some("high"));
+        assert_eq!(start.cwd, cwd);
+        assert_eq!(start.prompt, "PROMPT");
+        assert_eq!(start.plan_only, Some(false));
+        // Tracked as running: a second start is refused and not captured.
+        assert!(service.is_running("task-1").await);
+        let again = service
+            .start_agent(AgentEntityContext::Task { task_id: "task-1".into() }, options())
+            .await;
+        assert!(matches!(again, Err(AppError::Conflict(_))), "{again:?}");
+        assert_eq!(service.captured_starts().len(), 1);
+        // Nothing ran: no run ends and nobody is told about one.
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn without_capture_mode_nothing_is_captured() {
+        let service = AgentService::new(Arc::new(SSEEmitter::new()), Arc::new(DataEventEmitter::new()));
+        // Refused by the "already running" check, so nothing is spawned.
+        service.track_for_test("task-1").await;
+        let result = service
+            .start_agent(
+                AgentEntityContext::Task { task_id: "task-1".into() },
+                RunnerOptions::CLI(CLIRunnerOptions {
+                    entity_id: "task-1".into(),
+                    agent_type: crate::agent::AgentType::ClaudeCode,
+                    prompt: String::new(),
+                    model: None,
+                    effort: None,
+                    cwd: std::env::temp_dir().join("agent-board-capture-test-missing"),
+                    env: HashMap::new(),
+                    plan_only: false,
+                    read_dirs: vec![],
+                }),
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(service.captured_starts().is_empty());
     }
 
     /// Completion of implement-chain runs (spec tasks and the spec PR card).

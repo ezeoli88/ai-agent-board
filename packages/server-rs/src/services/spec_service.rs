@@ -564,6 +564,10 @@ pub const INTERRUPTED_RUN_MESSAGE: &str =
 ///   into a second task);
 /// - `draft` otherwise.
 ///
+/// A spec in stage `sent` is never touched: while its implement chain runs it
+/// is `generating`, and `spec_chain_service::reset_interrupted_chains` (called
+/// first at startup) settles it together with its tasks.
+///
 /// Also persists one `warn` log event per reset spec through the same
 /// `event_logs` insert the SSE emitter uses, so the spec's log says why the
 /// run stopped, and for each spec left `failed` an `error` event with the
@@ -583,7 +587,7 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
                      WHEN task_id IS NOT NULL OR TRIM(COALESCE(draft_spec, '')) <> '' THEN ?1 \
                      ELSE ?2 END, \
                  updated_at = ?3 \
-                 WHERE status = ?4 \
+                 WHERE status = ?4 AND stage != ?9 \
                  RETURNING id, status",
             )
             .map_err(AppError::Database)?;
@@ -598,6 +602,7 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
                     SpecStatus::Failed.as_str(),
                     SpecStage::Generate.as_str(),
                     SpecStage::Validate.as_str(),
+                    SpecStage::Sent.as_str(),
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -2007,7 +2012,7 @@ mod tests {
     #[test]
     fn test_reset_interrupted_spec_with_draft_becomes_ready() {
         let conn = setup_db();
-        let spec = generating_spec(&conn, SpecStage::Sent, Some("# Spec from the last run"), None);
+        let spec = generating_spec(&conn, SpecStage::Closed, Some("# Spec from the last run"), None);
 
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 1);
         let after = get_spec_by_id(&conn, &spec.id).unwrap();
@@ -2022,8 +2027,8 @@ mod tests {
     #[test]
     fn test_reset_interrupted_spec_without_draft_becomes_draft() {
         let conn = setup_db();
-        let no_draft = generating_spec(&conn, SpecStage::Sent, None, None);
-        let blank_draft = generating_spec(&conn, SpecStage::Sent, Some("   "), None);
+        let no_draft = generating_spec(&conn, SpecStage::Closed, None, None);
+        let blank_draft = generating_spec(&conn, SpecStage::Closed, Some("   "), None);
 
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 2);
         assert_eq!(status_of(&conn, &no_draft.id), SpecStatus::Draft);
@@ -2038,7 +2043,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let spec = generating_spec(&conn, SpecStage::Sent, None, Some("task-1"));
+        let spec = generating_spec(&conn, SpecStage::Closed, None, Some("task-1"));
 
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 1);
         assert_eq!(status_of(&conn, &spec.id), SpecStatus::Ready);
@@ -2056,6 +2061,20 @@ mod tests {
         assert_eq!(status_of(&conn, &with_draft.id), SpecStatus::Failed);
         assert_eq!(status_of(&conn, &without_draft.id), SpecStatus::Failed);
         assert_eq!(task_event_service::get_events_for_entity(&conn, &with_draft.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_reset_interrupted_specs_leaves_sent_specs_to_the_chain_reset() {
+        let conn = setup_db();
+        // A spec whose implement chain was running, legacy-looking or not.
+        let with_draft = generating_spec(&conn, SpecStage::Sent, Some("# Spec"), None);
+        let without_draft = generating_spec(&conn, SpecStage::Sent, None, None);
+
+        assert_eq!(reset_interrupted_specs(&conn).unwrap(), 0);
+        for id in [&with_draft.id, &without_draft.id] {
+            assert_eq!(status_of(&conn, id), SpecStatus::Generating);
+            assert!(task_event_service::get_events_for_entity(&conn, id).unwrap().is_empty());
+        }
     }
 
     #[test]

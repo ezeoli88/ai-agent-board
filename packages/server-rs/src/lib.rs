@@ -319,6 +319,25 @@ async fn find_available_port(start: u16, max_attempts: u16) -> anyhow::Result<u1
     );
 }
 
+/// No agent survives a restart: rows a crashed or killed server left
+/// `coding` or `generating` would show as running forever. Put them back to a
+/// status they can be retried from. Spec chains go first: their tasks and PR
+/// cards are settled and their specs released (`failed`, or `ready` with a PR
+/// card). Then every other spec run is reset; that reset leaves sent specs
+/// alone, so a chain is never processed twice. Neither step is fatal.
+async fn reset_interrupted_runs(db: &Database) {
+    match db.call(services::spec_chain_service::reset_interrupted_chains).await {
+        Ok(changed) if changed.is_empty() => {}
+        Ok(changed) => warn!(count = changed.len(), "Settled spec chain runs interrupted by a server restart"),
+        Err(e) => error!(error = %e, "Failed to reset spec chains interrupted by a server restart"),
+    }
+    match db.call(services::spec_service::reset_interrupted_specs).await {
+        Ok(0) => {}
+        Ok(count) => warn!(count, "Reset specs interrupted by a server restart to draft/ready"),
+        Err(e) => error!(error = %e, "Failed to reset specs interrupted by a server restart"),
+    }
+}
+
 /// Main application entry point — called from the binary's main().
 pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
     let args = args.into();
@@ -353,14 +372,7 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
     })
     .await?;
 
-    // No agent survives a restart: specs a crashed or killed server left
-    // `generating` would show "Generating" forever. Put them back to a status
-    // they can be retried from. Not fatal if it fails.
-    match db.call(services::spec_service::reset_interrupted_specs).await {
-        Ok(0) => {}
-        Ok(count) => warn!(count, "Reset specs interrupted by a server restart to draft/ready"),
-        Err(e) => error!(error = %e, "Failed to reset specs interrupted by a server restart"),
-    }
+    reset_interrupted_runs(&db).await;
 
     // Auth token
     let auth_token = if config.auth_enabled {
@@ -396,9 +408,10 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
         git_service,
     };
 
-    // Starts a validation after each generate run. It holds a state clone,
-    // and the state holds the channel's sender, so it never ends by itself:
-    // it is stopped after serving, below.
+    // Starts a validation after each generate run, and moves a spec's chain
+    // on after each of its task runs. It holds a state clone, and the state
+    // holds the channel's sender, so it never ends by itself: it is stopped
+    // after serving, below.
     let run_listener = tokio::spawn(routes::spec_runs::handle_finished_runs(
         state.clone(),
         run_finished_rx,
@@ -484,9 +497,11 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod router_tests {
     //! Router-level checks: the SPA fallback, the API 404, attachment uploads,
-    //! the spec generate/validate routes and the run-finished listener. Every
-    //! request is refused or answered before a handler reaches a repository,
-    //! git or an agent.
+    //! the spec generate/validate routes, the run-finished listener, and Send
+    //! to Tasks with its chain driver. Outside `chain`, every request is
+    //! refused or answered before a handler reaches a repository, git or an
+    //! agent; the `chain` tests run git only in throwaway repos under the OS
+    //! temp dir and capture agent starts instead of running agents.
 
     use super::*;
     use axum::body::Body;
@@ -1374,5 +1389,629 @@ mod router_tests {
         .await;
 
         assert_eq!(replayed_errors(&state, &id).await, vec!["Agent run canceled by user"]);
+    }
+
+    // ------------------------------------------------------------------------
+    // Send to Tasks, the chain driver and the startup reset
+    // ------------------------------------------------------------------------
+
+    /// The checkout is a `TestRepo` under the OS temp dir, registered as
+    /// `repo-1`'s local path. The agent service captures every start instead
+    /// of running an agent, so no test here spawns one.
+    mod chain {
+        use super::*;
+        use crate::models::task::{Task, TaskKind, TaskStatus};
+        use crate::services::agent_service::CapturedStart;
+        use crate::services::checkout_git::test_support::TestRepo;
+        use crate::services::spec_chain_service::{self, SendPlan};
+        use crate::services::task_service;
+
+        const SPEC_DOC: &str = "# Email alerts\n\n## User stories\n- US-1: the owner gets an email\n\n## Out of scope (v1)\n- SMS\n\n## Approach\nA queue.\n\n## Project commands\n- install: `npm ci`\n- test: `npm test`\n- lint: N/A — no linter\n- build: `npm run build`\n";
+
+        const DIRTY: &str = "The checkout has uncommitted changes. Commit or stash them first.";
+
+        /// `test_state` whose repository `repo-1` is `repo`'s checkout, with
+        /// agent starts captured.
+        async fn chain_state(repo: &TestRepo) -> AppState {
+            let state = test_state(&unique_data_dir());
+            let url = format!("file://{}", repo.path().display());
+            state
+                .db
+                .call(move |conn| {
+                    crate::db::migrations::run_migrations(conn)?;
+                    conn.execute(
+                        "INSERT INTO repositories (id, name, url) VALUES ('repo-1', 'Repo', ?1)",
+                        [&url],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            state.agent_service.capture_starts_for_test();
+            state
+        }
+
+        fn generated_task(n: usize) -> GeneratedTask {
+            GeneratedTask {
+                id: format!("T{n:03}"),
+                title: format!("Task {n}"),
+                description: format!("Do {n}"),
+                user_story: None,
+                touches: vec![format!("src/t{n}.rs")],
+            }
+        }
+
+        /// A validated spec with `n` tasks and no gaps: ready to send.
+        fn sendable(n: usize) -> UpdateSpecInput {
+            UpdateSpecInput {
+                draft_spec: Some(Some(SPEC_DOC.into())),
+                generated_tasks: Some((1..=n).map(generated_task).collect()),
+                validation: Some(Some(Validation {
+                    iteration: 1,
+                    coverage: 100,
+                    gaps: vec![],
+                    covered: vec![],
+                    created_at: "2026-12-11T00:00:00Z".into(),
+                    stale: false,
+                })),
+                ..validate_stage(SpecStatus::Ready)
+            }
+        }
+
+        async fn post_send(state: &AppState, id: &str) -> (StatusCode, serde_json::Value) {
+            let router = build_router(state.clone(), None);
+            send(&router, Method::POST, &format!("/api/specs/{id}/send"), None).await
+        }
+
+        async fn chain_tasks(state: &AppState, spec_id: &str) -> Vec<Task> {
+            let id = spec_id.to_string();
+            state.db.call(move |conn| task_service::list_spec_tasks(conn, &id)).await.unwrap()
+        }
+
+        async fn load_task(state: &AppState, id: &str) -> Task {
+            let id = id.to_string();
+            state.db.call(move |conn| task_service::get_task_by_id(conn, &id)).await.unwrap()
+        }
+
+        fn current_branch(repo: &TestRepo) -> String {
+            repo.git(&["symbolic-ref", "--short", "HEAD"])
+        }
+
+        fn head(repo: &TestRepo) -> String {
+            repo.git(&["rev-parse", "HEAD"])
+        }
+
+        fn captured(state: &AppState) -> Vec<CapturedStart> {
+            state.agent_service.captured_starts()
+        }
+
+        /// A sent spec with `n` tasks whose checkout is on its spec branch,
+        /// as the send route leaves it before the driver runs. Returns the
+        /// spec id, its tasks and the base commit.
+        async fn sent_chain(state: &AppState, repo: &TestRepo, n: usize) -> (String, Vec<Task>, String) {
+            let id = seed_spec(state, sendable(n)).await;
+            let branch = spec_chain_service::spec_branch_name(&load_spec(state, &id).await);
+            let base = head(repo);
+            let plan = SendPlan {
+                branch_name: branch.clone(),
+                base_branch: "main".into(),
+                base_commit: base.clone(),
+            };
+            let spec_id = id.clone();
+            let tasks = state
+                .db
+                .call(move |conn| spec_chain_service::begin_send(conn, &spec_id, &plan))
+                .await
+                .unwrap();
+            repo.git(&["switch", "-q", "-c", &branch]);
+            (id, tasks, base)
+        }
+
+        /// Records `task`'s run as the completion handler does after a
+        /// successful run: its file committed, the task `done`. Returns the sha.
+        async fn commit_task(state: &AppState, repo: &TestRepo, task: &Task) -> String {
+            let order = task.spec_order.unwrap();
+            repo.write(&format!("src/t{order}.rs"), "done\n");
+            let sha = repo.commit(&format!("T{order:03} · {}", task.title));
+            let (id, commit) = (task.id.clone(), sha.clone());
+            let recorded = state
+                .db
+                .call(move |conn| spec_chain_service::record_task_committed(conn, &id, &commit, "{}", &[]))
+                .await
+                .unwrap();
+            assert!(recorded);
+            sha
+        }
+
+        /// The listener told that `task_id`'s run ended.
+        async fn run_finished(state: &AppState, task_id: &str) {
+            run_listener(state, vec![AgentEntityContext::Task { task_id: task_id.to_string() }]).await;
+        }
+
+        /// Waits (up to 10 s) for `done`: the send route drives the chain on
+        /// its own task.
+        async fn wait_until<F, Fut>(what: &str, mut done: F)
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = bool>,
+        {
+            for _ in 0..400 {
+                if done().await {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("timed out waiting for {what}");
+        }
+
+        fn events(history: &[SSEEvent], kind: SSEEventType, field: &str) -> Vec<String> {
+            history
+                .iter()
+                .filter(|e| e.event_type == kind)
+                .map(|e| e.data[field].as_str().unwrap_or_default().to_string())
+                .collect()
+        }
+
+        async fn statuses(state: &AppState, id: &str) -> Vec<String> {
+            events(&state.sse_emitter.get_history(id).await, SSEEventType::Status, "status")
+        }
+
+        async fn errors(state: &AppState, id: &str) -> Vec<String> {
+            events(&state.sse_emitter.get_history(id).await, SSEEventType::Error, "message")
+        }
+
+        /// Asserts a refused send changed nothing: no tasks, the spec still
+        /// validated and ready, the checkout still on `main`, no agent.
+        async fn assert_send_changed_nothing(state: &AppState, repo: &TestRepo, id: &str) {
+            assert!(chain_tasks(state, id).await.is_empty());
+            let spec = load_spec(state, id).await;
+            assert_eq!((spec.stage, spec.status), (SpecStage::Validate, SpecStatus::Ready));
+            assert_eq!(spec.branch_name, None);
+            assert_eq!(current_branch(repo), "main");
+            assert!(captured(state).is_empty());
+        }
+
+        // ------------------------------------------------------------- send
+
+        #[tokio::test]
+        async fn send_creates_the_tasks_switches_to_the_spec_branch_and_starts_t001() {
+            let repo = TestRepo::new();
+            let base = head(&repo);
+            let state = chain_state(&repo).await;
+            let id = seed_spec(&state, sendable(3)).await;
+            let mut changes = state.data_emitter.subscribe();
+
+            let (status, body) = post_send(&state, &id).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["id"], id.as_str());
+            assert_eq!(body["stage"], "sent");
+            assert_eq!(body["status"], "generating");
+            let spec = load_spec(&state, &id).await;
+            let branch = spec_chain_service::spec_branch_name(&spec);
+            assert!(branch.starts_with("spec/email-alerts-for-failed-runs-"), "{branch}");
+            assert_eq!(spec.branch_name.as_deref(), Some(branch.as_str()));
+            assert_eq!(spec.base_branch.as_deref(), Some("main"));
+            assert_eq!(spec.base_commit.as_deref(), Some(base.as_str()));
+            assert_eq!(current_branch(&repo), branch);
+            assert_eq!(head(&repo), base);
+
+            let mut seen = Vec::new();
+            while let Ok(c) = changes.try_recv() {
+                seen.push((c.entity, c.action, c.id.unwrap_or_default()));
+            }
+            assert!(seen.contains(&("spec".into(), "updated".into(), id.clone())), "{seen:?}");
+
+            wait_until("T001 to start", || async { !captured(&state).is_empty() }).await;
+            let tasks = chain_tasks(&state, &id).await;
+            assert_eq!(tasks.len(), 3);
+            for (i, task) in tasks.iter().enumerate() {
+                assert_eq!(task.kind, TaskKind::SpecTask);
+                assert_eq!(task.spec_order, Some(i as i64 + 1));
+                assert_eq!(task.title, format!("Task {}", i + 1));
+                assert_eq!(task.branch_name.as_deref(), Some(branch.as_str()));
+                assert!(seen.contains(&("task".into(), "created".into(), task.id.clone())), "{seen:?}");
+            }
+            assert_eq!(tasks[0].status, TaskStatus::Coding);
+            assert_eq!(tasks[0].base_commit.as_deref(), Some(base.as_str()));
+            assert_eq!((tasks[1].status.clone(), tasks[2].status.clone()), (TaskStatus::Draft, TaskStatus::Draft));
+
+            let starts = captured(&state);
+            assert_eq!(starts.len(), 1);
+            let start = &starts[0];
+            assert_eq!((start.entity_id.as_str(), start.entity_type.as_str()), (tasks[0].id.as_str(), "task"));
+            assert_eq!(start.cwd, repo.path());
+            assert_eq!(start.plan_only, Some(false));
+            assert_eq!(start.agent_type, crate::agent::AgentType::ClaudeCode);
+            for needle in ["Task 1", "Do 1", "src/t1.rs", "# Email alerts", "npm test", "No tasks are done yet."] {
+                assert!(start.prompt.contains(needle), "missing {needle}");
+            }
+            assert!(statuses(&state, &tasks[0].id).await.contains(&"coding".to_string()));
+        }
+
+        #[tokio::test]
+        async fn send_starts_the_branch_from_origin_when_the_base_branch_is_not_local() {
+            let repo = TestRepo::new();
+            let origin_tip = head(&repo);
+            repo.git(&["update-ref", "refs/remotes/origin/release", &origin_tip]);
+            repo.write("later.txt", "a later commit on main\n");
+            repo.commit("Later");
+            let state = chain_state(&repo).await;
+            state
+                .db
+                .call(|conn| {
+                    conn.execute("UPDATE repositories SET default_branch = 'release' WHERE id = 'repo-1'", [])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let id = seed_spec(&state, sendable(1)).await;
+
+            let (status, body) = post_send(&state, &id).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let spec = load_spec(&state, &id).await;
+            assert_eq!(spec.base_branch.as_deref(), Some("release"));
+            assert_eq!(spec.base_commit.as_deref(), Some(origin_tip.as_str()));
+            assert_eq!(head(&repo), origin_tip);
+            wait_until("T001 to start", || async { !captured(&state).is_empty() }).await;
+        }
+
+        #[tokio::test]
+        async fn send_with_a_dirty_checkout_is_refused_with_its_files() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let id = seed_spec(&state, sendable(2)).await;
+            repo.write("README.md", "# edited\n");
+            repo.write("notes/todo.txt", "mine\n");
+
+            let (status, body) = post_send(&state, &id).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "DIRTY_TREE");
+            assert_eq!(body["message"], DIRTY);
+            let mut files: Vec<&str> = body["details"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| {
+                    assert_eq!(d["field"], "files");
+                    d["message"].as_str().unwrap()
+                })
+                .collect();
+            files.sort();
+            assert_eq!(files, vec!["README.md", "notes/todo.txt"]);
+            assert_send_changed_nothing(&state, &repo, &id).await;
+        }
+
+        #[tokio::test]
+        async fn send_of_a_spec_that_cannot_be_sent_is_a_conflict() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let id = seed_spec(
+                &state,
+                UpdateSpecInput { stage: Some(SpecStage::Generate), ..sendable(1) },
+            )
+            .await;
+
+            let (status, body) = post_send(&state, &id).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(chain_tasks(&state, &id).await.is_empty());
+            assert_eq!(load_spec(&state, &id).await.stage, SpecStage::Generate);
+            assert_eq!(current_branch(&repo), "main");
+            assert!(captured(&state).is_empty());
+        }
+
+        #[tokio::test]
+        async fn send_while_another_spec_runs_in_the_checkout_is_refused() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let id = seed_spec(&state, sendable(1)).await;
+            seed_spec(
+                &state,
+                UpdateSpecInput {
+                    stage: Some(SpecStage::Sent),
+                    status: Some(SpecStatus::Generating),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            let (status, body) = post_send(&state, &id).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "CHAIN_RUNNING");
+            assert_eq!(body["message"], "Another spec is running in this repository's checkout.");
+            assert_send_changed_nothing(&state, &repo, &id).await;
+        }
+
+        #[tokio::test]
+        async fn send_refuses_a_branch_name_that_already_exists() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let id = seed_spec(&state, sendable(1)).await;
+            let branch = spec_chain_service::spec_branch_name(&load_spec(&state, &id).await);
+            repo.git(&["branch", &branch]);
+
+            let (status, body) = post_send(&state, &id).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(
+                body["message"],
+                format!("Branch {branch} already exists. Rename or delete it, then send again.")
+            );
+            assert_send_changed_nothing(&state, &repo, &id).await;
+            // The server never deletes a branch.
+            assert_eq!(repo.git(&["branch", "--list", &branch]), branch);
+        }
+
+        #[tokio::test]
+        async fn send_needs_a_local_checkout() {
+            // `repo-1` is a remote URL: there is no checkout on this machine.
+            let state = migrated_test_state(&unique_data_dir()).await;
+            state.agent_service.capture_starts_for_test();
+            let id = seed_spec(&state, sendable(1)).await;
+
+            let (status, body) = post_send(&state, &id).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["message"], "The repository has no local checkout");
+            assert!(chain_tasks(&state, &id).await.is_empty());
+            assert_eq!(load_spec(&state, &id).await.stage, SpecStage::Validate);
+        }
+
+        #[tokio::test]
+        async fn send_needs_the_specs_project_commands() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let no_commands = SPEC_DOC.replace("## Project commands", "## Commands");
+            let id = seed_spec(
+                &state,
+                UpdateSpecInput { final_spec: Some(Some(no_commands)), ..sendable(1) },
+            )
+            .await;
+
+            let (status, body) = post_send(&state, &id).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body["message"].as_str().unwrap().contains("## Project commands"), "{body}");
+            assert_send_changed_nothing(&state, &repo, &id).await;
+        }
+
+        // ----------------------------------------------------------- driver
+
+        #[tokio::test]
+        async fn advance_with_a_dirty_checkout_fails_the_task_and_stops_the_chain() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, base) = sent_chain(&state, &repo, 2).await;
+            repo.write("stray.txt", "the user's edit\n");
+
+            routes::spec_chain::advance_chain(&state, &id).await;
+
+            let t1 = load_task(&state, &tasks[0].id).await;
+            assert_eq!(t1.status, TaskStatus::Failed);
+            let error = t1.error.clone().unwrap_or_default();
+            assert!(error.starts_with(DIRTY), "{error}");
+            assert!(error.contains("stray.txt"), "{error}");
+            assert_eq!(t1.base_commit.as_deref(), Some(base.as_str()));
+            assert_eq!(load_task(&state, &tasks[1].id).await.status, TaskStatus::Draft);
+            let spec = load_spec(&state, &id).await;
+            assert_eq!((spec.stage, spec.status), (SpecStage::Sent, SpecStatus::Failed));
+            assert!(captured(&state).is_empty());
+            // Nothing was committed, reverted or switched.
+            assert_eq!(head(&repo), base);
+            assert!(repo.path().join("stray.txt").exists());
+            assert_eq!(errors(&state, &t1.id).await, vec![error]);
+            assert_eq!(statuses(&state, &t1.id).await.last().map(String::as_str), Some("failed"));
+        }
+
+        #[tokio::test]
+        async fn advance_records_an_agent_that_cannot_start() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = sent_chain(&state, &repo, 1).await;
+            // An earlier run of the task is still tracked: the start is refused.
+            state.agent_service.track_for_test(&tasks[0].id).await;
+
+            routes::spec_chain::advance_chain(&state, &id).await;
+
+            let t1 = load_task(&state, &tasks[0].id).await;
+            assert_eq!(t1.status, TaskStatus::Failed);
+            assert!(t1.error.as_deref().unwrap_or_default().contains("already running"), "{:?}", t1.error);
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Failed);
+            assert!(captured(&state).is_empty());
+        }
+
+        #[tokio::test]
+        async fn listener_runs_the_next_task_after_a_done_one() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = sent_chain(&state, &repo, 2).await;
+            routes::spec_chain::advance_chain(&state, &id).await;
+            assert_eq!(captured(&state).len(), 1);
+            let sha1 = commit_task(&state, &repo, &tasks[0]).await;
+
+            run_finished(&state, &tasks[0].id).await;
+
+            let t2 = load_task(&state, &tasks[1].id).await;
+            assert_eq!(t2.status, TaskStatus::Coding);
+            assert_eq!(t2.base_commit.as_deref(), Some(sha1.as_str()));
+            let starts = captured(&state);
+            assert_eq!(starts.len(), 2);
+            assert_eq!(starts[1].entity_id, t2.id);
+            let done_line = format!("T001 · Task 1 ({})", &sha1[..7]);
+            for needle in [done_line.as_str(), "Task 2", "src/t2.rs"] {
+                assert!(starts[1].prompt.contains(needle), "missing {needle}");
+            }
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Generating);
+        }
+
+        #[tokio::test]
+        async fn listener_stops_the_chain_after_a_failed_or_canceled_task() {
+            for (ended, expected) in [("failed", SpecStatus::Failed), ("canceled", SpecStatus::Cancelled)] {
+                let repo = TestRepo::new();
+                let state = chain_state(&repo).await;
+                let (id, tasks, _) = sent_chain(&state, &repo, 2).await;
+                routes::spec_chain::advance_chain(&state, &id).await;
+                let t1 = tasks[0].id.clone();
+                state
+                    .db
+                    .call(move |conn| {
+                        conn.execute(
+                            "UPDATE tasks SET status = ?2, error = 'boom' WHERE id = ?1",
+                            rusqlite::params![t1, ended],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+
+                run_finished(&state, &tasks[0].id).await;
+
+                let spec = load_spec(&state, &id).await;
+                assert_eq!((spec.stage, spec.status), (SpecStage::Sent, expected), "{ended}");
+                assert_eq!(load_task(&state, &tasks[1].id).await.status, TaskStatus::Draft, "{ended}");
+                assert_eq!(captured(&state).len(), 1, "{ended}");
+            }
+        }
+
+        #[tokio::test]
+        async fn after_the_last_task_the_pr_card_is_created_and_verified() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = sent_chain(&state, &repo, 1).await;
+            routes::spec_chain::advance_chain(&state, &id).await;
+            commit_task(&state, &repo, &tasks[0]).await;
+
+            run_finished(&state, &tasks[0].id).await;
+
+            let all = chain_tasks(&state, &id).await;
+            assert_eq!(all.len(), 2);
+            let card = &all[1];
+            assert_eq!(card.kind, TaskKind::SpecPr);
+            assert_eq!(card.status, TaskStatus::Coding);
+            let spec = load_spec(&state, &id).await;
+            assert_eq!(spec.pr_task_id.as_deref(), Some(card.id.as_str()));
+            assert_eq!(spec.status, SpecStatus::Generating);
+            let starts = captured(&state);
+            assert_eq!(starts.len(), 2);
+            let start = &starts[1];
+            assert_eq!(start.entity_id, card.id);
+            assert_eq!(start.cwd, repo.path());
+            assert_eq!(start.plan_only, Some(false));
+            for needle in ["You are the verification agent", "npm run build", "# Email alerts"] {
+                assert!(start.prompt.contains(needle), "missing {needle}");
+            }
+            assert!(statuses(&state, &card.id).await.contains(&"coding".to_string()));
+        }
+
+        #[tokio::test]
+        async fn a_verification_that_cannot_start_is_recorded_as_blocked() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = sent_chain(&state, &repo, 1).await;
+            routes::spec_chain::advance_chain(&state, &id).await;
+            commit_task(&state, &repo, &tasks[0]).await;
+            // The user switched the checkout away from the spec branch.
+            repo.git(&["switch", "-q", "main"]);
+
+            run_finished(&state, &tasks[0].id).await;
+
+            let all = chain_tasks(&state, &id).await;
+            let card = &all[1];
+            assert_eq!(card.kind, TaskKind::SpecPr);
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            let checks = card.verification.clone().expect("verification recorded");
+            assert_eq!((checks.result.as_str(), checks.tests.as_str()), ("blocked", "n/a"));
+            assert!(checks.notes.contains("main"), "{}", checks.notes);
+            assert!(card.changes_data.as_deref().unwrap_or_default().contains("src/t1.rs"));
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Ready);
+            assert_eq!(captured(&state).len(), 1);
+            assert_eq!(errors(&state, &card.id).await, vec![checks.notes.clone()]);
+            assert_eq!(
+                statuses(&state, &card.id).await.last().map(String::as_str),
+                Some("awaiting_review")
+            );
+        }
+
+        // ---------------------------------------------------------- startup
+
+        #[tokio::test]
+        async fn startup_resets_an_interrupted_chain_before_other_spec_runs() {
+            let state = migrated_test_state(&unique_data_dir()).await;
+            let id = seed_spec(&state, sendable(2)).await;
+            let spec_id = id.clone();
+            let tasks = state
+                .db
+                .call(move |conn| {
+                    let plan = SendPlan {
+                        branch_name: "spec/x-12345678".into(),
+                        base_branch: "main".into(),
+                        base_commit: "base000".into(),
+                    };
+                    let tasks = spec_chain_service::begin_send(conn, &spec_id, &plan)?;
+                    spec_chain_service::begin_task_run(conn, &tasks[0].id, "base000", None)?;
+                    Ok(tasks)
+                })
+                .await
+                .unwrap();
+            // A refine run, interrupted too: reset_interrupted_specs still runs.
+            let refining = seed_spec(
+                &state,
+                UpdateSpecInput { status: Some(SpecStatus::Generating), ..Default::default() },
+            )
+            .await;
+
+            reset_interrupted_runs(&state.db).await;
+
+            let spec = load_spec(&state, &id).await;
+            assert_eq!((spec.stage, spec.status), (SpecStage::Sent, SpecStatus::Failed));
+            let t1 = load_task(&state, &tasks[0].id).await;
+            assert_eq!(t1.status, TaskStatus::Failed);
+            assert_eq!(t1.error.as_deref(), Some(spec_chain_service::RESTART_NOTE));
+            assert_eq!(load_task(&state, &tasks[1].id).await.status, TaskStatus::Draft);
+            let stored = |entity: String| {
+                let db = state.db.clone();
+                async move {
+                    db.call(move |conn| task_event_service::get_events_for_entity(conn, &entity))
+                        .await
+                        .unwrap()
+                }
+            };
+            let t1_events = stored(t1.id.clone()).await;
+            assert_eq!(
+                events(&t1_events, SSEEventType::Error, "message"),
+                vec![spec_chain_service::RESTART_NOTE]
+            );
+            // Not processed twice: the spec run reset left the sent spec alone.
+            assert!(stored(id.clone()).await.is_empty());
+            assert_eq!(load_spec(&state, &refining).await.status, SpecStatus::Failed);
+        }
+
+        // ----------------------------------------------------------- legacy
+
+        #[tokio::test]
+        async fn the_legacy_approve_route_is_gone() {
+            let state = migrated_test_state(&unique_data_dir()).await;
+            let id = seed_spec(&state, sendable(1)).await;
+            let router = build_router(state.clone(), None);
+
+            let (status, body) =
+                send(&router, Method::POST, &format!("/api/specs/{id}/approve"), None).await;
+
+            assert!(
+                matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+                "{status}: {body}"
+            );
+            let tasks: i64 = state
+                .db
+                .call(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?))
+                .await
+                .unwrap();
+            assert_eq!(tasks, 0);
+            assert!(load_spec(&state, &id).await.task_id.is_none());
+        }
     }
 }
