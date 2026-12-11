@@ -294,6 +294,21 @@ pub fn next_step(conn: &Connection, spec_id: &str) -> Result<ChainStep, AppError
     Ok(ChainStep::Verify)
 }
 
+/// The commit the spec branch is at once its tasks are done: the last chain
+/// task's commit, else the spec's base commit (`None` only before send). The
+/// verification run must start there, and its completion checks the checkout
+/// is still there, so both read it from here.
+pub fn chain_tip(conn: &Connection, spec_id: &str) -> Result<Option<String>, AppError> {
+    let spec = spec_service::get_spec_by_id(conn, spec_id)?;
+    let tasks = task_service::list_spec_tasks(conn, spec_id)?;
+    Ok(tasks
+        .into_iter()
+        .filter(|t| t.kind == TaskKind::SpecTask)
+        .filter_map(|t| t.commit_sha)
+        .last()
+        .or(spec.base_commit))
+}
+
 /// Retry: a stopped chain (`failed|cancelled`) runs again.
 pub fn claim_chain(conn: &Connection, spec_id: &str) -> Result<(), AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
@@ -994,6 +1009,21 @@ mod tests {
         assert!(matches!(next_step(&conn, &spec.id).unwrap(), ChainStep::Verify));
         create_pr_task(&conn, &spec.id).unwrap();
         assert!(matches!(next_step(&conn, &spec.id).unwrap(), ChainStep::Idle));
+    }
+
+    #[test]
+    fn chain_tip_is_the_last_task_commit_else_the_base() {
+        let conn = migrated_db();
+        let (spec, tasks) = sent_spec(&conn, "repo-1", 2);
+        assert_eq!(chain_tip(&conn, &spec.id).unwrap().as_deref(), Some("base000"));
+        run_and_commit(&conn, &tasks[0], "base000", "sha1");
+        assert_eq!(chain_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha1"));
+        run_and_commit(&conn, &tasks[1], "sha1", "sha2");
+        // The PR card's commits (change requests) are not chain tasks.
+        let card = create_pr_task(&conn, &spec.id).unwrap();
+        conn.execute("UPDATE tasks SET commit_sha = 'card1' WHERE id = ?1", [&card.id]).unwrap();
+        assert_eq!(chain_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha2"));
+        assert!(matches!(chain_tip(&conn, "nope"), Err(AppError::NotFound(_))));
     }
 
     #[test]

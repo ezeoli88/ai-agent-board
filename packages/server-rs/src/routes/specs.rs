@@ -1188,10 +1188,11 @@ async fn restore_status_after_failed_start(state: &AppState, id: &str, previous:
     }
 }
 
-/// The agent a spec run uses: the spec's own agent if it may run specs
-/// read-only, Claude Code when the spec has none. Anything else is a
-/// validation error, never a silent switch to another agent.
-fn spec_agent_type(agent_type: Option<&str>) -> Result<AgentType, AppError> {
+/// The agent a spec run uses (and its implement chain's runs, see
+/// `spec_chain`): the spec's own agent if it may run specs read-only, Claude
+/// Code when the spec has none. Anything else is a validation error, never a
+/// silent switch to another agent.
+pub(crate) fn spec_agent_type(agent_type: Option<&str>) -> Result<AgentType, AppError> {
     ensure_spec_agent(agent_type)?;
     match agent_type {
         Some(agent) => agent.parse::<AgentType>().map_err(AppError::Validation),

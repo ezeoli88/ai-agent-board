@@ -1561,12 +1561,16 @@ mod router_tests {
         }
 
         /// Asserts a refused send changed nothing: no tasks, the spec still
-        /// validated and ready, the checkout still on `main`, no agent.
+        /// validated and ready with no send fields, the checkout still on
+        /// `main`, no agent.
         async fn assert_send_changed_nothing(state: &AppState, repo: &TestRepo, id: &str) {
             assert!(chain_tasks(state, id).await.is_empty());
             let spec = load_spec(state, id).await;
             assert_eq!((spec.stage, spec.status), (SpecStage::Validate, SpecStatus::Ready));
             assert_eq!(spec.branch_name, None);
+            assert_eq!(spec.base_branch, None);
+            assert_eq!(spec.base_commit, None);
+            assert_eq!(spec.pr_task_id, None);
             assert_eq!(current_branch(repo), "main");
             assert!(captured(state).is_empty());
         }
@@ -1744,6 +1748,30 @@ mod router_tests {
             assert_send_changed_nothing(&state, &repo, &id).await;
             // The server never deletes a branch.
             assert_eq!(repo.git(&["branch", "--list", &branch]), branch);
+        }
+
+        #[tokio::test]
+        async fn send_that_cannot_create_its_branch_is_undone() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let id = seed_spec(&state, sendable(2)).await;
+            let branch = spec_chain_service::spec_branch_name(&load_spec(&state, &id).await);
+            // A branch named `spec` exists, so `spec/<slug>` does not, but git
+            // can't create it either (`refs/heads/spec` is a file).
+            repo.git(&["branch", "spec"]);
+            let before = head(&repo);
+
+            let (status, body) = post_send(&state, &id).await;
+
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            // `undo_send` ran: no tasks, the spec back in validate with no
+            // send fields, the checkout untouched and no driver.
+            assert_send_changed_nothing(&state, &repo, &id).await;
+            assert_eq!(head(&repo), before);
+            assert_eq!(repo.git(&["branch", "--list", &branch]), "");
+            assert_eq!(repo.git(&["branch", "--list", "spec"]), "spec");
+            // The undone send can be retried once the name is free.
+            assert!(matches!(spec_chain_service::ensure_can_send(&load_spec(&state, &id).await), Ok(())));
         }
 
         #[tokio::test]
@@ -1934,6 +1962,63 @@ mod router_tests {
                 statuses(&state, &card.id).await.last().map(String::as_str),
                 Some("awaiting_review")
             );
+        }
+
+        #[tokio::test]
+        async fn a_verification_from_a_moved_head_is_recorded_as_blocked() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = sent_chain(&state, &repo, 1).await;
+            routes::spec_chain::advance_chain(&state, &id).await;
+            let sha1 = commit_task(&state, &repo, &tasks[0]).await;
+            // A commit made by hand on the spec branch after the last task.
+            repo.write("hand.txt", "not reviewed by agent-board\n");
+            let by_hand = repo.commit("By hand");
+
+            run_finished(&state, &tasks[0].id).await;
+
+            let all = chain_tasks(&state, &id).await;
+            let card = &all[1];
+            assert_eq!(card.kind, TaskKind::SpecPr);
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            let checks = card.verification.clone().expect("verification recorded");
+            assert_eq!((checks.result.as_str(), checks.tests.as_str()), ("blocked", "n/a"));
+            assert!(checks.notes.starts_with("The spec branch moved outside agent-board"), "{}", checks.notes);
+            assert!(checks.notes.contains(&sha1[..7]) && checks.notes.contains(&by_hand[..7]), "{}", checks.notes);
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Ready);
+            // No verification run started, and the hand commit stays.
+            assert_eq!(captured(&state).len(), 1);
+            assert_eq!(head(&repo), by_hand);
+            assert_eq!(errors(&state, &card.id).await, vec![checks.notes.clone()]);
+        }
+
+        #[tokio::test]
+        async fn listener_fails_a_spec_task_left_coding_without_an_agent() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = sent_chain(&state, &repo, 2).await;
+            routes::spec_chain::advance_chain(&state, &id).await;
+            let t1 = tasks[0].id.clone();
+
+            // While its agent still runs, a coding task is left alone.
+            run_finished(&state, &t1).await;
+            assert_eq!(load_task(&state, &t1).await.status, TaskStatus::Coding);
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Generating);
+
+            // The run ended but its outcome was never recorded.
+            state.agent_service.untrack_for_test(&t1).await;
+            run_finished(&state, &t1).await;
+
+            let task = load_task(&state, &t1).await;
+            assert_eq!(task.status, TaskStatus::Failed);
+            let error = task.error.clone().unwrap_or_default();
+            assert!(error.contains("could not be recorded"), "{error}");
+            let spec = load_spec(&state, &id).await;
+            assert_eq!((spec.stage, spec.status), (SpecStage::Sent, SpecStatus::Failed));
+            assert_eq!(load_task(&state, &tasks[1].id).await.status, TaskStatus::Draft);
+            assert_eq!(captured(&state).len(), 1);
+            assert_eq!(errors(&state, &t1).await, vec![error]);
+            assert_eq!(statuses(&state, &t1).await.last().map(String::as_str), Some("failed"));
         }
 
         // ---------------------------------------------------------- startup

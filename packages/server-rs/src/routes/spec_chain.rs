@@ -27,12 +27,12 @@ use crate::agent::sdd_prompts::{
     build_implement_prompt, build_verification_prompt, DoneTask, ImplementPromptInput,
     VerificationPromptInput,
 };
-use crate::agent::types::AgentType;
 use crate::agent::{AgentEntityContext, CLIRunnerOptions};
 use crate::error::AppError;
 use crate::models::sdd::SpecStage;
-use crate::models::spec::{Spec, SpecStatus, SPEC_AGENT_TYPES};
+use crate::models::spec::{Spec, SpecStatus};
 use crate::models::task::{SpecPrVerification, Task, TaskKind, TaskStatus};
+use crate::routes::specs::spec_agent_type;
 use crate::services::agent_service::RunnerOptions;
 use crate::services::spec_chain_service::{self, ChainStep, SendPlan};
 use crate::services::{checkout_git, repo_service, spec_service, task_service};
@@ -104,11 +104,7 @@ pub(crate) async fn send_spec(
 
     let files = checkout_git::dirty_files(&repo).await?;
     if !files.is_empty() {
-        return Err(AppError::Precondition {
-            code: checkout_git::DIRTY_TREE,
-            message: "The checkout has uncommitted changes. Commit or stash them first.".to_string(),
-            files,
-        });
+        return Err(checkout_git::dirty_tree_error(files));
     }
     let base_branch = repository.default_branch.clone();
     let base_commit = checkout_git::resolve_base(&repo, &base_branch).await?;
@@ -124,10 +120,10 @@ pub(crate) async fn send_spec(
         base_branch,
         base_commit: base_commit.clone(),
     };
-    let spec_id = id.clone();
+    let (spec_id, sending) = (id.clone(), plan.clone());
     let tasks = state
         .db
-        .call(move |conn| spec_chain_service::begin_send(conn, &spec_id, &plan))
+        .call(move |conn| spec_chain_service::begin_send(conn, &spec_id, &sending))
         .await?;
 
     if let Err(e) = checkout_git::create_branch(&repo, &branch_name, &base_commit).await {
@@ -142,21 +138,33 @@ pub(crate) async fn send_spec(
         return Err(e);
     }
 
+    // Sent: the chain holds the checkout, so from here nothing may fail (the
+    // client would see an error for a running chain) and the driver must run.
     let spec_id = id.clone();
-    let spec = state
+    let reloaded = state
         .db
         .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
-        .await?;
+        .await;
 
     state.data_emitter.emit_change("spec", "updated", Some(&id));
     for task in &tasks {
         state.data_emitter.emit_change("task", "created", Some(&task.id));
     }
+    let (driver, spec_id) = (state.clone(), id.clone());
+    tokio::spawn(async move { advance_chain(&driver, &spec_id).await });
 
-    let driver = state.clone();
-    tokio::spawn(async move { advance_chain(&driver, &id).await });
-
-    Ok(Json(spec))
+    let sent = reloaded.unwrap_or_else(|e| {
+        warn!(spec_id = %id, error = %e, "Could not reload the sent spec; answering with the fields the send set");
+        Spec {
+            stage: SpecStage::Sent,
+            status: SpecStatus::Generating,
+            branch_name: Some(plan.branch_name),
+            base_branch: Some(plan.base_branch),
+            base_commit: Some(plan.base_commit),
+            ..spec
+        }
+    });
+    Ok(Json(sent))
 }
 
 // ============================================================================
@@ -411,21 +419,16 @@ pub(crate) async fn start_verification(state: &AppState, chain: &Chain) {
 }
 
 /// Starts the verification run on `card`, once the checkout is on the spec
-/// branch at the last task's commit. Returns why it could not start.
+/// branch at the last task's commit (`chain_tip`, which the run's completion
+/// checks too). Returns why it could not start.
 async fn launch_verification(state: &AppState, chain: &Chain, card: &Task) -> Result<(), String> {
     let (repo, branch) = chain.workspace()?;
     let spec_id = chain.spec.id.clone();
-    let tasks = state
+    let tip = state
         .db
-        .call(move |conn| task_service::list_spec_tasks(conn, &spec_id))
+        .call(move |conn| spec_chain_service::chain_tip(conn, &spec_id))
         .await
         .map_err(|e| reason_text(&e))?;
-    let tip = tasks
-        .iter()
-        .filter(|t| t.kind == TaskKind::SpecTask)
-        .filter_map(|t| t.commit_sha.clone())
-        .last()
-        .or_else(|| chain.spec.base_commit.clone());
     checkout_git::ensure_on_branch(repo, branch, tip.as_deref())
         .await
         .map_err(|e| reason_text(&e))?;
@@ -588,9 +591,10 @@ async fn task_changed(state: &AppState, spec_id: &str, task_id: &str, status: &s
     state.data_emitter.emit_change("spec", "updated", Some(spec_id));
 }
 
-/// CLI runner options for a chain run: the spec's agent, model and effort
-/// (stale values dropped with a warning on the task's log), working in the
-/// checkout, not plan-only, with no extra directories.
+/// CLI runner options for a chain run: the spec's agent (the same one its
+/// spec runs use, see `specs::spec_agent_type`), model and effort (stale
+/// values dropped with a warning on the task's log), working in the checkout,
+/// not plan-only, with no extra directories.
 async fn runner_options(
     state: &AppState,
     spec: &Spec,
@@ -598,7 +602,7 @@ async fn runner_options(
     cwd: PathBuf,
     prompt: String,
 ) -> Result<RunnerOptions, AppError> {
-    let agent_type = chain_agent_type(spec.agent_type.as_deref())?;
+    let agent_type = spec_agent_type(spec.agent_type.as_deref())?;
     let (model, effort) = agent_validation::resolve_agent_config_for_run(
         state,
         task_id,
@@ -618,20 +622,6 @@ async fn runner_options(
         plan_only: false,
         read_dirs: vec![],
     }))
-}
-
-/// The agent of a spec's chain runs: the spec's own (one of the CLI agents
-/// specs may use), Claude Code when it has none.
-fn chain_agent_type(agent_type: Option<&str>) -> Result<AgentType, AppError> {
-    let Some(agent) = agent_type else {
-        return Ok(AgentType::ClaudeCode);
-    };
-    if !SPEC_AGENT_TYPES.contains(&agent) {
-        return Err(AppError::Validation(format!(
-            "{agent} can't run spec tasks. Pick Claude Code, Codex, Copilot or Gemini."
-        )));
-    }
-    agent.parse::<AgentType>().map_err(AppError::Validation)
 }
 
 /// The spec text the chain implements (the user's edit, else the agent's
@@ -702,13 +692,5 @@ mod tests {
             reason_text(&AppError::Internal(anyhow::anyhow!("Commit failed: hook"))),
             "Commit failed: hook"
         );
-    }
-
-    #[test]
-    fn chain_agent_type_takes_the_specs_cli_agent() {
-        assert_eq!(chain_agent_type(None).unwrap(), AgentType::ClaudeCode);
-        assert_eq!(chain_agent_type(Some("codex")).unwrap(), AgentType::Codex);
-        assert!(matches!(chain_agent_type(Some("minimax")), Err(AppError::Validation(_))));
-        assert!(matches!(chain_agent_type(Some("nope")), Err(AppError::Validation(_))));
     }
 }

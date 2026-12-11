@@ -327,6 +327,13 @@ impl AgentService {
         );
     }
 
+    /// Test-only: forgets the agent tracked for `entity_id`, as a run's end
+    /// does, without any completion handling.
+    #[cfg(test)]
+    pub(crate) async fn untrack_for_test(&self, entity_id: &str) {
+        self.active_agents.write().await.remove(entity_id);
+    }
+
     /// Test-only: from now on `start_agent` spawns nothing. After its usual
     /// "already running" check it records the start (see
     /// [`Self::captured_starts`]) and tracks the entity as running, like
@@ -640,13 +647,8 @@ fn chain_context(conn: &rusqlite::Connection, task: &Task) -> Result<ChainContex
         .and_then(repo_service::get_repo_local_path)
         .ok_or(NO_CHECKOUT)?;
     let checks_from = if task.kind == TaskKind::SpecPr && task.verification.is_none() {
-        let tasks = task_service::list_spec_tasks(conn, spec_id).map_err(|e| e.to_string())?;
-        tasks
-            .into_iter()
-            .filter(|t| t.kind == TaskKind::SpecTask)
-            .filter_map(|t| t.commit_sha)
-            .last()
-            .or_else(|| Some(spec_base.clone()))
+        // The same commit the verification run was started from.
+        spec_chain_service::chain_tip(conn, spec_id).map_err(|e| e.to_string())?
     } else {
         None
     };

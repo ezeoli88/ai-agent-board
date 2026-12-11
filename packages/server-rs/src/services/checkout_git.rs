@@ -459,14 +459,18 @@ pub(crate) async fn ensure_clean_on_branch(
     ensure_on_branch(repo, branch, expected_head).await?;
     let files = dirty_files(repo).await?;
     if !files.is_empty() {
-        return Err(AppError::Precondition {
-            code: DIRTY_TREE,
-            message: "The checkout has uncommitted changes. Commit or stash them first."
-                .to_string(),
-            files,
-        });
+        return Err(dirty_tree_error(files));
     }
     Ok(())
+}
+
+/// The `DIRTY_TREE` refusal, naming the uncommitted `files`.
+pub(crate) fn dirty_tree_error(files: Vec<String>) -> AppError {
+    AppError::Precondition {
+        code: DIRTY_TREE,
+        message: "The checkout has uncommitted changes. Commit or stash them first.".to_string(),
+        files,
+    }
 }
 
 /// [`ensure_clean_on_branch`] without the clean-tree check (Retry that keeps
