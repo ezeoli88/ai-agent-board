@@ -1,0 +1,22 @@
+import { describe, it, expect } from 'vitest'
+import { screen, within } from '@testing-library/react'
+import { renderWithProviders } from '@/test/test-utils'
+import { createMockSpec } from '@/test/fixtures'
+import { SpecStepper } from '../spec-stepper'
+
+describe('SpecStepper', () => {
+  it('marks the running refine step as current and later steps as pending', () => {
+    renderWithProviders(<SpecStepper spec={createMockSpec({ stage: 'refine', status: 'generating' })} />)
+    const items = within(screen.getByRole('list')).getAllByRole('listitem')
+    expect(items).toHaveLength(4)
+    expect(screen.getByText('Refine').closest('li')).toHaveAttribute('aria-current', 'step')
+    expect(screen.getByText('Generate').closest('li')).not.toHaveAttribute('aria-current')
+    expect(screen.getByText('Generate').closest('li')).toHaveTextContent(/pending/i)
+  })
+
+  it('marks earlier steps as done', () => {
+    renderWithProviders(<SpecStepper spec={createMockSpec({ stage: 'validate', status: 'ready' })} />)
+    expect(screen.getByText('Refine').closest('li')).toHaveTextContent(/done/i)
+    expect(screen.getByText('Validate').closest('li')).toHaveAttribute('aria-current', 'step')
+  })
+})
