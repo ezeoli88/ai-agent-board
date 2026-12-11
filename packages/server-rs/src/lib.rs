@@ -965,4 +965,148 @@ mod router_tests {
         assert_eq!(load_spec(&state, &validated).await.status, SpecStatus::Ready);
         assert_eq!(load_spec(&state, &refining).await.status, SpecStatus::Draft);
     }
+
+    // ------------------------------------------------------------------------
+    // Spec log stream replay for a failed or cancelled spec
+    // ------------------------------------------------------------------------
+
+    use crate::services::task_event_service::{self, PersistEvent};
+    use crate::utils::SSEEvent;
+
+    /// A fresh data dir path per test (nothing is written to it).
+    fn unique_data_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("agent-board-spec-log-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn status_event(status: &str) -> SSEEvent {
+        SSEEvent { event_type: SSEEventType::Status, data: json!({ "status": status }) }
+    }
+
+    fn error_event(message: &str) -> SSEEvent {
+        SSEEvent { event_type: SSEEventType::Error, data: json!({ "message": message }) }
+    }
+
+    fn log_event(message: &str) -> SSEEvent {
+        SSEEvent {
+            event_type: SSEEventType::Log,
+            data: json!({ "timestamp": "t", "level": "info", "message": message }),
+        }
+    }
+
+    /// Stores `events` as `event_logs` rows only, as a restarted server finds
+    /// them (its in-memory history is empty).
+    async fn persist_events(state: &AppState, spec_id: &str, events: Vec<SSEEvent>) {
+        let rows: Vec<PersistEvent> = events
+            .into_iter()
+            .map(|event| PersistEvent {
+                entity_id: spec_id.to_string(),
+                entity_type: "spec".into(),
+                event,
+                timestamp: "2026-12-11T00:00:00Z".into(),
+            })
+            .collect();
+        state
+            .db
+            .call(move |conn| task_event_service::insert_events(conn, &rows))
+            .await
+            .unwrap();
+    }
+
+    /// The `(event, data)` pairs of a finished SSE body.
+    fn sse_events(body: &str) -> Vec<(String, serde_json::Value)> {
+        body.split("\n\n")
+            .filter_map(|block| {
+                let field = |name: &str| {
+                    block
+                        .lines()
+                        .find_map(|l| l.strip_prefix(name).map(|v| v.trim_start().to_string()))
+                };
+                let event = field("event:")?;
+                let data = serde_json::from_str(&field("data:")?).unwrap_or(serde_json::Value::Null);
+                Some((event, data))
+            })
+            .collect()
+    }
+
+    /// The `message` of every `kind` event the log stream of `id` sends.
+    async fn replayed_messages(state: &AppState, id: &str, kind: &str) -> Vec<String> {
+        let router = build_router(state.clone(), None);
+        // A terminal spec's stream ends after the replay.
+        let (status, body) = fetch(&router, &format!("/api/specs/{id}/logs")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        sse_events(&body)
+            .into_iter()
+            .filter(|(event, _)| event == kind)
+            .map(|(_, data)| data["message"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    async fn replayed_errors(state: &AppState, id: &str) -> Vec<String> {
+        replayed_messages(state, id, "error").await
+    }
+
+    #[tokio::test]
+    async fn log_stream_replays_the_failure_reason_of_the_last_run() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Failed)).await;
+        for event in [
+            status_event("generating"),
+            error_event("OLDER RUN ERROR"),
+            status_event("failed"),
+            status_event("generating"),
+            log_event("Reading the repository"),
+            error_event("Validate output was invalid: missing VALIDATION block"),
+            status_event("failed"),
+        ] {
+            state.sse_emitter.store_event_no_persist(&id, event).await;
+        }
+
+        assert_eq!(
+            replayed_errors(&state, &id).await,
+            vec!["Validate output was invalid: missing VALIDATION block"]
+        );
+    }
+
+    #[tokio::test]
+    async fn log_stream_says_the_run_failed_when_it_stored_no_error() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Failed)).await;
+        // After a restart: only the stored rows, whose last run has no error
+        // (an earlier run's error must not be reused).
+        persist_events(
+            &state,
+            &id,
+            vec![
+                status_event("generating"),
+                error_event("OLDER RUN ERROR"),
+                status_event("failed"),
+                status_event("generating"),
+                log_event("Reading the repository"),
+                status_event("failed"),
+            ],
+        )
+        .await;
+
+        assert_eq!(replayed_errors(&state, &id).await, vec!["Agent run failed"]);
+        // The stored rows were read (a log line is replayed from them).
+        assert_eq!(
+            replayed_messages(&state, &id, "log").await,
+            vec!["Reading the repository"]
+        );
+    }
+
+    #[tokio::test]
+    async fn log_stream_says_the_run_was_canceled_when_it_stored_no_error() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        let id = seed_spec(
+            &state,
+            UpdateSpecInput {
+                stage: Some(SpecStage::Generate),
+                ..validate_stage(SpecStatus::Cancelled)
+            },
+        )
+        .await;
+
+        assert_eq!(replayed_errors(&state, &id).await, vec!["Agent run canceled by user"]);
+    }
 }

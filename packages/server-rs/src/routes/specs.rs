@@ -766,7 +766,9 @@ async fn approve_spec(
 /// Follows the same pattern as task_logs_stream in tasks.rs:
 /// 1. Replays historical events (logs, chat messages, tool activity)
 /// 2. Sends current spec status
-/// 3. If terminal, sends terminal event; otherwise streams live events
+/// 3. If terminal, sends terminal event (for a failed or cancelled spec, the
+///    last run's own error: see [`terminal_error_message`]); otherwise streams
+///    live events
 async fn spec_logs_stream(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -809,6 +811,12 @@ async fn spec_logs_stream(
         .ok();
 
     let current_status = spec_opt.as_ref().map(|s| s.status.as_str().to_string());
+
+    // Read before the history is filtered: the replay drops stored errors.
+    let failure_message = spec_opt
+        .as_ref()
+        .filter(|s| matches!(s.status, SpecStatus::Failed | SpecStatus::Cancelled))
+        .map(|s| terminal_error_message(&history, &s.status));
 
     // 3. Subscribe to new events
     let rx = state.sse_emitter.subscribe(&id).await;
@@ -855,13 +863,8 @@ async fn spec_logs_stream(
                     replay_events.push(Ok(Event::default().event("complete").data(data)));
                 }
                 Some("failed") | Some("cancelled") => {
-                    let msg = if spec.status == SpecStatus::Cancelled {
-                        "Spec refinement was canceled"
-                    } else {
-                        "Spec refinement failed"
-                    };
-                    let data =
-                        serde_json::to_string(&json!({ "message": msg })).unwrap_or_default();
+                    let data = serde_json::to_string(&json!({ "message": failure_message }))
+                        .unwrap_or_default();
                     replay_events.push(Ok(Event::default().event("error").data(data)));
                 }
                 _ => {}
@@ -1071,6 +1074,32 @@ fn ready_complete_message(stage: &SpecStage) -> &'static str {
         SpecStage::Generate | SpecStage::Validate => "Run finished",
         _ => "Spec approved and task created",
     }
+}
+
+/// Text of the `error` event the log stream ends with for a `failed` or
+/// `cancelled` spec: the message of the last `error` stored after the last
+/// `status: generating` (the latest run's start), so an earlier run's error
+/// is never reused. Without one, stage-neutral text for the status.
+fn terminal_error_message(history: &[SSEEvent], status: &SpecStatus) -> String {
+    let latest_run_start = history.iter().rposition(|e| {
+        e.event_type == SSEEventType::Status && e.data["status"] == "generating"
+    });
+    latest_run_start
+        .and_then(|start| {
+            history[start + 1..]
+                .iter()
+                .rev()
+                .find(|e| e.event_type == SSEEventType::Error)
+                .and_then(|e| e.data["message"].as_str())
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            match status {
+                SpecStatus::Cancelled => "Agent run canceled by user",
+                _ => "Agent run failed",
+            }
+            .to_string()
+        })
 }
 
 /// A spec's attachments as one refine turn receives them.
@@ -1373,6 +1402,28 @@ mod tests {
         assert_eq!(ready_complete_message(&SpecStage::Generate), "Run finished");
         assert_eq!(ready_complete_message(&SpecStage::Validate), "Run finished");
         assert_eq!(ready_complete_message(&SpecStage::Sent), "Spec approved and task created");
+    }
+
+    #[test]
+    fn terminal_error_message_takes_only_the_latest_runs_error() {
+        let status = |s: &str| SSEEvent { event_type: SSEEventType::Status, data: json!({ "status": s }) };
+        let error = |m: &str| SSEEvent { event_type: SSEEventType::Error, data: json!({ "message": m }) };
+
+        // The last error after the latest start wins.
+        let history = [status("generating"), error("FIRST"), error("LAST"), status("failed")];
+        assert_eq!(terminal_error_message(&history, &SpecStatus::Failed), "LAST");
+
+        // Errors before the latest start belong to an earlier run.
+        let history = [error("OLD"), status("generating"), status("cancelled")];
+        assert_eq!(
+            terminal_error_message(&history, &SpecStatus::Cancelled),
+            "Agent run canceled by user"
+        );
+
+        // No stored run start: no error can be tied to the latest run.
+        let history = [error("UNTIED"), status("failed")];
+        assert_eq!(terminal_error_message(&history, &SpecStatus::Failed), "Agent run failed");
+        assert_eq!(terminal_error_message(&[], &SpecStatus::Failed), "Agent run failed");
     }
 
     fn attachment(filename: &str, path: &str) -> SpecAttachment {
