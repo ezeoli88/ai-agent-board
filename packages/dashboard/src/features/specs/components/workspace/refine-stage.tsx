@@ -8,7 +8,8 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { Markdown } from '@/components/shared/markdown'
 import { cn } from '@/lib/utils'
 import { useRefineSpec } from '../../hooks/use-spec-actions'
-import { useSpecSSE, type SpecLogEntry } from '../../hooks/use-spec-sse'
+import { useSpecSSE } from '../../hooks/use-spec-sse'
+import { lastErrorMessage } from '../../lib/run-log'
 import { getListHint, isNotStarted } from '../../lib/stage'
 import { AttachmentsSection } from './attachments-section'
 import { BriefChecklist } from './brief-checklist'
@@ -62,18 +63,6 @@ export function RefineStage({ spec }: RefineStageProps) {
       </aside>
     </div>
   )
-}
-
-/**
- * The newest error the spec's stream reported (a failed run's reason), if
- * any. The server does not store it on the spec, so after a reload only its
- * generic replay message is known.
- */
-function lastErrorMessage(logs: SpecLogEntry[]): string | undefined {
-  for (let i = logs.length - 1; i >= 0; i--) {
-    if (logs[i].level === 'error') return logs[i].message
-  }
-  return undefined
 }
 
 /**
