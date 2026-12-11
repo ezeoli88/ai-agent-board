@@ -166,3 +166,17 @@ mod tests {
         assert_eq!(state.categories.done_criteria, CategoryState::Missing);
     }
 }
+
+/// A file attached to a spec (stored outside the repo, under the data dir).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecAttachment {
+    pub id: String,
+    pub spec_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub created_at: String,
+    /// Absolute path on disk. Never sent to clients; server code reads it.
+    #[serde(skip_serializing)]
+    pub stored_path: String,
+}

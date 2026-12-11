@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -29,7 +29,7 @@ use crate::agent::{APIRunnerOptions, CLIRunnerOptions, AgentEntityContext};
 use crate::error::AppError;
 use crate::models::spec::{CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
 use crate::services::agent_service::RunnerOptions;
-use crate::services::{repo_service, spec_service, task_service};
+use crate::services::{repo_service, spec_attachment_service, spec_service, task_service};
 use crate::utils::agent_validation;
 use crate::utils::{SSEEvent, SSEEventType};
 use crate::AppState;
@@ -73,6 +73,121 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/cancel", post(cancel_spec))
         .route("/{id}/approve", post(approve_spec))
         .route("/{id}/logs", get(spec_logs_stream))
+        // Attachments (uploads need more than axum's 2 MB default body limit)
+        .route(
+            "/{id}/attachments",
+            post(upload_attachments).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        )
+        .route("/{id}/attachments", get(list_attachments))
+        .route(
+            "/{id}/attachments/{attachment_id}",
+            delete(delete_attachment),
+        )
+}
+
+// ============================================================================
+// Attachment handlers
+// ============================================================================
+
+/// POST /api/specs/:id/attachments - Upload one or more files (field `file`).
+///
+/// Every file is validated before anything is written; if one is rejected
+/// no file of the request is stored.
+async fn upload_attachments(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    mut multipart: Multipart,
+) -> Result<impl IntoResponse, AppError> {
+    info!(id = %id, "POST /specs/:id/attachments");
+
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::Validation(format!("Invalid multipart body: {e}")))?
+    {
+        if field.name() != Some("file") {
+            continue;
+        }
+        let filename = field.file_name().unwrap_or("").to_string();
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|e| AppError::Validation(format!("Could not read upload: {e}")))?;
+        spec_attachment_service::validate_attachment(&filename, bytes.len())?;
+        files.push((filename, bytes.to_vec()));
+    }
+    if files.is_empty() {
+        return Err(AppError::Validation(
+            "No files received (multipart field 'file')".into(),
+        ));
+    }
+
+    let base_dir = state.config.spec_attachments_dir.clone();
+    let spec_id = id.clone();
+    let saved = state
+        .db
+        .call(move |conn| {
+            let mut saved = Vec::new();
+            for (filename, bytes) in &files {
+                match spec_attachment_service::save_attachment(
+                    conn, &base_dir, &spec_id, filename, bytes,
+                ) {
+                    Ok(a) => saved.push(a),
+                    Err(e) => {
+                        // Roll back this request's earlier files.
+                        for a in &saved {
+                            let _ = spec_attachment_service::delete_attachment(
+                                conn, &spec_id, &a.id,
+                            );
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(saved)
+        })
+        .await?;
+
+    state
+        .data_emitter
+        .emit_change("spec", "updated", Some(&id));
+
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+/// GET /api/specs/:id/attachments - List a spec's attachments.
+async fn list_attachments(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let attachments = state
+        .db
+        .call(move |conn| spec_attachment_service::list_attachments(conn, &id))
+        .await?;
+    Ok(Json(attachments))
+}
+
+/// DELETE /api/specs/:id/attachments/:attachment_id - Remove an attachment.
+async fn delete_attachment(
+    State(state): State<AppState>,
+    Path((id, attachment_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, AppError> {
+    info!(id = %id, attachment_id = %attachment_id, "DELETE /specs/:id/attachments/:attachment_id");
+
+    let spec_id = id.clone();
+    state
+        .db
+        .call(move |conn| {
+            spec_attachment_service::delete_attachment(conn, &spec_id, &attachment_id)
+        })
+        .await?;
+
+    state
+        .data_emitter
+        .emit_change("spec", "updated", Some(&id));
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ============================================================================
@@ -188,6 +303,13 @@ async fn delete_spec(
         state
             .data_emitter
             .emit_change("task", "updated", Some(task_id));
+    }
+
+    // Remove attachment files (rows are gone via ON DELETE CASCADE)
+    if let Err(e) =
+        spec_attachment_service::remove_spec_dir(&state.config.spec_attachments_dir, &id)
+    {
+        warn!(id = %id, error = %e, "Failed to remove spec attachments directory");
     }
 
     // Clean up SSE history

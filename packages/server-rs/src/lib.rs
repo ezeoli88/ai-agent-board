@@ -486,6 +486,7 @@ mod router_tests {
             database_path: data_dir.join("unused.db"),
             repos_base_dir: data_dir.join("repos"),
             worktrees_dir: data_dir.join("worktrees"),
+            spec_attachments_dir: data_dir.join("spec-attachments"),
             log_level: "error".to_string(),
             auth_enabled: false,
             is_binary_mode: false,
@@ -581,5 +582,30 @@ mod router_tests {
         for path in ["/specs", "/api/does-not-exist"] {
             assert_json_404(path, fetch(&router, path).await);
         }
+    }
+
+    async fn upload(router: &Router, filename: &str) -> StatusCode {
+        let boundary = "XBOUNDARYX";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\nhello\r\n--{boundary}--\r\n"
+        );
+        let request = Request::post("/api/specs/some-id/attachments")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        router.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_rejects_disallowed_types_with_400() {
+        let dir = temp_public_dir();
+        let router = build_router(test_state(&dir), Some(&dir));
+
+        assert_eq!(upload(&router, "run.exe").await, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
