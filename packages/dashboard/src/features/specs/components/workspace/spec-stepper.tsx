@@ -34,7 +34,7 @@ export function SpecStepper({ spec }: SpecStepperProps) {
               step.state === 'pending' && 'text-muted-foreground',
               step.state === 'done' && 'text-foreground',
               isCurrent && 'bg-muted font-medium text-foreground',
-              step.state === 'warning' && 'text-warning',
+              step.state === 'warning' && 'text-amber-600 dark:text-amber-400',
             )}
           >
             <span
@@ -42,7 +42,7 @@ export function SpecStepper({ spec }: SpecStepperProps) {
               className={cn(
                 'flex h-5 w-5 items-center justify-center rounded-full border text-xs',
                 step.state === 'done' && 'border-green-500/50 bg-green-500/10 text-green-600',
-                step.state === 'warning' && 'border-warning/50',
+                step.state === 'warning' && 'border-amber-500/50',
               )}
             >
               {step.state === 'done' ? (

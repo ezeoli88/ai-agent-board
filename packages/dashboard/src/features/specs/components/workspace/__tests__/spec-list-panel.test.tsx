@@ -68,4 +68,12 @@ describe('SpecListPanel', () => {
     renderWithProviders(<SpecListPanel selectedSpecId={null} onSelect={() => {}} />)
     expect(await screen.findByText('From the input')).toBeInTheDocument()
   })
+
+  it('colors the failed segment and hint with defined amber classes', async () => {
+    mockSpecs([createMockSpec({ id: 'f', title: 'Broken', stage: 'refine', status: 'failed', refine_messages: [{ role: 'user', content: 'x', at: 't' }] })])
+    renderWithProviders(<SpecListPanel selectedSpecId={null} onSelect={() => {}} />)
+    const row = await screen.findByRole('button', { name: /Broken/ })
+    expect(within(row).getByText('Agent run failed')).toHaveClass('text-amber-600')
+    expect(row.querySelector('.bg-amber-500')).not.toBeNull()
+  })
 })

@@ -19,4 +19,9 @@ describe('SpecStepper', () => {
     expect(screen.getByText('Refine').closest('li')).toHaveTextContent(/done/i)
     expect(screen.getByText('Validate').closest('li')).toHaveAttribute('aria-current', 'step')
   })
+
+  it('colors a failed step with a defined amber class', () => {
+    renderWithProviders(<SpecStepper spec={createMockSpec({ stage: 'refine', status: 'failed' })} />)
+    expect(screen.getByText('Refine').closest('li')).toHaveClass('text-amber-600')
+  })
 })

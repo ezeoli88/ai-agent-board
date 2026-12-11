@@ -7,7 +7,7 @@ import type { Spec } from '../../types'
 
 const TONE_CLASSES: Record<HintTone, string> = {
   info: 'text-primary',
-  warning: 'text-warning',
+  warning: 'text-amber-600 dark:text-amber-400',
   success: 'text-green-600',
   muted: 'text-muted-foreground',
 }
@@ -16,7 +16,7 @@ const SEGMENT_CLASSES: Record<StepState, string> = {
   done: 'bg-green-500',
   current: 'bg-primary',
   running: 'bg-primary animate-pulse motion-reduce:animate-none',
-  warning: 'bg-warning',
+  warning: 'bg-amber-500',
   pending: 'bg-muted',
 }
 
