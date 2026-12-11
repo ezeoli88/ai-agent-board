@@ -25,6 +25,18 @@ async function useNodeFormData() {
   vi.stubGlobal('FormData', Object.getPrototypeOf(parsed).constructor)
 }
 
+/** Registers a POST handler that records whether an upload reached the network. */
+function trackPosts() {
+  const state = { called: false }
+  server.use(
+    http.post('*/api/specs/:id/attachments', () => {
+      state.called = true
+      return HttpResponse.json([], { status: 201 })
+    }),
+  )
+  return state
+}
+
 describe('AttachmentsSection', () => {
   beforeEach(() => {
     vi.mocked(toast.error).mockClear()
@@ -39,6 +51,7 @@ describe('AttachmentsSection', () => {
   })
 
   it('rejects an oversized file with a toast and sends no request', async () => {
+    const posts = trackPosts()
     const user = userEvent.setup({ applyAccept: false })
     renderWithProviders(<AttachmentsSection specId="s1" />)
     await screen.findByText('notes.md')
@@ -47,17 +60,23 @@ describe('AttachmentsSection', () => {
     Object.defineProperty(big, 'size', { value: 11 * 1024 * 1024 })
     await user.upload(screen.getByLabelText(/add files/i), big)
 
-    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('big.png'))
-    // MSW onUnhandledRequest: 'error' would fail on an unexpected POST
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('big.png: larger than 10 MB'))
+    await new Promise((r) => setTimeout(r, 50))
+    expect(posts.called).toBe(false)
   })
 
   it('rejects a file with a disallowed extension', async () => {
+    const posts = trackPosts()
     const user = userEvent.setup({ applyAccept: false })
     renderWithProviders(<AttachmentsSection specId="s1" />)
     await screen.findByText('notes.md')
 
     await user.upload(screen.getByLabelText(/add files/i), new File(['x'], 'run.exe'))
-    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('run.exe'))
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('run.exe: file type not allowed'))
+    await new Promise((r) => setTimeout(r, 50))
+    expect(posts.called).toBe(false)
   })
 
   it('uploads an allowed file as multipart', async () => {
