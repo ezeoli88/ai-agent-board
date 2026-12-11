@@ -6,20 +6,28 @@ import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Markdown } from '@/components/shared/markdown'
 import { useConfirmBrief, useReopenBrief } from '../../hooks/use-spec-actions'
+import { isBriefReady } from '../../lib/stage'
 import type { Spec } from '../../types'
 
 interface BriefReviewProps {
   spec: Spec
 }
 
-/** The brief the agent proposed: preview, optional edit, and confirmation. */
+/**
+ * The brief the agent proposed: preview, optional edit, and confirmation.
+ * Shown only once the brief can be confirmed (see `isBriefReady`).
+ */
 export function BriefReview({ spec }: BriefReviewProps) {
+  if (!isBriefReady(spec)) return null
+  // Keyed on the brief: a new proposal from the agent discards an open edit.
+  return <BriefEditor key={spec.brief ?? ''} spec={spec} />
+}
+
+function BriefEditor({ spec }: BriefReviewProps) {
   const [isEditing, setIsEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const confirm = useConfirmBrief()
   const reopen = useReopenBrief()
-
-  if (!spec.brief || spec.stage !== 'refine') return null
 
   const isConfirmed = !!spec.brief_confirmed_at
   const isBusy = spec.status === 'generating' || confirm.isPending || reopen.isPending
@@ -85,7 +93,7 @@ export function BriefReview({ spec }: BriefReviewProps) {
         />
       ) : (
         <div className="prose prose-sm dark:prose-invert max-w-none">
-          <Markdown content={spec.brief} />
+          <Markdown content={spec.brief ?? ''} />
         </div>
       )}
     </section>

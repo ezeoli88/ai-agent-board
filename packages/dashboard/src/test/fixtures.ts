@@ -1,5 +1,5 @@
 import type { Task, TaskStatus } from '@/features/tasks/types'
-import type { Spec } from '@/features/specs/types'
+import type { BriefCategory, BriefState, CategoryState, Spec } from '@/features/specs/types'
 
 let taskCounter = 0
 
@@ -57,6 +57,27 @@ export function createMockSpec(overrides: Partial<Spec> = {}): Spec {
     created_at: '2026-12-11T09:00:00Z',
     updated_at: '2026-12-11T09:00:00Z',
     ...overrides,
+  }
+}
+
+/**
+ * A brief state with every category `clear` and no security findings.
+ * Override single categories via `categories`.
+ */
+export function createBriefState(
+  categories: Partial<Record<BriefCategory, CategoryState>> = {},
+): BriefState {
+  return {
+    categories: {
+      problem: 'clear',
+      user: 'clear',
+      done_criteria: 'clear',
+      out_of_scope: 'clear',
+      constraints: 'clear',
+      ui_flow: 'clear',
+      ...categories,
+    },
+    security_findings: [],
   }
 }
 

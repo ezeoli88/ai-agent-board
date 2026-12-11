@@ -1,4 +1,4 @@
-import type { Spec } from '../types'
+import { BRIEF_CATEGORIES, type Spec } from '../types'
 
 export type StepKey = 'refine' | 'generate' | 'validate' | 'send'
 export type StepState = 'done' | 'current' | 'running' | 'warning' | 'pending'
@@ -54,6 +54,16 @@ export function isNotStarted(spec: Spec): boolean {
   return spec.status === 'ready' && spec.refine_messages.length === 0 && !spec.brief
 }
 
+/**
+ * True when the agent's brief can be confirmed: stage `refine`, a non-blank
+ * brief and all six categories `clear`. The server refuses anything else.
+ */
+export function isBriefReady(spec: Spec): boolean {
+  if (spec.stage !== 'refine' || !spec.brief?.trim()) return false
+  const categories = spec.brief_state?.categories
+  return !!categories && BRIEF_CATEGORIES.every((c) => categories[c] === 'clear')
+}
+
 export function getListHint(spec: Spec): { text: string; tone: HintTone } {
   if (spec.stage === 'sent') return { text: 'Sent to Tasks', tone: 'success' }
   if (spec.stage === 'closed') return { text: 'Done', tone: 'muted' }
@@ -62,7 +72,7 @@ export function getListHint(spec: Spec): { text: string; tone: HintTone } {
   if (spec.stage === 'refine') {
     if (spec.status === 'cancelled') return { text: 'Stopped', tone: 'muted' }
     if (spec.status === 'generating') return { text: 'Agent is thinking…', tone: 'info' }
-    if (spec.brief && !spec.brief_confirmed_at) return { text: 'Brief ready to confirm', tone: 'warning' }
+    if (isBriefReady(spec)) return { text: 'Brief ready to confirm', tone: 'warning' }
     return { text: 'Asking you something', tone: 'warning' }
   }
   // Fase 1: generate/validate aún no tienen UI propia
