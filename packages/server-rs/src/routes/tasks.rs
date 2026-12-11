@@ -2186,6 +2186,7 @@ pub async fn start_agent_for_task(
             cwd,
             env,
             plan_only: false,
+            read_dirs: vec![],
         })
     };
 
@@ -2269,6 +2270,7 @@ pub async fn resume_agent_for_task(
             cwd,
             env,
             plan_only: false,
+            read_dirs: vec![],
         })
     };
 

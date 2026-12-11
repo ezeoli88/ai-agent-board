@@ -1,6 +1,23 @@
 use serde::{Deserialize, Serialize};
 
+use crate::error::AppError;
 use crate::models::sdd::{BriefState, RefineMessage, SpecStage};
+
+/// Agents that may run spec stages: the CLIs that can be made read-only by
+/// their own flags (see `agent::cli_runner::build_cli_command`). MiniMax has
+/// no read-only mode, so it is left out.
+pub const SPEC_AGENT_TYPES: [&str; 4] = ["claude-code", "codex", "copilot", "gemini"];
+
+/// Checks that a spec's agent can run spec stages read-only. `None` is fine:
+/// a spec with no agent runs with Claude Code.
+pub fn ensure_spec_agent(agent_type: Option<&str>) -> Result<(), AppError> {
+    match agent_type {
+        Some(agent) if !SPEC_AGENT_TYPES.contains(&agent) => Err(AppError::Validation(format!(
+            "{agent} can't run specs read-only. Pick Claude Code, Codex, Copilot or Gemini."
+        ))),
+        _ => Ok(()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpecStatus {
@@ -116,4 +133,30 @@ pub struct UpdateSpecInput {
     pub brief_state: Option<Option<BriefState>>,
     pub brief_confirmed_at: Option<Option<String>>,
     pub refine_messages: Option<Vec<RefineMessage>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_spec_agent_rejects_agents_that_cannot_run_read_only() {
+        for agent in ["minimax", "openrouter"] {
+            match ensure_spec_agent(Some(agent)) {
+                Err(AppError::Validation(msg)) => assert_eq!(
+                    msg,
+                    format!("{agent} can't run specs read-only. Pick Claude Code, Codex, Copilot or Gemini.")
+                ),
+                other => panic!("{agent}: expected a validation error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_spec_agent_accepts_the_allowlist_and_no_agent() {
+        assert!(ensure_spec_agent(None).is_ok());
+        for agent in SPEC_AGENT_TYPES {
+            assert!(ensure_spec_agent(Some(agent)).is_ok(), "{agent}");
+        }
+    }
 }

@@ -25,9 +25,9 @@ use tracing::{info, warn};
 
 use crate::agent::cli_prompts;
 use crate::agent::types::AgentType;
-use crate::agent::{APIRunnerOptions, CLIRunnerOptions, AgentEntityContext};
+use crate::agent::{CLIRunnerOptions, AgentEntityContext};
 use crate::error::AppError;
-use crate::models::spec::{CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
+use crate::models::spec::{ensure_spec_agent, CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
 use crate::services::agent_service::RunnerOptions;
 use crate::services::{repo_service, spec_attachment_service, spec_service, task_service};
 use crate::utils::agent_validation;
@@ -204,6 +204,7 @@ async fn create_spec(
         "POST /specs"
     );
 
+    ensure_spec_agent(input.agent_type.as_deref())?;
     agent_validation::validate_agent_config(
         input.agent_model.as_deref(),
         input.agent_effort.as_deref(),
@@ -259,6 +260,10 @@ async fn update_spec(
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "PATCH /specs/:id");
 
+    // `Some(None)` resets the agent to the default (Claude Code), which is fine.
+    if let Some(agent_type) = &input.agent_type {
+        ensure_spec_agent(agent_type.as_deref())?;
+    }
     agent_validation::validate_agent_config(
         input.agent_model.as_ref().and_then(|m| m.as_deref()),
         input.agent_effort.as_ref().and_then(|e| e.as_deref()),
@@ -363,12 +368,8 @@ async fn refine_spec(
         )));
     }
 
-    // Parse agent type
-    let agent_type = spec
-        .agent_type
-        .as_deref()
-        .and_then(|s| s.parse::<AgentType>().ok())
-        .unwrap_or(AgentType::ClaudeCode);
+    // Only agents that run read-only may refine (before the status change).
+    let agent_type = spec_agent_type(spec.agent_type.as_deref())?;
 
     // Validate (hard error) and drop stale model/effort values the detected
     // agent no longer offers (with a warning in the spec log). Done before the
@@ -412,43 +413,19 @@ async fn refine_spec(
 
     let prompt = refine_prompt(&spec, repo_context.as_deref(), &cwd_str);
 
-    // Build runner options
-    let runner_options = if agent_type.is_api_based() {
-        // Fetch API key from secrets
-        let api_key = state
-            .db
-            .call(|conn| {
-                crate::services::secrets_service::get_secret(conn, "ai_api_key", Some("minimax"))
-            })
-            .await?
-            .ok_or_else(|| {
-                AppError::Validation(
-                    "MiniMax API key not configured. Go to Settings > Connections to add it."
-                        .into(),
-                )
-            })?;
-
-        RunnerOptions::API(APIRunnerOptions {
-            entity_id: id.clone(),
-            agent_type,
-            prompt,
-            model,
-            effort,
-            cwd: workspace_path.clone(),
-            api_key,
-        })
-    } else {
-        RunnerOptions::CLI(CLIRunnerOptions {
-            entity_id: id.clone(),
-            agent_type,
-            prompt,
-            model,
-            effort,
-            cwd: workspace_path.clone(),
-            env: std::collections::HashMap::new(),
-            plan_only: true, // Spec agent is read-only
-        })
-    };
+    // Build runner options. Spec agents are always CLIs (see
+    // `ensure_spec_agent`), run read-only.
+    let runner_options = RunnerOptions::CLI(CLIRunnerOptions {
+        entity_id: id.clone(),
+        agent_type,
+        prompt,
+        model,
+        effort,
+        cwd: workspace_path.clone(),
+        env: std::collections::HashMap::new(),
+        plan_only: true, // Spec agent is read-only
+        read_dirs: vec![],
+    });
 
     // Everything that can fail has been resolved: mark the spec generating.
     let previous_status = spec.status.clone();
@@ -530,12 +507,8 @@ async fn send_feedback(
         )));
     }
 
-    // Parse agent type
-    let agent_type = spec
-        .agent_type
-        .as_deref()
-        .and_then(|s| s.parse::<AgentType>().ok())
-        .unwrap_or(AgentType::ClaudeCode);
+    // Only agents that run read-only may resume a spec.
+    let agent_type = spec_agent_type(spec.agent_type.as_deref())?;
 
     let (model, effort) = agent_validation::resolve_agent_config_for_run(
         &state,
@@ -571,38 +544,17 @@ async fn send_feedback(
 
     let prompt = resume_prompt(&spec, &message, repo_context.as_deref(), &cwd_str);
 
-    let runner_options = if agent_type.is_api_based() {
-        let api_key = state
-            .db
-            .call(|conn| {
-                crate::services::secrets_service::get_secret(conn, "ai_api_key", Some("minimax"))
-            })
-            .await?
-            .ok_or_else(|| {
-                AppError::Validation("MiniMax API key not configured.".into())
-            })?;
-
-        RunnerOptions::API(APIRunnerOptions {
-            entity_id: id.clone(),
-            agent_type,
-            prompt,
-            model,
-            effort,
-            cwd: workspace_path.clone(),
-            api_key,
-        })
-    } else {
-        RunnerOptions::CLI(CLIRunnerOptions {
-            entity_id: id.clone(),
-            agent_type,
-            prompt,
-            model,
-            effort,
-            cwd: workspace_path.clone(),
-            env: std::collections::HashMap::new(),
-            plan_only: true,
-        })
-    };
+    let runner_options = RunnerOptions::CLI(CLIRunnerOptions {
+        entity_id: id.clone(),
+        agent_type,
+        prompt,
+        model,
+        effort,
+        cwd: workspace_path.clone(),
+        env: std::collections::HashMap::new(),
+        plan_only: true,
+        read_dirs: vec![],
+    });
 
     // Everything that can fail has been resolved: store the user message and
     // mark the spec generating.
@@ -974,6 +926,17 @@ async fn restore_status_after_failed_start(state: &AppState, id: &str, previous:
     }
 }
 
+/// The agent a spec run uses: the spec's own agent if it may run specs
+/// read-only, Claude Code when the spec has none. Anything else is a
+/// validation error, never a silent switch to another agent.
+fn spec_agent_type(agent_type: Option<&str>) -> Result<AgentType, AppError> {
+    ensure_spec_agent(agent_type)?;
+    match agent_type {
+        Some(agent) => agent.parse::<AgentType>().map_err(AppError::Validation),
+        None => Ok(AgentType::ClaudeCode),
+    }
+}
+
 /// The prompt for a refine run: improve the current spec, or write the first
 /// one when there is none yet.
 fn refine_prompt(spec: &Spec, repo_context: Option<&str>, cwd: &str) -> String {
@@ -1074,6 +1037,25 @@ mod tests {
         let blank = refine_prompt(&spec(Some("   "), None), None, "/repo");
         assert_eq!(blank, first);
         assert!(!first.contains("Current Spec"));
+    }
+
+    #[test]
+    fn spec_agent_type_defaults_to_claude_code_and_parses_allowed_agents() {
+        assert_eq!(spec_agent_type(None).unwrap(), AgentType::ClaudeCode);
+        assert_eq!(spec_agent_type(Some("codex")).unwrap(), AgentType::Codex);
+        assert_eq!(spec_agent_type(Some("copilot")).unwrap(), AgentType::Copilot);
+        assert_eq!(spec_agent_type(Some("gemini")).unwrap(), AgentType::Gemini);
+    }
+
+    #[test]
+    fn spec_agent_type_rejects_minimax_and_unknown_agents() {
+        // No silent fallback to Claude Code any more.
+        for agent in ["minimax", "openrouter", "bogus", ""] {
+            assert!(
+                matches!(spec_agent_type(Some(agent)), Err(AppError::Validation(_))),
+                "{agent:?}"
+            );
+        }
     }
 
     #[test]

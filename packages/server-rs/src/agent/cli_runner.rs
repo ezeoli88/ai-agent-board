@@ -159,18 +159,25 @@ fn detect_auth_error(agent_type: &str, stderr_lines: &[String]) -> Option<(Strin
 /// Each agent type has its own command-line interface and flags.
 /// `model` and `effort` must already be validated
 /// (see `utils::agent_validation`); `None` means "don't pass the flag".
+///
+/// `plan_only` runs (spec stages) must not change the repository, and each
+/// CLI enforces that through its own flags, not only through the prompt.
+/// `read_dirs` are extra directories such a run may read (e.g. the spec's
+/// attachments); they are ignored when `plan_only` is false, so task runs
+/// build exactly the command they always did.
 pub fn build_cli_command(
     agent_type: &AgentType,
     prompt: &str,
     model: Option<&str>,
     effort: Option<&str>,
     plan_only: bool,
+    read_dirs: &[String],
 ) -> CLICommand {
     match agent_type {
         AgentType::ClaudeCode => {
             // Claude Code: prompt is sent via stdin to avoid Windows command-line issues
             let allowed_tools = if plan_only {
-                "Read,Bash,Grep,Glob"
+                "Read,Grep,Glob"
             } else {
                 "Read,Edit,Bash,Write"
             };
@@ -182,6 +189,19 @@ pub fn build_cli_command(
                 "--allowedTools".to_string(),
                 allowed_tools.to_string(),
             ];
+            if plan_only {
+                // Deny the tools that write or run commands (PowerShell is the
+                // shell tool on Windows). Deny rules win over allow rules and
+                // permission modes from the user's own settings.
+                args.push("--disallowedTools".to_string());
+                args.push("Bash,PowerShell,Edit,Write,NotebookEdit".to_string());
+                // `--add-dir` takes a list: one flag per directory, and the next
+                // flag (never a bare value) ends it.
+                for dir in read_dirs {
+                    args.push("--add-dir".to_string());
+                    args.push(dir.clone());
+                }
+            }
             if let Some(m) = model {
                 args.push("--model".to_string());
                 args.push(m.to_string());
@@ -202,12 +222,15 @@ pub fn build_cli_command(
         }
 
         AgentType::Codex => {
-            // Codex: exec subcommand with danger-full-access sandbox
+            // Codex: exec subcommand; read-only sandbox for plan-only runs,
+            // danger-full-access for task runs. `read_dirs` is not used: codex's
+            // `--add-dir` makes a directory writable, which a read-only run must
+            // not get, and it has no read-only equivalent.
             let mut args = vec![
                 "exec".to_string(),
                 "--json".to_string(),
                 "--sandbox".to_string(),
-                "danger-full-access".to_string(),
+                codex_sandbox_mode(plan_only).to_string(),
             ];
             if let Some(m) = model {
                 args.push("-m".to_string());
@@ -243,7 +266,14 @@ pub fn build_cli_command(
                 "--output-format".to_string(),
                 "stream-json".to_string(),
             ];
-            if !plan_only {
+            if plan_only {
+                // Extra directories a read-only run may read, added to agy's
+                // workspace (edits stay soft-denied, see below).
+                for dir in read_dirs {
+                    args.push("--add-dir".to_string());
+                    args.push(dir.clone());
+                }
+            } else {
                 // Without it, headless agy soft-denies edits and risky commands,
                 // which is what the read-only (plan_only) runs want.
                 args.push("--dangerously-skip-permissions".to_string());
@@ -263,12 +293,29 @@ pub fn build_cli_command(
 
         AgentType::Copilot => {
             // Copilot: prompt via stdin with empty -p flag
-            let mut args = vec![
-                "-p".to_string(),
-                String::new(),
-                "--yolo".to_string(),
-                "--no-ask-user".to_string(),
-            ];
+            let mut args = vec!["-p".to_string(), String::new()];
+            if plan_only {
+                // No --yolo: it also allows every path and URL. Non-interactive
+                // mode needs --allow-all-tools, and deny rules take precedence
+                // over it, so no shell command and no file-writing tool runs.
+                // The built-in GitHub MCP server is off so its tools are not
+                // auto-approved either.
+                args.extend([
+                    "--allow-all-tools".to_string(),
+                    "--deny-tool".to_string(),
+                    "shell".to_string(),
+                    "--deny-tool".to_string(),
+                    "write".to_string(),
+                    "--disable-builtin-mcps".to_string(),
+                ]);
+                for dir in read_dirs {
+                    args.push("--add-dir".to_string());
+                    args.push(dir.clone());
+                }
+            } else {
+                args.push("--yolo".to_string());
+            }
+            args.push("--no-ask-user".to_string());
             if let Some(m) = model {
                 args.push("--model".to_string());
                 args.push(m.to_string());
@@ -291,6 +338,32 @@ pub fn build_cli_command(
         // MiniMax is API-based — it uses APIAgentRunner, not CLI commands.
         AgentType::MiniMax => unreachable!("MiniMax is API-based, not CLI"),
     }
+}
+
+/// Codex sandbox policy: `read-only` for plan-only runs (spec stages),
+/// `danger-full-access` for task runs. Both the direct arguments and the
+/// Windows PowerShell command line use it.
+fn codex_sandbox_mode(plan_only: bool) -> &'static str {
+    if plan_only {
+        "read-only"
+    } else {
+        "danger-full-access"
+    }
+}
+
+/// The PowerShell pipeline that runs Codex on Windows, with the prompt in `$p`.
+/// Values are validated, but `'` is still escaped to `''` so they can never
+/// break out of the PowerShell single-quoted strings.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn codex_windows_inner_cmd(plan_only: bool, model: Option<&str>, effort: Option<&str>) -> String {
+    let sandbox = codex_sandbox_mode(plan_only);
+    let model_arg = model
+        .map(|m| format!("-m '{}' ", m.replace('\'', "''")))
+        .unwrap_or_default();
+    let effort_arg = effort
+        .map(|e| format!("-c 'model_reasoning_effort={}' ", e.replace('\'', "''")))
+        .unwrap_or_default();
+    format!("$p | & codex exec --json --sandbox {sandbox} {model_arg}{effort_arg}-")
 }
 
 /// Kills a process and all its children.
@@ -426,12 +499,19 @@ impl CLIAgentRunner {
             return Err(e);
         }
 
+        let read_dirs: Vec<String> = self
+            .options
+            .read_dirs
+            .iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
         let cli_command = build_cli_command(
             &self.options.agent_type,
             &self.options.prompt,
             self.options.model.as_deref(),
             self.options.effort.as_deref(),
             self.options.plan_only,
+            &read_dirs,
         );
 
         info!(
@@ -480,16 +560,10 @@ impl CLIAgentRunner {
                 let escaped_path = prompt_path.to_string_lossy().replace('\'', "''");
 
                 // Build inner command: pipe prompt via stdin to codex.
-                // Values are validated, but still escape `'` -> `''` so they
-                // can never break out of the PowerShell single-quoted strings.
-                let model_arg = self.options.model.as_ref()
-                    .map(|m| format!("-m '{}' ", m.replace('\'', "''")))
-                    .unwrap_or_default();
-                let effort_arg = self.options.effort.as_ref()
-                    .map(|e| format!("-c 'model_reasoning_effort={}' ", e.replace('\'', "''")))
-                    .unwrap_or_default();
-                let inner_cmd = format!(
-                    "$p | & codex exec --json --sandbox danger-full-access {model_arg}{effort_arg}-"
+                let inner_cmd = codex_windows_inner_cmd(
+                    self.options.plan_only,
+                    self.options.model.as_deref(),
+                    self.options.effort.as_deref(),
                 );
                 let ps_command = format!(
                     "$p = [IO.File]::ReadAllText('{}'); {}; exit $LASTEXITCODE",
@@ -959,7 +1033,7 @@ mod tests {
     use super::*;
 
     fn args_of(agent: AgentType, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
-        build_cli_command(&agent, "do it", model, effort, false).args
+        build_cli_command(&agent, "do it", model, effort, false, &[]).args
     }
 
     /// Returns the value following `flag` in `args`, if present.
@@ -968,6 +1042,23 @@ mod tests {
             .position(|a| a == flag)
             .and_then(|i| args.get(i + 1))
             .map(String::as_str)
+    }
+
+    /// Returns the value following every occurrence of `flag` in `args`.
+    fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+        args.windows(2)
+            .filter(|w| w[0] == flag)
+            .map(|w| w[1].as_str())
+            .collect()
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    /// A spec's attachments directory, as a read-only run receives it.
+    fn read_dirs() -> Vec<String> {
+        vec!["C:/att/s1".to_string()]
     }
 
     #[test]
@@ -986,7 +1077,7 @@ mod tests {
 
     #[test]
     fn codex_effort_config_override() {
-        let cmd = build_cli_command(&AgentType::Codex, "do it", Some("gpt-5.2-codex"), Some("xhigh"), false);
+        let cmd = build_cli_command(&AgentType::Codex, "do it", Some("gpt-5.2-codex"), Some("xhigh"), false, &[]);
         assert_eq!(cmd.command, "codex");
         assert_eq!(flag_value(&cmd.args, "-m"), Some("gpt-5.2-codex"));
         assert_eq!(flag_value(&cmd.args, "-c"), Some("model_reasoning_effort=xhigh"));
@@ -1010,7 +1101,7 @@ mod tests {
 
     #[test]
     fn gemini_runs_agy_with_stream_json_stdin() {
-        let cmd = build_cli_command(&AgentType::Gemini, "fix\nthe \"bug\"", Some("gemini-4-neon"), Some("xhigh"), false);
+        let cmd = build_cli_command(&AgentType::Gemini, "fix\nthe \"bug\"", Some("gemini-4-neon"), Some("xhigh"), false, &[]);
         assert_eq!(cmd.command, "agy");
         assert_eq!(flag_value(&cmd.args, "--input-format"), Some("stream-json"));
         assert_eq!(flag_value(&cmd.args, "--output-format"), Some("stream-json"));
@@ -1038,15 +1129,168 @@ mod tests {
 
     #[test]
     fn gemini_plan_only_keeps_permission_prompts() {
-        let cmd = build_cli_command(&AgentType::Gemini, "plan it", None, None, true);
+        let cmd = build_cli_command(&AgentType::Gemini, "plan it", None, None, true, &[]);
         assert!(!cmd.args.iter().any(|a| a == "--dangerously-skip-permissions"));
     }
 
     #[test]
     fn only_gemini_wraps_stdin() {
         for agent in [AgentType::ClaudeCode, AgentType::Codex, AgentType::Copilot] {
-            assert!(build_cli_command(&agent, "do it", None, None, false).stdin_payload.is_none());
+            assert!(build_cli_command(&agent, "do it", None, None, false, &[]).stdin_payload.is_none());
         }
+    }
+
+    // ---- Read-only (plan_only) runs: spec stages ----
+
+    #[test]
+    fn claude_plan_only_has_no_write_or_shell_tools_and_adds_read_dirs() {
+        let cmd = build_cli_command(&AgentType::ClaudeCode, "p", None, None, true, &["C:/att/s1".into()]);
+        assert_eq!(flag_value(&cmd.args, "--allowedTools"), Some("Read,Grep,Glob"));
+        // PowerShell is Claude Code's shell tool on Windows, next to Bash.
+        assert_eq!(
+            flag_value(&cmd.args, "--disallowedTools"),
+            Some("Bash,PowerShell,Edit,Write,NotebookEdit")
+        );
+        assert_eq!(flag_value(&cmd.args, "--add-dir"), Some("C:/att/s1"));
+    }
+
+    #[test]
+    fn claude_plan_only_adds_one_add_dir_per_read_dir() {
+        let dirs = vec!["C:/att/s1".to_string(), "C:/att dir/s2".to_string()];
+        let cmd = build_cli_command(&AgentType::ClaudeCode, "p", Some("opus"), None, true, &dirs);
+        assert_eq!(flag_values(&cmd.args, "--add-dir"), vec!["C:/att/s1", "C:/att dir/s2"]);
+        assert_eq!(flag_value(&cmd.args, "--model"), Some("opus"));
+    }
+
+    #[test]
+    fn claude_task_run_is_unchanged() {
+        let cmd = build_cli_command(&AgentType::ClaudeCode, "p", None, None, false, &["C:/x".into()]);
+        assert_eq!(flag_value(&cmd.args, "--allowedTools"), Some("Read,Edit,Bash,Write"));
+        assert!(!cmd.args.iter().any(|a| a == "--add-dir" || a == "--disallowedTools"));
+
+        // Byte for byte what a task run passed before read-only spec runs existed.
+        let cmd = build_cli_command(&AgentType::ClaudeCode, "do it", Some("opus"), Some("high"), false, &read_dirs());
+        assert_eq!(
+            cmd.args,
+            strings(&[
+                "-p", "--output-format", "stream-json", "--verbose",
+                "--allowedTools", "Read,Edit,Bash,Write", "--model", "opus", "--effort", "high",
+            ])
+        );
+    }
+
+    #[test]
+    fn codex_plan_only_uses_read_only_sandbox() {
+        let cmd = build_cli_command(&AgentType::Codex, "p", None, None, true, &[]);
+        assert_eq!(flag_value(&cmd.args, "--sandbox"), Some("read-only"));
+        assert_eq!(codex_sandbox_mode(true), "read-only");
+        assert_eq!(codex_sandbox_mode(false), "danger-full-access");
+    }
+
+    #[test]
+    fn codex_windows_command_uses_the_read_only_sandbox_for_plan_only() {
+        assert_eq!(
+            codex_windows_inner_cmd(true, Some("gpt-5.2-codex"), None),
+            "$p | & codex exec --json --sandbox read-only -m 'gpt-5.2-codex' -"
+        );
+    }
+
+    #[test]
+    fn codex_plan_only_does_not_pass_read_dirs() {
+        // codex's --add-dir makes a directory writable: a read-only run must not use it.
+        let cmd = build_cli_command(&AgentType::Codex, "p", None, None, true, &read_dirs());
+        assert!(!cmd.args.iter().any(|a| a == "--add-dir" || a == "C:/att/s1"));
+        assert_eq!(cmd.args.last().map(String::as_str), Some("p"));
+    }
+
+    #[test]
+    fn codex_task_run_is_unchanged() {
+        let cmd = build_cli_command(&AgentType::Codex, "do it", Some("gpt-5.2-codex"), Some("high"), false, &read_dirs());
+        assert_eq!(
+            cmd.args,
+            strings(&[
+                "exec", "--json", "--sandbox", "danger-full-access",
+                "-m", "gpt-5.2-codex", "-c", "model_reasoning_effort=high", "do it",
+            ])
+        );
+        // The Windows PowerShell command line, byte for byte.
+        assert_eq!(
+            codex_windows_inner_cmd(false, Some("gpt-5.2-codex"), Some("high")),
+            "$p | & codex exec --json --sandbox danger-full-access -m 'gpt-5.2-codex' -c 'model_reasoning_effort=high' -"
+        );
+        assert_eq!(
+            codex_windows_inner_cmd(false, None, None),
+            "$p | & codex exec --json --sandbox danger-full-access -"
+        );
+    }
+
+    #[test]
+    fn copilot_plan_only_drops_yolo() {
+        let cmd = build_cli_command(&AgentType::Copilot, "p", None, None, true, &[]);
+        assert!(!cmd.args.iter().any(|a| a == "--yolo"));
+    }
+
+    #[test]
+    fn copilot_plan_only_denies_shell_and_write_tools_and_adds_read_dirs() {
+        let cmd = build_cli_command(&AgentType::Copilot, "p", Some("gpt-5"), None, true, &read_dirs());
+        // Deny rules win over --allow-all-tools (copilot's permissions help).
+        assert!(cmd.args.iter().any(|a| a == "--allow-all-tools"));
+        assert_eq!(flag_values(&cmd.args, "--deny-tool"), vec!["shell", "write"]);
+        assert!(cmd.args.iter().any(|a| a == "--disable-builtin-mcps"));
+        // --yolo's other halves stay off too.
+        assert!(!cmd.args.iter().any(|a| a == "--allow-all" || a == "--allow-all-paths" || a == "--allow-all-urls"));
+        assert_eq!(flag_values(&cmd.args, "--add-dir"), vec!["C:/att/s1"]);
+        // The prompt still goes in through stdin behind `-p ""`.
+        assert_eq!(flag_value(&cmd.args, "-p"), Some(""));
+        assert_eq!(flag_value(&cmd.args, "--model"), Some("gpt-5"));
+        assert!(cmd.args.iter().any(|a| a == "--no-ask-user"));
+    }
+
+    #[test]
+    fn copilot_task_run_keeps_yolo() {
+        assert!(build_cli_command(&AgentType::Copilot, "p", None, None, false, &[]).args.iter().any(|a| a == "--yolo"));
+
+        // Byte for byte what a task run passed before read-only spec runs existed.
+        let cmd = build_cli_command(&AgentType::Copilot, "do it", Some("gpt-5"), Some("high"), false, &read_dirs());
+        assert_eq!(
+            cmd.args,
+            strings(&["-p", "", "--yolo", "--no-ask-user", "--model", "gpt-5", "--effort", "high"])
+        );
+    }
+
+    #[test]
+    fn gemini_plan_only_adds_read_dirs() {
+        let cmd = build_cli_command(&AgentType::Gemini, "p", None, None, true, &read_dirs());
+        assert_eq!(flag_values(&cmd.args, "--add-dir"), vec!["C:/att/s1"]);
+        assert!(!cmd.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+    }
+
+    #[test]
+    fn gemini_task_run_is_unchanged() {
+        let cmd = build_cli_command(&AgentType::Gemini, "do it", Some("gemini-4-neon"), Some("high"), false, &read_dirs());
+        assert_eq!(
+            cmd.args,
+            strings(&[
+                "--input-format", "stream-json", "--output-format", "stream-json",
+                "--dangerously-skip-permissions", "--model", "gemini-4-neon-high",
+            ])
+        );
+    }
+
+    #[test]
+    fn read_only_flags_do_not_leak_across_agents() {
+        // Each arm only uses its own CLI's read-only flags.
+        let dirs = read_dirs();
+        let claude = build_cli_command(&AgentType::ClaudeCode, "p", None, None, true, &dirs).args;
+        assert!(!claude.iter().any(|a| a == "--sandbox" || a == "--deny-tool" || a == "--allow-all-tools"));
+        let codex = build_cli_command(&AgentType::Codex, "p", None, None, true, &dirs).args;
+        assert!(!codex.iter().any(|a| a == "--allowedTools" || a == "--disallowedTools" || a == "--deny-tool"));
+        let copilot = build_cli_command(&AgentType::Copilot, "p", None, None, true, &dirs).args;
+        assert!(!copilot.iter().any(|a| a == "--sandbox" || a == "--allowedTools" || a == "--disallowedTools"));
+        let gemini = build_cli_command(&AgentType::Gemini, "p", None, None, true, &dirs).args;
+        assert!(!gemini.iter().any(|a| {
+            a == "--sandbox" || a == "--allowedTools" || a == "--disallowedTools" || a == "--deny-tool"
+        }));
     }
 
     #[test]

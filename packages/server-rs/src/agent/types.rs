@@ -110,6 +110,9 @@ pub struct CLIRunnerOptions {
     pub env: HashMap<String, String>,
     /// Whether this is a plan-only run (read-only tools).
     pub plan_only: bool,
+    /// Extra directories outside `cwd` the agent may read (e.g. a spec's
+    /// attachments). Only plan-only runs use them; empty for tasks.
+    pub read_dirs: Vec<PathBuf>,
 }
 
 /// Options for constructing and running an API-based agent (e.g., MiniMax).
