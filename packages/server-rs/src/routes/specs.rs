@@ -965,7 +965,7 @@ async fn begin_refine_turn(
     state: &AppState,
     id: &str,
     answer: Option<String>,
-) -> Result<spec_service::StartedRefineTurn, AppError> {
+) -> Result<spec_service::StartedSpecRun, AppError> {
     let spec_id = id.to_string();
     state
         .db

@@ -6,7 +6,7 @@
 use rusqlite::{Connection, Row};
 use tracing::{debug, info, warn};
 
-use crate::agent::sdd_output::RefineResult;
+use crate::agent::sdd_output::{GenerateResult, RefineResult, ValidateResult};
 use crate::db::Database;
 use crate::error::AppError;
 use crate::models::sdd::{
@@ -527,15 +527,16 @@ pub fn cancel_if_generating(conn: &Connection, id: &str) -> Result<bool, AppErro
 
 /// Log message persisted for each spec whose run a restart interrupted.
 pub const INTERRUPTED_RUN_MESSAGE: &str =
-    "Spec agent run was interrupted (server restarted). Send feedback or refine to run it again.";
+    "Spec agent run was interrupted (server restarted). Retry to run it again.";
 
 /// Resets every spec still `generating` to a status the user can retry from.
 /// Called once at startup, before serving: no agent survives a restart, so a
 /// `generating` spec was interrupted (crash, kill) and would otherwise show
 /// "Generating" forever.
 ///
-/// - `failed` in stage `refine`, so Retry re-runs the interrupted turn from
-///   the stored conversation (see [`restore_after_failed_start`]);
+/// - `failed` in stage `refine`, `generate` or `validate`, so Retry re-runs
+///   the interrupted run from the stored state (see
+///   [`restore_after_failed_start`]);
 /// - otherwise `ready` if it has a non-empty draft (from its last successful
 ///   run; ready without a task is refinable) or a task (it was approved: ready
 ///   with a task is its approved state, while `draft` would let it be approved
@@ -554,7 +555,7 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
         let mut stmt = tx
             .prepare(
                 "UPDATE specs SET status = CASE \
-                     WHEN stage = ?5 THEN ?6 \
+                     WHEN stage IN (?5, ?7, ?8) THEN ?6 \
                      WHEN task_id IS NOT NULL OR TRIM(COALESCE(draft_spec, '')) <> '' THEN ?1 \
                      ELSE ?2 END, \
                  updated_at = ?3 \
@@ -571,6 +572,8 @@ pub fn reset_interrupted_specs(conn: &Connection) -> Result<usize, AppError> {
                     SpecStatus::Generating.as_str(),
                     SpecStage::Refine.as_str(),
                     SpecStatus::Failed.as_str(),
+                    SpecStage::Generate.as_str(),
+                    SpecStage::Validate.as_str(),
                 ],
                 |row| row.get(0),
             )
@@ -745,13 +748,17 @@ pub fn reopen_brief(conn: &Connection, spec_id: &str) -> Result<Spec, AppError> 
     }
     ensure_no_run_in_progress(&spec)?;
 
-    // Phase 2 also marks the generated spec, tasks and validation stale here.
+    // The generated spec and tasks stay stored; the validation no longer
+    // matches the brief, so it is stale and any "send anyway" is void.
     let updated = update_spec(
         &tx,
         spec_id,
         &UpdateSpecInput {
             stage: Some(SpecStage::Refine),
             brief_confirmed_at: Some(None),
+            generate_messages: Some(Vec::new()),
+            validation: Some(stale_validation(&spec)),
+            validation_override: Some(None),
             ..Default::default()
         },
     )?;
@@ -782,7 +789,7 @@ pub fn ensure_can_start_refine(spec: &Spec) -> Result<(), AppError> {
 
 /// A refine turn [`begin_refine_turn`] marked `generating`.
 #[derive(Debug)]
-pub struct StartedRefineTurn {
+pub struct StartedSpecRun {
     /// The spec as stored now: `generating`, with the answer appended.
     pub spec: Spec,
     /// The status before, to put back if the agent fails to start.
@@ -803,7 +810,7 @@ pub fn begin_refine_turn(
     conn: &Connection,
     spec_id: &str,
     answer: Option<&str>,
-) -> Result<StartedRefineTurn, AppError> {
+) -> Result<StartedSpecRun, AppError> {
     let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
     let spec = get_spec_by_id(&tx, spec_id)?;
     if spec.stage != SpecStage::Refine {
@@ -836,7 +843,7 @@ pub fn begin_refine_turn(
     }
     let updated = update_spec(&tx, spec_id, &update)?;
     tx.commit().map_err(AppError::Database)?;
-    Ok(StartedRefineTurn {
+    Ok(StartedSpecRun {
         spec: updated,
         previous_status,
     })
@@ -845,10 +852,10 @@ pub fn begin_refine_turn(
 /// Puts a spec back after its agent failed to start (undoes
 /// [`begin_refine_turn`] or a legacy run's status flip), in one transaction.
 ///
-/// In stage `refine` the spec becomes `failed`, whatever it was before: Retry
-/// then re-runs the turn from the stored conversation, so an answer already
-/// saved by `begin_refine_turn` is neither lost nor sent (and stored) twice.
-/// Other stages go back to `previous_status`.
+/// In stage `refine`, `generate` or `validate` the spec becomes `failed`,
+/// whatever it was before: Retry then re-runs the run from the stored state,
+/// so an answer or adjustment already saved by `begin_*` is neither lost nor
+/// sent (and stored) twice. Other stages go back to `previous_status`.
 pub fn restore_after_failed_start(
     conn: &Connection,
     spec_id: &str,
@@ -857,7 +864,7 @@ pub fn restore_after_failed_start(
     let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
     let spec = get_spec_by_id(&tx, spec_id)?;
     let status = match spec.stage {
-        SpecStage::Refine => SpecStatus::Failed,
+        SpecStage::Refine | SpecStage::Generate | SpecStage::Validate => SpecStatus::Failed,
         _ => previous_status,
     };
     let updated = update_spec(
@@ -870,6 +877,263 @@ pub fn restore_after_failed_start(
     )?;
     tx.commit().map_err(AppError::Database)?;
     Ok(updated)
+}
+
+// ============================================================================
+// Generate / validate flow
+// ============================================================================
+
+/// A generate run starts from stage `generate` (first run) or `validate`
+/// (regenerate), with no run in progress.
+pub fn ensure_can_start_generate(spec: &Spec) -> Result<(), AppError> {
+    if !matches!(spec.stage, SpecStage::Generate | SpecStage::Validate) {
+        return Err(AppError::Conflict(format!(
+            "The spec is not in the generate or validate stage (stage: {}). Reload it.",
+            spec.stage
+        )));
+    }
+    ensure_no_run_in_progress(spec)
+}
+
+/// A validate run needs stage `validate`, no run in progress and a generated
+/// spec with tasks.
+pub fn ensure_can_start_validate(spec: &Spec) -> Result<(), AppError> {
+    if spec.stage != SpecStage::Validate {
+        return Err(AppError::Conflict(format!(
+            "The spec is not in the validate stage (stage: {}). Reload it.",
+            spec.stage
+        )));
+    }
+    ensure_no_run_in_progress(spec)?;
+    if spec.current_spec().is_none() || spec.generated_tasks.is_empty() {
+        return Err(AppError::Validation(
+            "Generate the spec and tasks before validating.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Claims a generate run in one transaction: re-checks
+/// [`ensure_can_start_generate`], appends the user's `adjustment` to
+/// `generate_messages` if given, and sets stage `generate`, status
+/// `generating`.
+pub fn begin_generate_run(
+    conn: &Connection,
+    spec_id: &str,
+    adjustment: Option<&str>,
+) -> Result<StartedSpecRun, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    ensure_can_start_generate(&spec)?;
+
+    let previous_status = spec.status.clone();
+    let mut update = UpdateSpecInput {
+        stage: Some(SpecStage::Generate),
+        status: Some(SpecStatus::Generating),
+        ..Default::default()
+    };
+    if let Some(adjustment) = adjustment {
+        let mut messages = spec.generate_messages;
+        messages.push(RefineMessage {
+            role: RefineRole::User,
+            content: adjustment.to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+        });
+        update.generate_messages = Some(messages);
+    }
+    let updated = update_spec(&tx, spec_id, &update)?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(StartedSpecRun {
+        spec: updated,
+        previous_status,
+    })
+}
+
+/// Stores what a generate run returned: the spec as the draft (the user's
+/// edit, `final_spec`, is superseded), the tasks, and the agent's notes in
+/// `generate_messages`. An earlier validation becomes stale (its iteration is
+/// kept) and any override is void. Moves to stage `validate`, status `ready`.
+///
+/// A `cancelled` spec is returned unchanged, like [`apply_refine_result`].
+pub fn apply_generate_result(
+    conn: &Connection,
+    spec_id: &str,
+    result: &GenerateResult,
+) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    if spec.status == SpecStatus::Cancelled {
+        return Ok(spec);
+    }
+
+    let mut messages = spec.generate_messages.clone();
+    messages.push(RefineMessage {
+        role: RefineRole::Agent,
+        content: result
+            .notes
+            .clone()
+            .unwrap_or_else(|| format!("Generated the spec and {} tasks.", result.tasks.len())),
+        at: chrono::Utc::now().to_rfc3339(),
+    });
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            draft_spec: Some(Some(result.spec.clone())),
+            final_spec: Some(None),
+            generated_tasks: Some(result.tasks.clone()),
+            generate_messages: Some(messages),
+            validation: Some(stale_validation(&spec)),
+            validation_override: Some(None),
+            stage: Some(SpecStage::Validate),
+            status: Some(SpecStatus::Ready),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
+}
+
+/// Claims a validate run in one transaction: re-checks
+/// [`ensure_can_start_validate`] and sets the status `generating`.
+pub fn begin_validate_run(conn: &Connection, spec_id: &str) -> Result<StartedSpecRun, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    ensure_can_start_validate(&spec)?;
+
+    let previous_status = spec.status.clone();
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            status: Some(SpecStatus::Generating),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(StartedSpecRun {
+        spec: updated,
+        previous_status,
+    })
+}
+
+/// Stores a validation pass as a fresh validation (iteration = previous + 1,
+/// or 1), clears any override and sets the status `ready`. The stage stays.
+///
+/// A `cancelled` spec is returned unchanged.
+pub fn apply_validate_result(
+    conn: &Connection,
+    spec_id: &str,
+    result: &ValidateResult,
+) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    if spec.status == SpecStatus::Cancelled {
+        return Ok(spec);
+    }
+
+    let iteration = spec.validation.as_ref().map_or(1, |v| v.iteration + 1);
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            validation: Some(Some(Validation {
+                iteration,
+                coverage: result.coverage,
+                gaps: result.gaps.clone(),
+                covered: result.covered.clone(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                stale: false,
+            })),
+            validation_override: Some(None),
+            status: Some(SpecStatus::Ready),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
+}
+
+/// Whether the last generate turn is the user's adjustment, i.e. the next
+/// generate run must apply it.
+pub fn has_pending_adjustment(spec: &Spec) -> bool {
+    spec.generate_messages
+        .last()
+        .is_some_and(|m| m.role == RefineRole::User)
+}
+
+/// Whether a validation should start on its own: a finished, idle spec in
+/// stage `validate` whose generated output has no current validation.
+pub fn needs_auto_validate(spec: &Spec) -> bool {
+    spec.stage == SpecStage::Validate
+        && spec.status == SpecStatus::Ready
+        && spec.validation.as_ref().map_or(true, |v| v.stale)
+        && spec.current_spec().is_some()
+        && !spec.generated_tasks.is_empty()
+}
+
+/// Records that the user sends the spec on despite the open gaps of the
+/// current validation.
+pub fn record_validation_override(conn: &Connection, spec_id: &str) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    if spec.stage != SpecStage::Validate {
+        return Err(AppError::Validation(format!(
+            "Only a spec in the validate stage can be sent anyway (stage: {})",
+            spec.stage
+        )));
+    }
+    ensure_no_run_in_progress(&spec)?;
+    let validation = match &spec.validation {
+        Some(v) if !v.stale => v,
+        _ => {
+            return Err(AppError::Validation(
+                "Validate the spec before sending it anyway.".to_string(),
+            ));
+        }
+    };
+    if validation.gaps.is_empty() {
+        return Err(AppError::Validation(
+            "The validation found no gaps; there is nothing to override.".to_string(),
+        ));
+    }
+
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            validation_override: Some(Some(ValidationOverride {
+                iteration: validation.iteration,
+                at: chrono::Utc::now().to_rfc3339(),
+            })),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
+}
+
+/// Marks the stored validation stale (the spec or tasks it judged changed)
+/// and voids any override. The caller decides when that applies.
+pub fn mark_validation_stale(conn: &Connection, spec_id: &str) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            validation: Some(stale_validation(&spec)),
+            validation_override: Some(None),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
+}
+
+/// The spec's validation marked stale (iteration kept), or `None` without one.
+fn stale_validation(spec: &Spec) -> Option<Validation> {
+    spec.validation.clone().map(|v| Validation { stale: true, ..v })
 }
 
 fn ensure_no_run_in_progress(spec: &Spec) -> Result<(), AppError> {
@@ -949,6 +1213,7 @@ fn default_title_from_input(user_input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::sdd::{GapArtifact, GapKind, ValidationGap};
     use rusqlite::Connection;
 
     /// Sets up an in-memory database with the specs table.
@@ -1645,7 +1910,7 @@ mod tests {
     #[test]
     fn test_reset_interrupted_spec_with_draft_becomes_ready() {
         let conn = setup_db();
-        let spec = generating_spec(&conn, SpecStage::Generate, Some("# Spec from the last run"), None);
+        let spec = generating_spec(&conn, SpecStage::Sent, Some("# Spec from the last run"), None);
 
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 1);
         let after = get_spec_by_id(&conn, &spec.id).unwrap();
@@ -1656,8 +1921,8 @@ mod tests {
     #[test]
     fn test_reset_interrupted_spec_without_draft_becomes_draft() {
         let conn = setup_db();
-        let no_draft = generating_spec(&conn, SpecStage::Generate, None, None);
-        let blank_draft = generating_spec(&conn, SpecStage::Generate, Some("   "), None);
+        let no_draft = generating_spec(&conn, SpecStage::Sent, None, None);
+        let blank_draft = generating_spec(&conn, SpecStage::Sent, Some("   "), None);
 
         assert_eq!(reset_interrupted_specs(&conn).unwrap(), 2);
         assert_eq!(status_of(&conn, &no_draft.id), SpecStatus::Draft);
@@ -2227,7 +2492,7 @@ mod tests {
     fn restore_after_failed_start_puts_back_the_previous_status_outside_refine() {
         let conn = migrated_db();
         for previous in [SpecStatus::Draft, SpecStatus::Ready] {
-            let spec = generating_spec(&conn, SpecStage::Generate, None, None);
+            let spec = generating_spec(&conn, SpecStage::Sent, None, None);
 
             let after = restore_after_failed_start(&conn, &spec.id, previous.clone()).unwrap();
 
@@ -2243,5 +2508,498 @@ mod tests {
             restore_after_failed_start(&conn, "nope", SpecStatus::Draft),
             Err(AppError::NotFound(_))
         ));
+    }
+
+    // ------------------------------------------------------------------
+    // Generate / validate flow
+    // ------------------------------------------------------------------
+
+    fn task(id: &str) -> GeneratedTask {
+        GeneratedTask {
+            id: id.to_string(),
+            title: format!("Task {id}"),
+            description: String::new(),
+            user_story: Some("US-1".to_string()),
+            touches: vec!["src/a.rs".to_string()],
+        }
+    }
+
+    fn gap(id: &str) -> ValidationGap {
+        ValidationGap {
+            id: id.to_string(),
+            kind: GapKind::Missing,
+            artifact: GapArtifact::Tasks,
+            description: "d".to_string(),
+        }
+    }
+
+    fn generate_result(notes: Option<&str>) -> GenerateResult {
+        GenerateResult {
+            spec: "# Generated".to_string(),
+            tasks: vec![task("T001"), task("T002")],
+            notes: notes.map(String::from),
+        }
+    }
+
+    fn validate_result(gaps: Vec<ValidationGap>) -> ValidateResult {
+        ValidateResult {
+            coverage: 80,
+            gaps,
+            covered: vec!["US-1".to_string()],
+        }
+    }
+
+    fn stored_validation(iteration: u32, gaps: Vec<ValidationGap>, stale: bool) -> Validation {
+        Validation {
+            iteration,
+            coverage: 70,
+            gaps,
+            covered: Vec::new(),
+            created_at: "2026-01-01T00:00:00+00:00".to_string(),
+            stale,
+        }
+    }
+
+    /// A spec in `stage`/`status` with a generated spec and tasks.
+    fn generated_spec(conn: &Connection, stage: SpecStage, status: SpecStatus) -> Spec {
+        let spec = spec_with_status(conn, status);
+        update_spec(
+            conn,
+            &spec.id,
+            &UpdateSpecInput {
+                stage: Some(stage),
+                draft_spec: Some(Some("# Generated".to_string())),
+                generated_tasks: Some(vec![task("T001")]),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn set_validation(conn: &Connection, id: &str, validation: Option<Validation>) -> Spec {
+        update_spec(
+            conn,
+            id,
+            &UpdateSpecInput {
+                validation: Some(validation),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn begin_generate_run_with_an_adjustment_claims_the_run() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+
+        let started = begin_generate_run(&conn, &spec.id, Some("More tasks")).unwrap();
+
+        assert_eq!(started.previous_status, SpecStatus::Ready);
+        assert_eq!(started.spec.stage, SpecStage::Generate);
+        assert_eq!(started.spec.status, SpecStatus::Generating);
+        assert_eq!(started.spec.generate_messages.len(), 1);
+        assert_eq!(started.spec.generate_messages[0].role, RefineRole::User);
+        assert_eq!(started.spec.generate_messages[0].content, "More tasks");
+        assert!(has_pending_adjustment(&started.spec));
+    }
+
+    #[test]
+    fn begin_generate_run_twice_is_a_conflict_and_stores_the_adjustment_once() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+        begin_generate_run(&conn, &spec.id, Some("Once")).unwrap();
+
+        let second = begin_generate_run(&conn, &spec.id, Some("Once"));
+
+        assert!(matches!(second, Err(AppError::Conflict(_))));
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().generate_messages.len(), 1);
+    }
+
+    #[test]
+    fn begin_generate_run_from_the_refine_stage_is_a_conflict() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Ready);
+        assert_eq!(spec.stage, SpecStage::Refine);
+
+        match begin_generate_run(&conn, &spec.id, None) {
+            Err(AppError::Conflict(message)) => assert_eq!(
+                message,
+                "The spec is not in the generate or validate stage (stage: refine). Reload it."
+            ),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn begin_generate_run_without_an_adjustment_adds_no_message() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Generate, SpecStatus::Ready);
+
+        let started = begin_generate_run(&conn, &spec.id, None).unwrap();
+
+        assert!(started.spec.generate_messages.is_empty());
+        assert!(!has_pending_adjustment(&started.spec));
+    }
+
+    #[test]
+    fn apply_generate_result_moves_to_validate_and_stores_the_output() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Generate, SpecStatus::Generating);
+        update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput {
+                final_spec: Some(Some("# My edit".to_string())),
+                validation: Some(Some(stored_validation(2, vec![gap("V001")], false))),
+                validation_override: Some(Some(ValidationOverride {
+                    iteration: 2,
+                    at: "2026-01-01T00:00:00+00:00".to_string(),
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let after = apply_generate_result(&conn, &spec.id, &generate_result(Some("Split T2"))).unwrap();
+
+        assert_eq!(after.stage, SpecStage::Validate);
+        assert_eq!(after.status, SpecStatus::Ready);
+        assert_eq!(after.draft_spec.as_deref(), Some("# Generated"));
+        assert_eq!(after.final_spec, None);
+        assert_eq!(after.generated_tasks.len(), 2);
+        assert_eq!(after.generate_messages.len(), 1);
+        assert_eq!(after.generate_messages[0].role, RefineRole::Agent);
+        assert_eq!(after.generate_messages[0].content, "Split T2");
+        let validation = after.validation.expect("validation kept");
+        assert!(validation.stale);
+        assert_eq!(validation.iteration, 2);
+        assert_eq!(after.validation_override, None);
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().stage, SpecStage::Validate);
+    }
+
+    #[test]
+    fn apply_generate_result_without_notes_writes_a_default_message() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Generate, SpecStatus::Generating);
+
+        let after = apply_generate_result(&conn, &spec.id, &generate_result(None)).unwrap();
+
+        assert_eq!(after.generate_messages[0].content, "Generated the spec and 2 tasks.");
+        assert_eq!(after.validation, None);
+    }
+
+    #[test]
+    fn apply_generate_result_does_not_resurrect_a_cancelled_spec() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Generate, SpecStatus::Cancelled);
+
+        let after = apply_generate_result(&conn, &spec.id, &generate_result(None)).unwrap();
+
+        assert_eq!(after.status, SpecStatus::Cancelled);
+        assert_eq!(after.stage, SpecStage::Generate);
+        assert_eq!(after.generated_tasks.len(), 1);
+        assert!(after.generate_messages.is_empty());
+    }
+
+    #[test]
+    fn begin_validate_run_without_tasks_is_a_validation_error() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Ready);
+        update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput {
+                stage: Some(SpecStage::Validate),
+                draft_spec: Some(Some("# Spec".to_string())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        match begin_validate_run(&conn, &spec.id) {
+            Err(AppError::Validation(message)) => {
+                assert_eq!(message, "Generate the spec and tasks before validating.")
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn begin_validate_run_outside_the_validate_stage_is_a_conflict() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Generate, SpecStatus::Ready);
+
+        match begin_validate_run(&conn, &spec.id) {
+            Err(AppError::Conflict(message)) => assert_eq!(
+                message,
+                "The spec is not in the validate stage (stage: generate). Reload it."
+            ),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn begin_validate_run_claims_once_and_refuses_while_generating() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+
+        let started = begin_validate_run(&conn, &spec.id).unwrap();
+        assert_eq!(started.previous_status, SpecStatus::Ready);
+        assert_eq!(started.spec.status, SpecStatus::Generating);
+        assert_eq!(started.spec.stage, SpecStage::Validate);
+
+        assert!(matches!(begin_validate_run(&conn, &spec.id), Err(AppError::Conflict(_))));
+    }
+
+    #[test]
+    fn apply_validate_result_counts_iterations_and_clears_the_override() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Validate, SpecStatus::Generating);
+
+        let first = apply_validate_result(&conn, &spec.id, &validate_result(vec![gap("V001")])).unwrap();
+        let validation = first.validation.as_ref().unwrap();
+        assert_eq!(validation.iteration, 1);
+        assert_eq!(validation.coverage, 80);
+        assert_eq!(validation.gaps.len(), 1);
+        assert_eq!(validation.covered, vec!["US-1".to_string()]);
+        assert!(!validation.stale);
+        assert_eq!(first.status, SpecStatus::Ready);
+        assert_eq!(first.stage, SpecStage::Validate);
+
+        update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput {
+                status: Some(SpecStatus::Generating),
+                validation_override: Some(Some(ValidationOverride {
+                    iteration: 1,
+                    at: "2026-01-01T00:00:00+00:00".to_string(),
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let second = apply_validate_result(&conn, &spec.id, &validate_result(vec![])).unwrap();
+        assert_eq!(second.validation.as_ref().unwrap().iteration, 2);
+        assert!(!second.validation.as_ref().unwrap().stale);
+        assert_eq!(second.validation_override, None);
+    }
+
+    #[test]
+    fn apply_validate_result_does_not_resurrect_a_cancelled_spec() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Validate, SpecStatus::Cancelled);
+
+        let after = apply_validate_result(&conn, &spec.id, &validate_result(vec![])).unwrap();
+
+        assert_eq!(after.status, SpecStatus::Cancelled);
+        assert_eq!(after.validation, None);
+    }
+
+    #[test]
+    fn needs_auto_validate_follows_the_table() {
+        let conn = migrated_db();
+        let ready = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+        assert!(needs_auto_validate(&ready), "ready + no validation");
+
+        let stale = Spec {
+            validation: Some(stored_validation(1, vec![], true)),
+            ..ready.clone()
+        };
+        assert!(needs_auto_validate(&stale), "ready + stale");
+
+        let fresh = Spec {
+            validation: Some(stored_validation(1, vec![], false)),
+            ..ready.clone()
+        };
+        assert!(!needs_auto_validate(&fresh), "ready + fresh");
+
+        for status in [SpecStatus::Generating, SpecStatus::Failed] {
+            let other = Spec {
+                status,
+                ..ready.clone()
+            };
+            assert!(!needs_auto_validate(&other), "status {}", other.status);
+        }
+
+        let no_tasks = Spec {
+            generated_tasks: Vec::new(),
+            ..ready.clone()
+        };
+        assert!(!needs_auto_validate(&no_tasks), "no tasks");
+
+        let no_spec = Spec {
+            draft_spec: None,
+            final_spec: None,
+            ..ready.clone()
+        };
+        assert!(!needs_auto_validate(&no_spec), "no spec");
+
+        let generate_stage = Spec {
+            stage: SpecStage::Generate,
+            ..ready
+        };
+        assert!(!needs_auto_validate(&generate_stage), "stage generate");
+    }
+
+    #[test]
+    fn has_pending_adjustment_looks_at_the_last_message() {
+        let conn = migrated_db();
+        let mut spec = spec_with_status(&conn, SpecStatus::Ready);
+        assert!(!has_pending_adjustment(&spec), "empty");
+
+        let message = |role| RefineMessage {
+            role,
+            content: "m".to_string(),
+            at: "2026-01-01T00:00:00+00:00".to_string(),
+        };
+        spec.generate_messages = vec![message(RefineRole::Agent), message(RefineRole::User)];
+        assert!(has_pending_adjustment(&spec), "last is user");
+        spec.generate_messages.push(message(RefineRole::Agent));
+        assert!(!has_pending_adjustment(&spec), "last is agent");
+    }
+
+    fn validation_message(result: Result<Spec, AppError>) -> String {
+        match result {
+            Err(AppError::Validation(message)) => message,
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record_validation_override_refuses_with_the_exact_messages() {
+        let conn = migrated_db();
+
+        let refine = spec_with_status(&conn, SpecStatus::Ready);
+        assert_eq!(
+            validation_message(record_validation_override(&conn, &refine.id)),
+            "Only a spec in the validate stage can be sent anyway (stage: refine)"
+        );
+
+        let running = generated_spec(&conn, SpecStage::Validate, SpecStatus::Generating);
+        assert!(matches!(
+            record_validation_override(&conn, &running.id),
+            Err(AppError::Conflict(_))
+        ));
+
+        let none = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+        assert_eq!(
+            validation_message(record_validation_override(&conn, &none.id)),
+            "Validate the spec before sending it anyway."
+        );
+
+        let stale = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+        set_validation(&conn, &stale.id, Some(stored_validation(1, vec![gap("V001")], true)));
+        assert_eq!(
+            validation_message(record_validation_override(&conn, &stale.id)),
+            "Validate the spec before sending it anyway."
+        );
+
+        let clean = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+        set_validation(&conn, &clean.id, Some(stored_validation(1, vec![], false)));
+        assert_eq!(
+            validation_message(record_validation_override(&conn, &clean.id)),
+            "The validation found no gaps; there is nothing to override."
+        );
+    }
+
+    #[test]
+    fn record_validation_override_stores_the_current_iteration() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+        set_validation(&conn, &spec.id, Some(stored_validation(3, vec![gap("V001")], false)));
+
+        let after = record_validation_override(&conn, &spec.id).unwrap();
+
+        let recorded = after.validation_override.expect("override stored");
+        assert_eq!(recorded.iteration, 3);
+        assert!(!recorded.at.is_empty());
+        assert_eq!(
+            get_spec_by_id(&conn, &spec.id).unwrap().validation_override,
+            Some(recorded)
+        );
+    }
+
+    #[test]
+    fn mark_validation_stale_flags_the_validation_and_clears_the_override() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+        set_validation(&conn, &spec.id, Some(stored_validation(2, vec![gap("V001")], false)));
+        record_validation_override(&conn, &spec.id).unwrap();
+
+        let after = mark_validation_stale(&conn, &spec.id).unwrap();
+
+        let validation = after.validation.expect("validation kept");
+        assert!(validation.stale);
+        assert_eq!(validation.iteration, 2);
+        assert_eq!(after.validation_override, None);
+        assert_eq!(after.stage, SpecStage::Validate);
+    }
+
+    #[test]
+    fn mark_validation_stale_without_a_validation_changes_nothing() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+
+        let after = mark_validation_stale(&conn, &spec.id).unwrap();
+
+        assert_eq!(after.validation, None);
+    }
+
+    #[test]
+    fn reopen_brief_clears_the_generate_conversation_and_stales_the_validation() {
+        let conn = migrated_db();
+        let spec = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
+        update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput {
+                generate_messages: Some(vec![RefineMessage {
+                    role: RefineRole::User,
+                    content: "adjust".to_string(),
+                    at: "2026-01-01T00:00:00+00:00".to_string(),
+                }]),
+                validation: Some(Some(stored_validation(1, vec![gap("V001")], false))),
+                validation_override: Some(Some(ValidationOverride {
+                    iteration: 1,
+                    at: "2026-01-01T00:00:00+00:00".to_string(),
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let after = reopen_brief(&conn, &spec.id).unwrap();
+
+        assert_eq!(after.stage, SpecStage::Refine);
+        assert!(after.generate_messages.is_empty());
+        assert!(after.validation.as_ref().unwrap().stale);
+        assert_eq!(after.validation_override, None);
+        assert_eq!(after.generated_tasks.len(), 1);
+    }
+
+    #[test]
+    fn reset_interrupted_specs_fails_generate_and_validate_runs() {
+        let conn = migrated_db();
+        let generate = generating_spec(&conn, SpecStage::Generate, Some("# Draft"), None);
+        let validate = generating_spec(&conn, SpecStage::Validate, Some("# Draft"), None);
+
+        assert_eq!(reset_interrupted_specs(&conn).unwrap(), 2);
+
+        assert_eq!(status_of(&conn, &generate.id), SpecStatus::Failed);
+        assert_eq!(status_of(&conn, &validate.id), SpecStatus::Failed);
+    }
+
+    #[test]
+    fn restore_after_failed_start_fails_generate_and_validate_specs() {
+        let conn = migrated_db();
+        for stage in [SpecStage::Generate, SpecStage::Validate] {
+            let spec = generating_spec(&conn, stage, None, None);
+
+            let after = restore_after_failed_start(&conn, &spec.id, SpecStatus::Ready).unwrap();
+
+            assert_eq!(after.status, SpecStatus::Failed);
+        }
     }
 }
