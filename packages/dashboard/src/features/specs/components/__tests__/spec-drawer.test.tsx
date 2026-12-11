@@ -6,7 +6,7 @@ import type { Spec } from '../../types'
 import { useSpecUIStore } from '../../stores/spec-ui-store'
 import { SpecDrawer } from '../spec-drawer'
 
-function buildReadySpec(): Spec {
+function buildSpec(overrides: Partial<Spec> = {}): Spec {
   return {
     id: 'spec-1',
     repository_id: 'repo-1',
@@ -21,11 +21,12 @@ function buildReadySpec(): Spec {
     task_id: null,
     created_at: '2026-12-11T09:00:00Z',
     updated_at: '2026-12-11T09:00:00Z',
+    ...overrides,
   }
 }
 
-function renderOpenDrawer() {
-  server.use(http.get('*/api/specs/:id', () => HttpResponse.json(buildReadySpec())))
+function renderOpenDrawer(spec: Spec = buildSpec()) {
+  server.use(http.get('*/api/specs/:id', () => HttpResponse.json(spec)))
   useSpecUIStore.getState().openDrawer('spec-1')
   return renderWithRouterProviders(<SpecDrawer />)
 }
@@ -66,5 +67,76 @@ describe('SpecDrawer — viewing the spec', () => {
       'href',
       '/specs/spec-1'
     )
+  })
+})
+
+describe('SpecDrawer — actions', () => {
+  beforeAll(() => {
+    Element.prototype.scrollIntoView = vi.fn()
+  })
+
+  it('a Ready spec offers Continue Refining and Send to Code', async () => {
+    renderOpenDrawer()
+
+    expect(await screen.findByRole('button', { name: /continue refining/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /send to code/i })).toBeEnabled()
+  })
+
+  it('Send to Code approves the spec', async () => {
+    const approved = vi.fn()
+    server.use(
+      http.post('*/api/specs/:id/approve', ({ params }) => {
+        approved(params.id)
+        return HttpResponse.json({ task: { id: 'task-1' } })
+      })
+    )
+    const user = userEvent.setup()
+    renderOpenDrawer()
+
+    await user.click(await screen.findByRole('button', { name: /send to code/i }))
+
+    await waitFor(() => expect(approved).toHaveBeenCalledWith('spec-1'))
+  })
+
+  it('Continue Refining starts a run and shows the chat', async () => {
+    const refined = vi.fn()
+    server.use(
+      http.post('*/api/specs/:id/refine', ({ params }) => {
+        refined(params.id)
+        return HttpResponse.json({ status: 'generating' })
+      })
+    )
+    const user = userEvent.setup()
+    renderOpenDrawer()
+
+    await user.click(await screen.findByRole('tab', { name: 'Spec' }))
+    await user.click(screen.getByRole('button', { name: /continue refining/i }))
+
+    await waitFor(() => expect(refined).toHaveBeenCalledWith('spec-1'))
+    await waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Chat' })).toHaveAttribute('aria-selected', 'true')
+    )
+  })
+
+  it('Send to Code waits until the spec has content', async () => {
+    renderOpenDrawer(buildSpec({ status: 'draft', draft_spec: null }))
+
+    expect(await screen.findByRole('button', { name: /send to code/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /continue refining/i })).toBeEnabled()
+  })
+
+  it('both actions wait while the agent is generating', async () => {
+    renderOpenDrawer(buildSpec({ status: 'generating' }))
+
+    expect(await screen.findByRole('button', { name: /send to code/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /continue refining/i })).toBeDisabled()
+  })
+
+  it('a spec already sent to code offers no actions', async () => {
+    renderOpenDrawer(buildSpec({ task_id: 'task-1' }))
+
+    await screen.findByRole('tab', { name: 'Chat' })
+    expect(screen.queryByRole('button', { name: /send to code/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /continue refining/i })).not.toBeInTheDocument()
   })
 })

@@ -25,11 +25,13 @@ import { SpecStatusBadge } from './spec-status-badge'
 import { SpecChat } from './spec-chat'
 import { CancelSpecButton } from './cancel-spec-button'
 import { DeleteSpecButton } from './delete-spec-button'
+import { SpecActions } from './spec-actions'
 
 /**
  * SpecDrawer - A right-side Sheet that shows a quick preview of a spec.
- * Contains two tabs: "Chat" for interacting with the agent, and "Spec"
- * for viewing the draft or final spec content.
+ * Under the header sit the spec's actions (Continue Refining, Send to Code),
+ * then two tabs: "Chat" for interacting with the agent, and "Spec" for
+ * viewing the draft or final spec content.
  *
  * Controlled by `specUIStore.drawerSpecId`.
  */
@@ -92,6 +94,11 @@ export function SpecDrawer() {
     navigate({ to: '/specs/$specId', params: { specId } })
   }
 
+  const openBoard = () => {
+    closeDrawer()
+    navigate({ to: '/board' })
+  }
+
   const handleOpenChange = (open: boolean) => {
     if (!open) {
       closeDrawer()
@@ -152,6 +159,14 @@ export function SpecDrawer() {
                 </p>
               )}
             </SheetHeader>
+
+            {/* Actions: shared by both tabs */}
+            <SpecActions
+              spec={spec}
+              className="px-4 py-3 border-b flex-shrink-0"
+              onRefineStarted={() => setActiveTab('chat')}
+              onViewTask={openBoard}
+            />
 
             {/* Tabs */}
             <Tabs

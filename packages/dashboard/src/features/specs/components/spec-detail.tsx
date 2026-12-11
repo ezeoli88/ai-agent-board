@@ -1,14 +1,13 @@
 'use client'
 
-import { Link, useParams, useRouter } from '@tanstack/react-router'
-import { ArrowLeft, AlertCircle, FileQuestion, RefreshCw, Loader2, Play, Rocket } from 'lucide-react'
+import { Link, useParams } from '@tanstack/react-router'
+import { ArrowLeft, AlertCircle, FileQuestion, Loader2, Play } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { toast } from 'sonner'
 import { useSpec } from '../hooks/use-spec'
 import { useUpdateSpec } from '../hooks/use-spec-mutations'
-import { useApproveSpec, useRefineSpec } from '../hooks/use-spec-actions'
 import { useRepos } from '@/features/repos/hooks/use-repos'
 import { SpecStatusBadge } from './spec-status-badge'
 import { SpecEditor } from './spec-editor'
@@ -60,7 +59,7 @@ export function SpecDetail() {
 
   return (
     <div className="space-y-6">
-      <Breadcrumb specId={specId} specTitle={spec.title} />
+      <Breadcrumb specId={specId} specTitle={spec.title} reopenDrawer />
       <SpecDetailContent spec={spec} />
     </div>
   )
@@ -72,12 +71,10 @@ interface SpecDetailContentProps {
   spec: Spec
 }
 
+// Continue Refining and Send to Code live in the spec drawer, next to the
+// chat that shows the run they start.
 function SpecDetailContent({ spec }: SpecDetailContentProps) {
-  const router = useRouter()
   const updateSpec = useUpdateSpec()
-  const approveSpec = useApproveSpec()
-  const refineSpec = useRefineSpec()
-  const openDrawer = useSpecUIStore((state) => state.openDrawer)
   const { data: repos } = useRepos()
 
   // Resolve repo name from repository_id
@@ -108,47 +105,6 @@ function SpecDetailContent({ spec }: SpecDetailContentProps) {
       })
       throw error // re-throw so InlineEdit stays in edit mode
     }
-  }
-
-  const handleContinueRefining = () => {
-    refineSpec.mutate(spec.id, {
-      onSuccess: () => {
-        toast.success('Refining started')
-        // Navigate to /specs and open drawer so user sees the chat/logs
-        router.navigate({ to: '/specs' })
-        // Small delay to let the route mount before opening the drawer
-        setTimeout(() => openDrawer(spec.id), 100)
-      },
-      onError: (error) => {
-        toast.error('Failed to start refining', {
-          description: error instanceof Error ? error.message : 'An unexpected error occurred',
-        })
-      },
-    })
-  }
-
-  const handleSendToCode = () => {
-    approveSpec.mutate(spec.id, {
-      onSuccess: (data) => {
-        const taskData = data as { task?: { id?: string } }
-        const taskId = taskData?.task?.id
-
-        toast.success('Spec approved! Task created.', {
-          description: taskId ? 'Navigate to the task to start coding.' : undefined,
-          action: taskId
-            ? {
-                label: 'View Task',
-                onClick: () => router.navigate({ to: `/board` }),
-              }
-            : undefined,
-        })
-      },
-      onError: (error) => {
-        toast.error('Failed to approve spec', {
-          description: error instanceof Error ? error.message : 'An unexpected error occurred',
-        })
-      },
-    })
   }
 
   return (
@@ -188,50 +144,6 @@ function SpecDetailContent({ spec }: SpecDetailContentProps) {
         readOnly={!isContentEditable}
       />
 
-      {/* Action bar */}
-      {!isTerminal && (
-        <Card>
-          <CardHeader className="py-3">
-            <CardTitle className="text-lg">Actions</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            <Button
-              variant="outline"
-              className="w-full justify-start"
-              onClick={handleContinueRefining}
-              disabled={isGenerating || refineSpec.isPending || approveSpec.isPending}
-            >
-              {refineSpec.isPending ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <RefreshCw className="h-4 w-4" />
-              )}
-              {refineSpec.isPending ? 'Starting...' : 'Continue Refining'}
-            </Button>
-
-            <Button
-              className="w-full justify-start"
-              onClick={handleSendToCode}
-              disabled={!specContent || isGenerating || approveSpec.isPending || refineSpec.isPending}
-            >
-              {approveSpec.isPending ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Rocket className="h-4 w-4" />
-              )}
-              {approveSpec.isPending ? 'Creating task...' : 'Send to Code'}
-            </Button>
-
-            {!specContent && (
-              <p className="text-xs text-muted-foreground">
-                The spec needs content before it can be sent to code. Use "Continue Refining" to
-                let the agent generate a draft, or switch to Edit mode to write one manually.
-              </p>
-            )}
-          </CardContent>
-        </Card>
-      )}
-
       {/* Show approved info */}
       {spec.status === 'ready' && spec.task_id && (
         <Card>
@@ -254,11 +166,24 @@ function SpecDetailContent({ spec }: SpecDetailContentProps) {
   )
 }
 
-function Breadcrumb({ specId, specTitle }: { specId: string; specTitle?: string }) {
+interface BreadcrumbProps {
+  specId: string
+  specTitle?: string
+  /**
+   * Going back to the list reopens this spec's drawer, where its actions
+   * (Continue Refining, Send to Code) live. Only for a spec that loaded.
+   */
+  reopenDrawer?: boolean
+}
+
+function Breadcrumb({ specId, specTitle, reopenDrawer = false }: BreadcrumbProps) {
+  const openDrawer = useSpecUIStore((state) => state.openDrawer)
+  const handleBack = reopenDrawer ? () => openDrawer(specId) : undefined
+
   return (
     <div className="flex items-center justify-between">
       <nav className="flex items-center space-x-1 text-sm text-muted-foreground">
-        <Link to="/specs" className="hover:text-foreground transition-colors">
+        <Link to="/specs" onClick={handleBack} className="hover:text-foreground transition-colors">
           Specs
         </Link>
         <span className="mx-1">/</span>
@@ -267,7 +192,7 @@ function Breadcrumb({ specId, specTitle }: { specId: string; specTitle?: string 
         </span>
       </nav>
       <Button variant="ghost" size="sm" asChild>
-        <Link to="/specs" className="gap-2">
+        <Link to="/specs" onClick={handleBack} className="gap-2">
           <ArrowLeft className="h-4 w-4" />
           Back to Specs
         </Link>
@@ -303,16 +228,6 @@ function SpecDetailSkeleton() {
             <Skeleton className="h-4 w-full" />
             <Skeleton className="h-4 w-3/4" />
           </div>
-        </CardContent>
-      </Card>
-      {/* Actions skeleton */}
-      <Card>
-        <CardHeader className="py-3">
-          <Skeleton className="h-6 w-20" />
-        </CardHeader>
-        <CardContent className="space-y-2">
-          <Skeleton className="h-10 w-full" />
-          <Skeleton className="h-10 w-full" />
         </CardContent>
       </Card>
     </div>
