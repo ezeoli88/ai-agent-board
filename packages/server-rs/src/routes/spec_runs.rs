@@ -1,0 +1,284 @@
+//! Generate and validate runs of a spec, and the listener that starts a
+//! validation on its own once a generate run has finished.
+//!
+//! Both runs follow the refine run's pattern: cheap checks, then the slow
+//! lookups ([`prepare_spec_run`]), then an atomic `begin_*` claim in
+//! `spec_service` that re-checks and marks the spec `generating`, then the
+//! read-only agent ([`start_spec_agent`]).
+
+use tokio::sync::mpsc::UnboundedReceiver;
+use tracing::{debug, info, warn};
+
+use crate::agent::sdd_prompts::{
+    build_generate_prompt, build_validate_prompt, Adjustment, GeneratePromptInput,
+    ValidatePromptInput,
+};
+use crate::agent::AgentEntityContext;
+use crate::error::AppError;
+use crate::models::spec::Spec;
+use crate::routes::specs::{prepare_spec_run, spec_runner_options, start_spec_agent, SpecRunSetup};
+use crate::services::spec_service;
+use crate::AppState;
+
+/// Starts a generate run: the first one after the brief was confirmed, a
+/// retry, or a re-run that applies the user's `adjustment` (stored in the
+/// spec's `generate_messages` before the agent starts).
+pub(crate) async fn start_generate(
+    state: &AppState,
+    spec_id: &str,
+    adjustment: Option<String>,
+) -> Result<Spec, AppError> {
+    let spec = load_spec(state, spec_id).await?;
+    // Cheap refusals before the slow lookups; `begin_generate_run` checks again.
+    spec_service::ensure_can_start_generate(&spec)?;
+    ensure_no_tracked_agent(state, spec_id).await?;
+    let setup = prepare_spec_run(state, &spec).await?;
+    launch_generate(state, spec_id, setup, adjustment).await
+}
+
+/// Claims a generate run for a spec whose `setup` is resolved, and starts its
+/// agent. Returns the spec as claimed (`generating`).
+pub(crate) async fn launch_generate(
+    state: &AppState,
+    spec_id: &str,
+    setup: SpecRunSetup,
+    adjustment: Option<String>,
+) -> Result<Spec, AppError> {
+    let id = spec_id.to_string();
+    let started = state
+        .db
+        .call(move |conn| spec_service::begin_generate_run(conn, &id, adjustment.as_deref()))
+        .await?;
+    let prompt = generate_prompt(&started.spec, setup.repo_context.as_deref(), &setup.cwd_str());
+    let runner_options = spec_runner_options(spec_id, setup, prompt, vec![]);
+    start_spec_agent(state, spec_id, started.previous_status, runner_options).await?;
+    Ok(started.spec)
+}
+
+/// Starts a validate run over the current spec (the user's edit included)
+/// and tasks. Returns the spec as claimed (`generating`).
+pub(crate) async fn start_validate(state: &AppState, spec_id: &str) -> Result<Spec, AppError> {
+    let spec = load_spec(state, spec_id).await?;
+    // Cheap refusals before the slow lookups; `begin_validate_run` checks again.
+    spec_service::ensure_can_start_validate(&spec)?;
+    ensure_no_tracked_agent(state, spec_id).await?;
+    let setup = prepare_spec_run(state, &spec).await?;
+
+    let id = spec_id.to_string();
+    let started = state
+        .db
+        .call(move |conn| spec_service::begin_validate_run(conn, &id))
+        .await?;
+    let prompt = validate_prompt(&started.spec, setup.repo_context.as_deref(), &setup.cwd_str());
+    let runner_options = spec_runner_options(spec_id, setup, prompt, vec![]);
+    start_spec_agent(state, spec_id, started.previous_status, runner_options).await?;
+    Ok(started.spec)
+}
+
+/// Listens for ended agent runs and starts a validation after a generate
+/// run left a spec that needs one (see `spec_service::needs_auto_validate`).
+/// Runs until every sender is gone.
+///
+/// Every ended run arrives here (success, failure, cancel), so the spec's
+/// stored state decides: a failed or cancelled generate, or a finished
+/// validate, needs nothing. Task runs are ignored.
+pub async fn handle_finished_runs(state: AppState, mut rx: UnboundedReceiver<AgentEntityContext>) {
+    while let Some(ctx) = rx.recv().await {
+        match ctx {
+            AgentEntityContext::Spec { spec_id } => auto_validate(&state, &spec_id).await,
+            AgentEntityContext::Task { .. } => {}
+        }
+    }
+}
+
+/// Starts a validation if the spec needs one. Never fails: a refusal is
+/// logged, and reported on the spec's log stream unless another run simply
+/// started first.
+async fn auto_validate(state: &AppState, spec_id: &str) {
+    let spec = match load_spec(state, spec_id).await {
+        Ok(spec) => spec,
+        Err(AppError::NotFound(_)) => {
+            debug!(spec_id, "Spec deleted before its run ended; nothing to validate");
+            return;
+        }
+        Err(e) => {
+            warn!(spec_id, error = %e, "Could not read the spec after its run ended");
+            return;
+        }
+    };
+    if !spec_service::needs_auto_validate(&spec) {
+        return;
+    }
+
+    match start_validate(state, spec_id).await {
+        Ok(_) => info!(spec_id, "Validation started after generate"),
+        // Another run claimed the spec first (the user clicked Validate or
+        // sent a change): that run is the one to watch.
+        Err(AppError::Conflict(reason)) => {
+            debug!(spec_id, reason = %reason, "Auto-validate skipped: another run started first");
+        }
+        Err(e) => {
+            warn!(spec_id, error = %e, "Could not start validation after generate");
+            state
+                .sse_emitter
+                .emit_error(spec_id, &format!("Could not start validation: {e}"))
+                .await;
+        }
+    }
+}
+
+async fn load_spec(state: &AppState, spec_id: &str) -> Result<Spec, AppError> {
+    let id = spec_id.to_string();
+    state
+        .db
+        .call(move |conn| spec_service::get_spec_by_id(conn, &id))
+        .await
+}
+
+/// Refuses a run while an earlier agent of the spec is still tracked (it may
+/// have stored its result already): `start_agent` would refuse it only after
+/// the status flip.
+async fn ensure_no_tracked_agent(state: &AppState, spec_id: &str) -> Result<(), AppError> {
+    if state.agent_service.is_running(spec_id).await {
+        return Err(AppError::Conflict(spec_service::AGENT_STILL_RUNNING.to_string()));
+    }
+    Ok(())
+}
+
+/// The prompt for a generate run of `spec` as claimed. It reworks the
+/// previous version only when the user's adjustment is pending (the last
+/// generate message is theirs); otherwise it generates from the brief.
+fn generate_prompt(spec: &Spec, repo_context: Option<&str>, cwd: &str) -> String {
+    let adjustment = spec_service::has_pending_adjustment(spec).then(|| Adjustment {
+        previous_spec: spec.current_spec(),
+        previous_tasks: &spec.generated_tasks,
+        gaps: spec.validation.as_ref().map_or(&[][..], |v| v.gaps.as_slice()),
+        messages: &spec.generate_messages,
+    });
+    build_generate_prompt(&GeneratePromptInput {
+        brief: spec.brief.as_deref().unwrap_or_default(),
+        repo_context,
+        workspace_path: cwd,
+        adjustment,
+    })
+}
+
+/// The prompt for a validate run of `spec`: the brief, the current spec (the
+/// user's edit included) and the tasks.
+fn validate_prompt(spec: &Spec, repo_context: Option<&str>, cwd: &str) -> String {
+    build_validate_prompt(&ValidatePromptInput {
+        brief: spec.brief.as_deref().unwrap_or_default(),
+        spec: spec.current_spec().unwrap_or_default(),
+        tasks: &spec.generated_tasks,
+        repo_context,
+        workspace_path: cwd,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::sdd::{
+        GapArtifact, GapKind, GeneratedTask, RefineMessage, RefineRole, SpecStage, Validation,
+        ValidationGap,
+    };
+    use crate::models::spec::SpecStatus;
+
+    fn message(role: RefineRole, content: &str) -> RefineMessage {
+        RefineMessage { role, content: content.into(), at: "t".into() }
+    }
+
+    /// A spec after one generate run and one validation, with the user's edit.
+    fn generated_spec() -> Spec {
+        Spec {
+            id: "spec-1".into(),
+            repository_id: "repo-1".into(),
+            title: "Email alerts".into(),
+            user_input: "Email alerts".into(),
+            draft_spec: Some("AGENT DRAFT".into()),
+            final_spec: Some("USER EDIT".into()),
+            agent_type: None,
+            agent_model: None,
+            agent_effort: None,
+            status: SpecStatus::Generating,
+            task_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            approved_at: None,
+            stage: SpecStage::Generate,
+            brief: Some("CONFIRMED BRIEF".into()),
+            brief_state: None,
+            brief_confirmed_at: Some("t".into()),
+            refine_messages: Vec::new(),
+            generated_tasks: vec![GeneratedTask {
+                id: "T001".into(),
+                title: "PREVIOUS TASK".into(),
+                description: String::new(),
+                user_story: None,
+                touches: vec!["package.json".into()],
+            }],
+            generate_messages: vec![message(RefineRole::Agent, "AGENT NOTE")],
+            validation: Some(Validation {
+                iteration: 1,
+                coverage: 50,
+                gaps: vec![ValidationGap {
+                    id: "V001".into(),
+                    kind: GapKind::Missing,
+                    artifact: GapArtifact::Tasks,
+                    description: "GAP TEXT".into(),
+                }],
+                covered: vec![],
+                created_at: "t".into(),
+                stale: false,
+            }),
+            validation_override: None,
+        }
+    }
+
+    #[test]
+    fn generate_prompt_without_a_pending_adjustment_starts_from_the_brief() {
+        // The last message is the agent's: a retry, not a requested change.
+        let prompt = generate_prompt(&generated_spec(), Some("## Repository: demo"), "C:/repo");
+
+        for needle in ["CONFIRMED BRIEF", "## Repository: demo", "`C:/repo`"] {
+            assert!(prompt.contains(needle), "missing {needle}");
+        }
+        for absent in ["USER EDIT", "PREVIOUS TASK", "GAP TEXT", "AGENT NOTE", "## Requested changes"] {
+            assert!(!prompt.contains(absent), "unexpected {absent}");
+        }
+    }
+
+    #[test]
+    fn generate_prompt_with_a_pending_adjustment_reworks_the_previous_version() {
+        let mut spec = generated_spec();
+        spec.generate_messages.push(message(RefineRole::User, "ADD THE TOGGLE"));
+
+        let prompt = generate_prompt(&spec, None, "C:/repo");
+
+        for needle in [
+            "CONFIRMED BRIEF",
+            "USER EDIT",
+            "PREVIOUS TASK",
+            "GAP TEXT",
+            "AGENT NOTE",
+            "ADD THE TOGGLE",
+            "## Requested changes",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle}");
+        }
+        // The user's edit is the previous spec, not the agent's draft.
+        assert!(!prompt.contains("AGENT DRAFT"));
+    }
+
+    #[test]
+    fn validate_prompt_checks_the_current_spec_and_tasks_against_the_brief() {
+        let prompt = validate_prompt(&generated_spec(), Some("## Repository: demo"), "C:/repo");
+
+        for needle in ["CONFIRMED BRIEF", "USER EDIT", "PREVIOUS TASK", "## Repository: demo"] {
+            assert!(prompt.contains(needle), "missing {needle}");
+        }
+        assert!(!prompt.contains("AGENT DRAFT"));
+        // Validation never sees the last validation's gaps.
+        assert!(!prompt.contains("GAP TEXT"));
+    }
+}

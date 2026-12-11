@@ -850,7 +850,8 @@ pub fn begin_refine_turn(
 }
 
 /// Puts a spec back after its agent failed to start (undoes
-/// [`begin_refine_turn`] or a legacy run's status flip), in one transaction.
+/// [`begin_refine_turn`], [`begin_generate_run`] or [`begin_validate_run`]),
+/// in one transaction.
 ///
 /// In stage `refine`, `generate` or `validate` the spec becomes `failed`,
 /// whatever it was before: Retry then re-runs the run from the stored state,
@@ -1136,11 +1137,13 @@ fn stale_validation(spec: &Spec) -> Option<Validation> {
     spec.validation.clone().map(|v| Validation { stale: true, ..v })
 }
 
+/// Shown when the user acts on a spec while a run is running or starting.
+pub const AGENT_STILL_RUNNING: &str =
+    "The agent is still running for this spec. Wait for it to finish.";
+
 fn ensure_no_run_in_progress(spec: &Spec) -> Result<(), AppError> {
     if spec.status == SpecStatus::Generating {
-        return Err(AppError::Conflict(
-            "The agent is still running for this spec. Wait for it to finish.".to_string(),
-        ));
+        return Err(AppError::Conflict(AGENT_STILL_RUNNING.to_string()));
     }
     Ok(())
 }

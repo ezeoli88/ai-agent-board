@@ -378,8 +378,10 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
     let (sse_emitter, persist_handle) = SSEEmitter::with_persistence(db.clone());
     let sse_emitter = Arc::new(sse_emitter);
     let data_emitter = Arc::new(DataEventEmitter::new());
+    let (run_finished_tx, run_finished_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut agent_svc = AgentService::new(Arc::clone(&sse_emitter), Arc::clone(&data_emitter));
     agent_svc.set_db(db.clone());
+    agent_svc.set_run_finished_sender(run_finished_tx);
     let agent_service = Arc::new(agent_svc);
     let git_service = Arc::new(GitService::new(Arc::clone(&config)));
 
@@ -393,6 +395,14 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
         agent_service,
         git_service,
     };
+
+    // Starts a validation after each generate run. It holds a state clone,
+    // and the state holds the channel's sender, so it never ends by itself:
+    // it is stopped after serving, below.
+    let run_listener = tokio::spawn(routes::spec_runs::handle_finished_runs(
+        state.clone(),
+        run_finished_rx,
+    ));
 
     let public_dir = find_public_dir(config.is_binary_mode);
     let app = build_router(state, public_dir.as_deref());
@@ -457,6 +467,11 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
         info!("Server stopped");
     }
 
+    // Drop the listener's AppState clone too; otherwise the SSE emitter below
+    // would stay alive and the persistence flush would wait forever.
+    run_listener.abort();
+    let _ = run_listener.await;
+
     // After serve completes, all AppState clones (including SSEEmitter Arcs) are dropped.
     // The persist_tx channel closes, causing the background loop to flush and exit.
     info!("Waiting for SSE event persistence to flush...");
@@ -468,9 +483,10 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod router_tests {
-    //! Router-level checks for the SPA fallback and the API 404. They only
-    //! request static files and unknown paths: no handler that touches a
-    //! repository, git or an agent is reached.
+    //! Router-level checks: the SPA fallback, the API 404, attachment uploads,
+    //! the spec generate/validate routes and the run-finished listener. Every
+    //! request is refused or answered before a handler reaches a repository,
+    //! git or an agent.
 
     use super::*;
     use axum::body::Body;
@@ -607,5 +623,346 @@ mod router_tests {
         assert_eq!(upload(&router, "run.exe").await, StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // Spec generate / validate routes. Every request below is refused before
+    // any agent or repository work. As a backstop, the repository is remote
+    // and fake, so a run that got past its checks would still stop at the
+    // workspace lookup, before an agent starts.
+    // ------------------------------------------------------------------------
+
+    use crate::models::sdd::{GapArtifact, GapKind, SpecStage, Validation, ValidationGap};
+    use crate::models::spec::{CreateSpecInput, SpecStatus, UpdateSpecInput};
+    use crate::services::spec_service;
+
+    const STILL_RUNNING: &str = "The agent is still running for this spec. Wait for it to finish.";
+
+    /// `test_state` with the production schema and repository `repo-1`.
+    async fn migrated_test_state(data_dir: &Path) -> AppState {
+        let state = test_state(data_dir);
+        state
+            .db
+            .call(|conn| {
+                crate::db::migrations::run_migrations(conn)?;
+                conn.execute(
+                    "INSERT INTO repositories (id, name, url) \
+                     VALUES ('repo-1', 'Repo', 'https://example.invalid/router-tests.git')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        state
+    }
+
+    /// Creates a spec and applies `update` (server-only fields included, as
+    /// the services set them). Returns its id.
+    async fn seed_spec(state: &AppState, update: UpdateSpecInput) -> String {
+        state
+            .db
+            .call(move |conn| {
+                let spec = spec_service::create_spec(
+                    conn,
+                    &CreateSpecInput {
+                        repository_id: "repo-1".into(),
+                        user_input: "Email alerts for failed runs".into(),
+                        title: None,
+                        agent_type: None,
+                        agent_model: None,
+                        agent_effort: None,
+                    },
+                )?;
+                spec_service::update_spec(conn, &spec.id, &update)?;
+                Ok(spec.id)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn load_spec(state: &AppState, id: &str) -> crate::models::spec::Spec {
+        let id = id.to_string();
+        state
+            .db
+            .call(move |conn| spec_service::get_spec_by_id(conn, &id))
+            .await
+            .unwrap()
+    }
+
+    /// A spec in stage validate with a confirmed brief.
+    fn validate_stage(status: SpecStatus) -> UpdateSpecInput {
+        UpdateSpecInput {
+            stage: Some(SpecStage::Validate),
+            status: Some(status),
+            brief: Some(Some("# Email alerts".into())),
+            brief_confirmed_at: Some(Some("2026-12-11T00:00:00Z".into())),
+            ..Default::default()
+        }
+    }
+
+    fn current_validation() -> Validation {
+        Validation {
+            iteration: 1,
+            coverage: 50,
+            gaps: vec![ValidationGap {
+                id: "V001".into(),
+                kind: GapKind::Missing,
+                artifact: GapArtifact::Tasks,
+                description: "No task sends the email.".into(),
+            }],
+            covered: vec![],
+            created_at: "2026-12-11T00:00:00Z".into(),
+            stale: false,
+        }
+    }
+
+    /// Sends `method path` with an optional JSON body; returns the status and
+    /// the JSON response.
+    async fn send(
+        router: &Router,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let builder = Request::builder().method(method).uri(path);
+        let request = match body {
+            Some(json) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(json.to_string())),
+            None => builder.body(Body::empty()),
+        }
+        .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn validate_needs_a_generated_spec_and_tasks() {
+        let dir = std::env::temp_dir();
+        let state = migrated_test_state(&dir).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Ready)).await;
+        let router = build_router(state, None);
+
+        let (status, body) =
+            send(&router, Method::POST, &format!("/api/specs/{id}/validate"), None).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Generate the spec and tasks before validating.");
+    }
+
+    #[tokio::test]
+    async fn override_validation_needs_a_validation() {
+        let dir = std::env::temp_dir();
+        let state = migrated_test_state(&dir).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Ready)).await;
+        let router = build_router(state, None);
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            &format!("/api/specs/{id}/override-validation"),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Validate the spec before sending it anyway.");
+    }
+
+    #[tokio::test]
+    async fn refine_runs_only_in_the_refine_stage() {
+        let dir = std::env::temp_dir();
+        let state = migrated_test_state(&dir).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Ready)).await;
+        let router = build_router(state.clone(), None);
+
+        let (status, body) =
+            send(&router, Method::POST, &format!("/api/specs/{id}/refine"), None).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["message"],
+            "Only a spec in the refine stage can run refine (stage: validate)."
+        );
+        assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn feedback_while_a_generate_or_validate_run_is_running_is_a_conflict() {
+        let dir = std::env::temp_dir();
+        let state = migrated_test_state(&dir).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Generating)).await;
+        let router = build_router(state.clone(), None);
+
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            &format!("/api/specs/{id}/feedback"),
+            Some(json!({ "message": "Add a task for the toggle" })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["message"], STILL_RUNNING);
+        // The message is not stored: the user sends it again once the run ends.
+        assert!(load_spec(&state, &id).await.generate_messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn editing_the_spec_text_while_a_run_is_running_is_a_conflict() {
+        let dir = std::env::temp_dir();
+        let state = migrated_test_state(&dir).await;
+        let id = seed_spec(&state, validate_stage(SpecStatus::Generating)).await;
+        let router = build_router(state.clone(), None);
+
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            &format!("/api/specs/{id}"),
+            Some(json!({ "final_spec": "# Edited" })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["message"], STILL_RUNNING);
+        assert_eq!(load_spec(&state, &id).await.final_spec, None);
+    }
+
+    #[tokio::test]
+    async fn editing_the_spec_text_after_a_validation_marks_it_stale() {
+        let dir = std::env::temp_dir();
+        let state = migrated_test_state(&dir).await;
+        let id = seed_spec(
+            &state,
+            UpdateSpecInput {
+                validation: Some(Some(current_validation())),
+                validation_override: Some(Some(crate::models::sdd::ValidationOverride {
+                    iteration: 1,
+                    at: "2026-12-11T00:00:00Z".into(),
+                })),
+                ..validate_stage(SpecStatus::Ready)
+            },
+        )
+        .await;
+        let router = build_router(state, None);
+
+        let (status, body) = send(
+            &router,
+            Method::PATCH,
+            &format!("/api/specs/{id}"),
+            Some(json!({ "final_spec": "# Edited" })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["final_spec"], "# Edited");
+        assert_eq!(body["validation"]["stale"], true);
+        assert_eq!(body["validation"]["iteration"], 1);
+        assert!(body["validation_override"].is_null(), "{body}");
+    }
+
+    // ------------------------------------------------------------------------
+    // Run-finished listener (auto-validate)
+    // ------------------------------------------------------------------------
+
+    use crate::agent::AgentEntityContext;
+    use crate::models::sdd::GeneratedTask;
+    use crate::utils::SSEEventType;
+
+    /// A generated spec with one task, ready in stage validate and never
+    /// validated: what a successful generate run leaves behind.
+    fn generated(agent_type: Option<&str>) -> UpdateSpecInput {
+        UpdateSpecInput {
+            agent_type: Some(agent_type.map(String::from)),
+            draft_spec: Some(Some("# Email alerts\n\n## User stories".into())),
+            generated_tasks: Some(vec![GeneratedTask {
+                id: "T001".into(),
+                title: "Confirm a green baseline".into(),
+                description: "Run the tests.".into(),
+                user_story: None,
+                touches: vec!["package.json".into()],
+            }]),
+            ..validate_stage(SpecStatus::Ready)
+        }
+    }
+
+    /// Feeds `contexts` to the listener, closes the channel and waits for it
+    /// to drain.
+    async fn run_listener(state: &AppState, contexts: Vec<AgentEntityContext>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for ctx in contexts {
+            tx.send(ctx).unwrap();
+        }
+        drop(tx);
+        routes::spec_runs::handle_finished_runs(state.clone(), rx).await;
+    }
+
+    #[tokio::test]
+    async fn listener_reports_a_validation_that_cannot_start() {
+        let dir = std::env::temp_dir();
+        let state = migrated_test_state(&dir).await;
+        // MiniMax cannot run specs: the run is refused at its first check.
+        let id = seed_spec(&state, generated(Some("minimax"))).await;
+
+        run_listener(&state, vec![AgentEntityContext::Spec { spec_id: id.clone() }]).await;
+
+        let errors: Vec<String> = state
+            .sse_emitter
+            .get_history(&id)
+            .await
+            .into_iter()
+            .filter(|e| matches!(e.event_type, SSEEventType::Error))
+            .map(|e| e.data["message"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("Could not start validation: "),
+            "{}",
+            errors[0]
+        );
+        assert!(errors[0].contains("minimax"), "{}", errors[0]);
+        let spec = load_spec(&state, &id).await;
+        assert_eq!(spec.status, SpecStatus::Ready);
+        assert!(spec.validation.is_none());
+    }
+
+    #[tokio::test]
+    async fn listener_ignores_tasks_and_specs_that_need_no_validation() {
+        let dir = std::env::temp_dir();
+        let state = migrated_test_state(&dir).await;
+        // Already validated, so nothing to do (and no agent may start).
+        let validated = seed_spec(
+            &state,
+            UpdateSpecInput {
+                validation: Some(Some(current_validation())),
+                ..generated(None)
+            },
+        )
+        .await;
+        // A refine run ended: refine has no follow-up run.
+        let refining = seed_spec(&state, UpdateSpecInput::default()).await;
+
+        run_listener(
+            &state,
+            vec![
+                AgentEntityContext::Task { task_id: "task-1".into() },
+                AgentEntityContext::Spec { spec_id: validated.clone() },
+                AgentEntityContext::Spec { spec_id: refining.clone() },
+                AgentEntityContext::Spec { spec_id: "deleted-spec".into() },
+            ],
+        )
+        .await;
+
+        for id in [&validated, &refining, "task-1", "deleted-spec"] {
+            assert!(state.sse_emitter.get_history(id).await.is_empty(), "{id}");
+        }
+        assert_eq!(load_spec(&state, &validated).await.status, SpecStatus::Ready);
+        assert_eq!(load_spec(&state, &refining).await.status, SpecStatus::Draft);
     }
 }

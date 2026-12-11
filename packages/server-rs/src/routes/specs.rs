@@ -1,7 +1,9 @@
 //! Spec management routes.
 //!
 //! Implements CRUD plus lifecycle endpoints for the Spec Agent feature:
-//! refine, feedback, cancel, approve, and SSE log streaming.
+//! refine, confirm/reopen brief, generate, validate, override, feedback,
+//! cancel, approve, and SSE log streaming. Generate/validate runs live in
+//! [`super::spec_runs`].
 
 use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
@@ -24,7 +26,6 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tracing::{info, warn};
 
-use crate::agent::cli_prompts;
 use crate::agent::sdd_prompts::{
     build_refine_prompt, FileAttachment, RefinePromptInput, TextAttachment, MAX_INLINE_TEXT_BYTES,
 };
@@ -33,6 +34,7 @@ use crate::agent::{CLIRunnerOptions, AgentEntityContext};
 use crate::error::AppError;
 use crate::models::sdd::{SpecAttachment, SpecStage};
 use crate::models::spec::{ensure_spec_agent, CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
+use crate::routes::spec_runs;
 use crate::services::agent_service::RunnerOptions;
 use crate::services::{repo_service, spec_attachment_service, spec_service, task_service};
 use crate::utils::agent_validation;
@@ -87,6 +89,9 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/approve", post(approve_spec))
         .route("/{id}/confirm-brief", post(confirm_brief))
         .route("/{id}/reopen-brief", post(reopen_brief))
+        .route("/{id}/generate", post(generate_spec))
+        .route("/{id}/validate", post(validate_spec))
+        .route("/{id}/override-validation", post(override_validation))
         .route("/{id}/logs", get(spec_logs_stream))
         // Attachments (uploads need more than axum's 2 MB default body limit)
         .route(
@@ -268,6 +273,11 @@ async fn get_spec(
 }
 
 /// PATCH /api/specs/:id - Update spec fields.
+///
+/// In stage generate or validate, a new spec text (`final_spec`) is refused
+/// while a run is going (409), and otherwise makes the validation stale (the
+/// override goes with it): the check, the update and the stale mark run in
+/// one `db.call`, so no run can start in between.
 async fn update_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -287,7 +297,19 @@ async fn update_spec(
     let spec_id = id.clone();
     let spec = state
         .db
-        .call(move |conn| spec_service::update_spec(conn, &spec_id, &input))
+        .call(move |conn| {
+            let current = spec_service::get_spec_by_id(conn, &spec_id)?;
+            let edits_generated_spec = input.final_spec.is_some()
+                && matches!(current.stage, SpecStage::Generate | SpecStage::Validate);
+            if edits_generated_spec && current.status == SpecStatus::Generating {
+                return Err(AppError::Conflict(spec_service::AGENT_STILL_RUNNING.to_string()));
+            }
+            let updated = spec_service::update_spec(conn, &spec_id, &input)?;
+            if edits_generated_spec {
+                return spec_service::mark_validation_stale(conn, &spec_id);
+            }
+            Ok(updated)
+        })
         .await?;
 
     state
@@ -347,16 +369,13 @@ async fn delete_spec(
 // Lifecycle handlers
 // ============================================================================
 
-/// POST /api/specs/:id/refine - Start or continue refining a spec.
+/// POST /api/specs/:id/refine - Start or retry a refine turn.
 ///
-/// In stage `refine` this starts one read-only Q&A turn (see
-/// [`refine_stage_prompt`]) for a spec that is `draft` (start) or `failed` /
-/// `cancelled` (retry). In other stages it validates status (draft,
-/// generating, or ready without a task) and runs the legacy spec prompt.
-///
-/// Either way it resolves the workspace, builds the prompt and runner
-/// options, and only then sets the status to generating and starts the
-/// agent. A failed lookup therefore leaves the spec as it was.
+/// Only a spec in stage `refine` runs refine, checked before anything else.
+/// The turn is one read-only Q&A run (see [`refine_stage_prompt`]) for a spec
+/// that is `draft` (start) or `failed` / `cancelled` (retry). It resolves the
+/// workspace, builds the prompt and runner options, and only then claims the
+/// turn and starts the agent, so a failed lookup leaves the spec as it was.
 async fn refine_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -369,19 +388,15 @@ async fn refine_spec(
         .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
         .await?;
 
-    // Validate status (in stage refine `begin_refine_turn` checks it again,
-    // atomically, after the slow lookups below).
-    if spec.stage == SpecStage::Refine {
-        spec_service::ensure_can_start_refine(&spec)?;
-    } else if spec.status != SpecStatus::Draft
-        && spec.status != SpecStatus::Generating
-        && !(spec.status == SpecStatus::Ready && spec.task_id.is_none())
-    {
+    if spec.stage != SpecStage::Refine {
         return Err(AppError::Validation(format!(
-            "Cannot refine spec with status: {}. Valid statuses: draft, generating, ready without task",
-            spec.status
+            "Only a spec in the refine stage can run refine (stage: {}).",
+            spec.stage
         )));
     }
+    // `begin_refine_turn` checks the status again, atomically, after the
+    // slow lookups below.
+    spec_service::ensure_can_start_refine(&spec)?;
 
     // start_agent would reject a second run, but only after the status flip.
     if state.agent_service.is_running(&id).await {
@@ -391,19 +406,11 @@ async fn refine_spec(
     }
 
     let setup = prepare_spec_run(&state, &spec).await?;
-
-    if spec.stage == SpecStage::Refine {
-        let attachments = load_refine_attachments(&state, &id).await?;
-        // Everything slow is done: claim the turn (re-checks stage and status).
-        let started = begin_refine_turn(&state, &id, None).await?;
-        let runner_options = refine_runner_options(&state, &started.spec, setup, &attachments);
-        start_spec_agent(&state, &id, started.previous_status, runner_options).await?;
-    } else {
-        let prompt = refine_prompt(&spec, setup.repo_context.as_deref(), &setup.cwd_str());
-        let runner_options = spec_runner_options(&id, setup, prompt, vec![]);
-        // Everything that can fail has been resolved: mark the spec generating.
-        launch_spec_run(&state, &id, spec.status.clone(), runner_options).await?;
-    }
+    let attachments = load_refine_attachments(&state, &id).await?;
+    // Everything slow is done: claim the turn (re-checks stage and status).
+    let started = begin_refine_turn(&state, &id, None).await?;
+    let runner_options = refine_runner_options(&state, &started.spec, setup, &attachments);
+    start_spec_agent(&state, &id, started.previous_status, runner_options).await?;
 
     Ok(Json(json!({
         "status": "generating",
@@ -411,13 +418,18 @@ async fn refine_spec(
     })))
 }
 
-/// POST /api/specs/:id/feedback - Send feedback to the spec agent.
+/// POST /api/specs/:id/feedback - Send the user's message to the spec agent.
 ///
-/// In stage `refine` the message is the user's answer: it is refused while
-/// the agent is still running (its stdin may be closed, so the answer would
-/// be lost), otherwise it is saved to the conversation and a new refine turn
-/// starts. In other stages: if the agent is running, sends feedback directly;
-/// if not, relaunches the agent with a resume prompt incorporating it.
+/// Refused while the spec's agent is running or starting (see
+/// [`ensure_can_answer`]), and in any stage past validate. Otherwise:
+/// - stage `refine`: the message is the user's answer; it is saved to the
+///   conversation and a new refine turn starts;
+/// - stage `generate` / `validate`: the message is a requested change; it is
+///   saved to `generate_messages` and generate re-runs with it (validate then
+///   follows on its own).
+///
+/// Either way the message is stored before the agent starts, so a failed
+/// start does not lose it.
 async fn send_feedback(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -430,6 +442,29 @@ async fn send_feedback(
         .filter(|m| !m.is_empty())
         .ok_or_else(|| AppError::Validation("Message is required".to_string()))?;
 
+    let spec_id = id.clone();
+    let spec = state
+        .db
+        .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
+        .await?;
+
+    let agent_running = state.agent_service.is_running(&id).await;
+    // Early, cheap refusal before the slow lookups; `begin_refine_turn` /
+    // `begin_generate_run` check again atomically. `generating` without a
+    // tracked agent is the moment between the status flip and `start_agent`.
+    ensure_can_answer(
+        &spec.stage,
+        agent_running || spec.status == SpecStatus::Generating,
+    )?;
+
+    if spec.stage != SpecStage::Refine {
+        spec_runs::start_generate(&state, &id, Some(message)).await?;
+        return Ok(Json(json!({
+            "status": "agent_resumed",
+            "message": "Agent resumed with your feedback"
+        })));
+    }
+
     // Store user chat message for history (don't broadcast — frontend shows optimistically)
     let user_chat_event = SSEEvent {
         event_type: SSEEventType::ChatMessage,
@@ -441,75 +476,18 @@ async fn send_feedback(
         }),
     };
 
-    let spec_id = id.clone();
-    let spec = state
-        .db
-        .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
-        .await?;
-
-    let agent_running = state.agent_service.is_running(&id).await;
-    // Early, cheap refusal before the slow lookups; in stage refine
-    // `begin_refine_turn` checks again atomically. `generating` without a
-    // tracked agent is the moment between the status flip and `start_agent`.
-    ensure_can_answer(
-        &spec.stage,
-        agent_running || spec.status == SpecStatus::Generating,
-    )?;
-
-    if spec.stage == SpecStage::Refine {
-        let setup = prepare_spec_run(&state, &spec).await?;
-        let attachments = load_refine_attachments(&state, &id).await?;
-
-        // Everything slow is done: claim the turn and save the answer in one
-        // transaction (refused if the stage or status changed meanwhile, e.g.
-        // a confirm or a second answer). The answer is saved before the agent
-        // starts, so a failed start does not lose it. The prompt (pure, no
-        // I/O) is built from the conversation exactly as stored.
-        let started = begin_refine_turn(&state, &id, Some(message.clone())).await?;
-        state.sse_emitter.store_event(&id, user_chat_event).await;
-
-        let runner_options = refine_runner_options(&state, &started.spec, setup, &attachments);
-        start_spec_agent(&state, &id, started.previous_status, runner_options).await?;
-
-        return Ok(Json(json!({
-            "status": "agent_resumed",
-            "message": "Agent resumed with your feedback"
-        })));
-    }
-
-    // If agent is running, send feedback directly
-    if agent_running {
-        state.agent_service.send_feedback(&id, &message).await?;
-        state.sse_emitter.store_event(&id, user_chat_event).await;
-
-        state
-            .data_emitter
-            .emit_change("spec", "updated", Some(&id));
-
-        return Ok(Json(json!({ "status": "feedback_sent" })));
-    }
-
-    // Agent is NOT running — relaunch with resume prompt
-
-    // Don't allow resume for terminal statuses
-    let is_terminal = matches!(spec.status, SpecStatus::Failed | SpecStatus::Cancelled)
-        || (spec.status == SpecStatus::Ready && spec.task_id.is_some());
-    if is_terminal {
-        return Err(AppError::Validation(format!(
-            "Spec is in {} status. Cannot resume the agent.",
-            spec.status
-        )));
-    }
-
     let setup = prepare_spec_run(&state, &spec).await?;
-    let prompt = resume_prompt(&spec, &message, setup.repo_context.as_deref(), &setup.cwd_str());
-    let runner_options = spec_runner_options(&id, setup, prompt, vec![]);
+    let attachments = load_refine_attachments(&state, &id).await?;
 
-    // Everything that can fail has been resolved: store the user message and
-    // mark the spec generating.
+    // Everything slow is done: claim the turn and save the answer in one
+    // transaction (refused if the stage or status changed meanwhile, e.g.
+    // a confirm or a second answer). The prompt (pure, no I/O) is built from
+    // the conversation exactly as stored.
+    let started = begin_refine_turn(&state, &id, Some(message)).await?;
     state.sse_emitter.store_event(&id, user_chat_event).await;
 
-    launch_spec_run(&state, &id, spec.status.clone(), runner_options).await?;
+    let runner_options = refine_runner_options(&state, &started.spec, setup, &attachments);
+    start_spec_agent(&state, &id, started.previous_status, runner_options).await?;
 
     Ok(Json(json!({
         "status": "agent_resumed",
@@ -519,7 +497,13 @@ async fn send_feedback(
 
 /// POST /api/specs/:id/confirm-brief - Confirm the proposed brief (body
 /// `{ "brief": string | null }`: the user's edit, or `null` to keep the
-/// stored text) and move the spec to stage `generate`.
+/// stored text), move the spec to stage `generate` and start generating.
+///
+/// The run's agent and workspace are resolved first, so an agent that cannot
+/// run refuses the confirm and nothing changes. Once confirmed, the confirm
+/// stands: if the generate run then fails to start, the error goes to the
+/// spec's log and the response is still the spec as stored (Retry starts
+/// generate again).
 async fn confirm_brief(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -530,8 +514,32 @@ async fn confirm_brief(
     let spec_id = id.clone();
     let spec = state
         .db
+        .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
+        .await?;
+    let setup = prepare_spec_run(&state, &spec).await?;
+
+    let spec_id = id.clone();
+    let confirmed = state
+        .db
         .call(move |conn| spec_service::confirm_brief(conn, &spec_id, body.brief.as_deref()))
         .await?;
+
+    let spec = match spec_runs::launch_generate(&state, &id, setup, None).await {
+        Ok(spec) => spec,
+        Err(e) => {
+            warn!(id = %id, error = %e, "Could not start generate after the brief was confirmed");
+            state
+                .sse_emitter
+                .emit_error(&id, &format!("Could not start generate: {e}"))
+                .await;
+            let spec_id = id.clone();
+            state
+                .db
+                .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
+                .await
+                .unwrap_or(confirmed)
+        }
+    };
 
     state
         .data_emitter
@@ -561,7 +569,56 @@ async fn reopen_brief(
     Ok(Json(spec))
 }
 
-/// POST /api/specs/:id/cancel - Cancel spec refinement.
+/// POST /api/specs/:id/generate - Start a generate run (the first after a
+/// confirm whose start failed, or a retry). A pending adjustment, the user's
+/// last message, is applied.
+async fn generate_spec(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    info!(id = %id, "POST /specs/:id/generate");
+
+    spec_runs::start_generate(&state, &id, None).await?;
+
+    Ok(Json(json!({ "status": "generating" })))
+}
+
+/// POST /api/specs/:id/validate - Start a validate run over the current spec
+/// and tasks (a retry, or "Validate again" after the user edited the spec).
+async fn validate_spec(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    info!(id = %id, "POST /specs/:id/validate");
+
+    spec_runs::start_validate(&state, &id).await?;
+
+    Ok(Json(json!({ "status": "generating" })))
+}
+
+/// POST /api/specs/:id/override-validation - "Send anyway": record that the
+/// user accepts the open gaps of the current validation.
+async fn override_validation(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Spec>, AppError> {
+    info!(id = %id, "POST /specs/:id/override-validation");
+
+    let spec_id = id.clone();
+    let spec = state
+        .db
+        .call(move |conn| spec_service::record_validation_override(conn, &spec_id))
+        .await?;
+
+    state
+        .data_emitter
+        .emit_change("spec", "updated", Some(&id));
+
+    Ok(Json(spec))
+}
+
+/// POST /api/specs/:id/cancel - Cancel the spec's agent run (refine,
+/// generate or validate).
 ///
 /// Only a `generating` spec can be cancelled: sets status to cancelled
 /// atomically, then cancels the running agent. Returns 404 if the spec does
@@ -596,7 +653,7 @@ async fn cancel_spec(
     // Emit SSE events
     state
         .sse_emitter
-        .emit_error(&id, "Spec refinement canceled by user")
+        .emit_error(&id, "Agent run canceled by user")
         .await;
     state.sse_emitter.emit_status(&id, "cancelled").await;
 
@@ -854,16 +911,17 @@ async fn spec_logs_stream(
 
 /// What every spec run needs, resolved before anything changes, so a failed
 /// lookup leaves the spec as it was.
-struct SpecRunSetup {
+pub(crate) struct SpecRunSetup {
     agent_type: AgentType,
     model: Option<String>,
     effort: Option<String>,
     workspace_path: PathBuf,
-    repo_context: Option<String>,
+    pub(crate) repo_context: Option<String>,
 }
 
 impl SpecRunSetup {
-    fn cwd_str(&self) -> String {
+    /// The workspace path as the prompts show it.
+    pub(crate) fn cwd_str(&self) -> String {
         self.workspace_path.to_str().unwrap_or("").to_string()
     }
 }
@@ -871,7 +929,7 @@ impl SpecRunSetup {
 /// Resolves the agent, model/effort and workspace for a spec run. Only agents
 /// that run read-only may run a spec; stale model/effort values the detected
 /// agent no longer offers are dropped (with a warning in the spec log).
-async fn prepare_spec_run(state: &AppState, spec: &Spec) -> Result<SpecRunSetup, AppError> {
+pub(crate) async fn prepare_spec_run(state: &AppState, spec: &Spec) -> Result<SpecRunSetup, AppError> {
     let agent_type = spec_agent_type(spec.agent_type.as_deref())?;
 
     let (model, effort) = agent_validation::resolve_agent_config_for_run(
@@ -913,7 +971,7 @@ async fn prepare_spec_run(state: &AppState, spec: &Spec) -> Result<SpecRunSetup,
 
 /// Runner options for a spec run. Spec agents are always CLIs (see
 /// `ensure_spec_agent`) and always run read-only.
-fn spec_runner_options(
+pub(crate) fn spec_runner_options(
     id: &str,
     setup: SpecRunSetup,
     prompt: String,
@@ -945,19 +1003,6 @@ fn refine_runner_options(
     spec_runner_options(&spec.id, setup, prompt, read_dirs)
 }
 
-/// Marks the spec `generating` and starts its agent (legacy, non-refine
-/// runs). If the start fails the status goes back to `previous` and the start
-/// error is returned.
-async fn launch_spec_run(
-    state: &AppState,
-    id: &str,
-    previous: SpecStatus,
-    runner_options: RunnerOptions,
-) -> Result<(), AppError> {
-    set_generating(state, id).await?;
-    start_spec_agent(state, id, previous, runner_options).await
-}
-
 /// Claims a refine turn (see `spec_service::begin_refine_turn`): one
 /// transaction that re-checks stage and status, appends `answer` if given and
 /// sets `generating`.
@@ -974,9 +1019,9 @@ async fn begin_refine_turn(
 }
 
 /// Starts the agent of a spec already marked `generating` and tells its log
-/// stream. If the start fails the status goes back to `previous` and the
-/// start error is returned.
-async fn start_spec_agent(
+/// stream. If the start fails the spec is put back (see
+/// [`restore_status_after_failed_start`]) and the start error is returned.
+pub(crate) async fn start_spec_agent(
     state: &AppState,
     id: &str,
     previous: SpecStatus,
@@ -997,22 +1042,33 @@ async fn start_spec_agent(
     Ok(())
 }
 
-/// In stage `refine` the user may only answer once the agent has finished
-/// its turn: the CLIs that read the prompt from stdin until EOF would never
-/// see an answer sent mid-run. Other stages keep today's behavior (feedback
-/// goes straight to a running agent).
+/// Whether the user may send a message to the spec agent now. Only the
+/// refine, generate and validate stages take messages, and only once the
+/// agent has finished its run (`agent_running`: tracked, or the spec is
+/// `generating`): the CLIs that read the prompt from stdin until EOF would
+/// never see a message sent mid-run, so the message starts the next run.
 fn ensure_can_answer(stage: &SpecStage, agent_running: bool) -> Result<(), AppError> {
-    if *stage == SpecStage::Refine && agent_running {
-        return Err(AppError::Conflict(spec_service::AGENT_STILL_THINKING.to_string()));
+    match stage {
+        SpecStage::Refine if agent_running => {
+            Err(AppError::Conflict(spec_service::AGENT_STILL_THINKING.to_string()))
+        }
+        SpecStage::Generate | SpecStage::Validate if agent_running => {
+            Err(AppError::Conflict(spec_service::AGENT_STILL_RUNNING.to_string()))
+        }
+        SpecStage::Refine | SpecStage::Generate | SpecStage::Validate => Ok(()),
+        other => Err(AppError::Validation(format!(
+            "This spec no longer takes messages (stage: {other})."
+        ))),
     }
-    Ok(())
 }
 
 /// Text of the synthetic `complete` event the log stream sends for a `ready`
-/// spec: a refine spec is waiting for the user, a legacy one was approved.
+/// spec: a refine spec is waiting for the user, a generate or validate run
+/// finished, a legacy one was approved.
 fn ready_complete_message(stage: &SpecStage) -> &'static str {
     match stage {
         SpecStage::Refine => "Waiting for your answer",
+        SpecStage::Generate | SpecStage::Validate => "Run finished",
         _ => "Spec approved and task created",
     }
 }
@@ -1132,33 +1188,13 @@ fn refine_stage_prompt(
     })
 }
 
-/// Marks a spec `generating` (legacy runs; [`start_spec_agent`] then tells
-/// its log stream). Called only once every lookup a run needs has succeeded.
-async fn set_generating(state: &AppState, id: &str) -> Result<(), AppError> {
-    let spec_id = id.to_string();
-    state
-        .db
-        .call(move |conn| {
-            spec_service::update_spec(
-                conn,
-                &spec_id,
-                &UpdateSpecInput {
-                    status: Some(SpecStatus::Generating),
-                    ..Default::default()
-                },
-            )
-        })
-        .await?;
-    Ok(())
-}
-
-/// Undoes [`set_generating`] / `begin_refine_turn` after `start_agent`
-/// failed (see `spec_service::restore_after_failed_start`): a refine-stage
-/// spec becomes `failed` so Retry re-runs the turn with the answer already
-/// stored; other stages go back to `previous` (draft, or ready if it had a
-/// draft). If an agent is running for the spec, a concurrent request started
-/// it and `generating` is accurate, so nothing changes. Best effort: the
-/// caller returns the start error either way.
+/// Undoes a `begin_*` claim (refine turn, generate or validate run) after
+/// `start_agent` failed (see `spec_service::restore_after_failed_start`): the
+/// spec becomes `failed`, so Retry re-runs it with the answer or adjustment
+/// already stored; other stages go back to `previous`. If an agent is running
+/// for the spec, a concurrent request started it and `generating` is
+/// accurate, so nothing changes. Best effort: the caller returns the start
+/// error either way.
 async fn restore_status_after_failed_start(state: &AppState, id: &str, previous: SpecStatus) {
     if state.agent_service.is_running(id).await {
         return;
@@ -1189,23 +1225,6 @@ fn spec_agent_type(agent_type: Option<&str>) -> Result<AgentType, AppError> {
         Some(agent) => agent.parse::<AgentType>().map_err(AppError::Validation),
         None => Ok(AgentType::ClaudeCode),
     }
-}
-
-/// The prompt for a refine run: improve the current spec, or write the first
-/// one when there is none yet.
-fn refine_prompt(spec: &Spec, repo_context: Option<&str>, cwd: &str) -> String {
-    match spec.current_spec() {
-        Some(current) => {
-            cli_prompts::build_spec_refine_prompt(&spec.user_input, current, repo_context, Some(cwd))
-        }
-        None => cli_prompts::build_spec_prompt(&spec.user_input, repo_context, Some(cwd)),
-    }
-}
-
-/// The prompt for a run relaunched with the user's feedback.
-fn resume_prompt(spec: &Spec, message: &str, repo_context: Option<&str>, cwd: &str) -> String {
-    let current = spec.current_spec().unwrap_or("");
-    cli_prompts::build_spec_resume_prompt(&spec.user_input, current, message, repo_context, Some(cwd))
 }
 
 /// Builds a repository context string from a Repository model.
@@ -1277,27 +1296,6 @@ mod tests {
     }
 
     #[test]
-    fn refine_prompt_starts_from_the_users_edit() {
-        let prompt = refine_prompt(&spec(Some("OLD DRAFT"), Some("USER EDIT")), None, "/repo");
-        assert!(prompt.contains("USER EDIT"));
-        assert!(!prompt.contains("OLD DRAFT"));
-    }
-
-    #[test]
-    fn refine_prompt_uses_the_draft_when_there_is_no_edit() {
-        let prompt = refine_prompt(&spec(Some("OLD DRAFT"), None), None, "/repo");
-        assert!(prompt.contains("OLD DRAFT"));
-    }
-
-    #[test]
-    fn refine_prompt_writes_a_first_spec_when_there_is_none() {
-        let first = refine_prompt(&spec(None, None), None, "/repo");
-        let blank = refine_prompt(&spec(Some("   "), None), None, "/repo");
-        assert_eq!(blank, first);
-        assert!(!first.contains("Current Spec"));
-    }
-
-    #[test]
     fn spec_agent_type_defaults_to_claude_code_and_parses_allowed_agents() {
         assert_eq!(spec_agent_type(None).unwrap(), AgentType::ClaudeCode);
         assert_eq!(spec_agent_type(Some("codex")).unwrap(), AgentType::Codex);
@@ -1314,14 +1312,6 @@ mod tests {
                 "{agent:?}"
             );
         }
-    }
-
-    #[test]
-    fn resume_prompt_starts_from_the_users_edit() {
-        let prompt = resume_prompt(&spec(Some("OLD DRAFT"), Some("USER EDIT")), "add tests", None, "/repo");
-        assert!(prompt.contains("USER EDIT"));
-        assert!(!prompt.contains("OLD DRAFT"));
-        assert!(prompt.contains("add tests"));
     }
 
     // ------------------------------------------------------------------------
@@ -1348,16 +1338,40 @@ mod tests {
     }
 
     #[test]
-    fn ensure_can_answer_keeps_todays_behavior_outside_refine() {
-        for stage in [SpecStage::Generate, SpecStage::Validate, SpecStage::Sent, SpecStage::Closed] {
-            assert!(ensure_can_answer(&stage, true).is_ok(), "{stage}");
+    fn ensure_can_answer_waits_for_a_generate_or_validate_run_to_finish() {
+        for stage in [SpecStage::Generate, SpecStage::Validate] {
+            match ensure_can_answer(&stage, true) {
+                Err(AppError::Conflict(msg)) => assert_eq!(
+                    msg,
+                    "The agent is still running for this spec. Wait for it to finish.",
+                    "{stage}"
+                ),
+                other => panic!("{stage}: expected a conflict, got {other:?}"),
+            }
             assert!(ensure_can_answer(&stage, false).is_ok(), "{stage}");
+        }
+    }
+
+    #[test]
+    fn ensure_can_answer_refuses_messages_past_validate() {
+        for stage in [SpecStage::Sent, SpecStage::Closed] {
+            for running in [true, false] {
+                match ensure_can_answer(&stage, running) {
+                    Err(AppError::Validation(msg)) => assert_eq!(
+                        msg,
+                        format!("This spec no longer takes messages (stage: {stage}).")
+                    ),
+                    other => panic!("{stage}: expected a validation error, got {other:?}"),
+                }
+            }
         }
     }
 
     #[test]
     fn ready_message_depends_on_the_stage() {
         assert_eq!(ready_complete_message(&SpecStage::Refine), "Waiting for your answer");
+        assert_eq!(ready_complete_message(&SpecStage::Generate), "Run finished");
+        assert_eq!(ready_complete_message(&SpecStage::Validate), "Run finished");
         assert_eq!(ready_complete_message(&SpecStage::Sent), "Spec approved and task created");
     }
 
