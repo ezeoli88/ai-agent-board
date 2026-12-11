@@ -6,13 +6,15 @@ use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
-use crate::agent::sdd_output::{parse_refine_result, RefineResult};
+use crate::agent::sdd_output::{
+    parse_generate_result, parse_refine_result, parse_validate_result, GenerateResult, RefineResult, ValidateResult,
+};
 use crate::agent::{AgentEntityContext, APIAgentRunner, APIRunnerOptions, CLIAgentRunner, CLIRunnerOptions};
 use crate::db::Database;
 use crate::error::AppError;
 use crate::models::sdd::SpecStage;
 use crate::models::task::TaskStatus;
-use crate::models::spec::SpecStatus;
+use crate::models::spec::{Spec, SpecStatus};
 use crate::services::git_service::GitService;
 use crate::services::task_service::AgentOutcome;
 use crate::services::{task_service, spec_service};
@@ -81,6 +83,8 @@ pub struct AgentService {
     sse_emitter: Arc<SSEEmitter>,
     data_emitter: Arc<DataEventEmitter>,
     db: Option<Database>,
+    /// Told about every run that ended, once it is no longer active.
+    run_finished: Option<tokio::sync::mpsc::UnboundedSender<AgentEntityContext>>,
 }
 
 impl AgentService {
@@ -92,7 +96,14 @@ impl AgentService {
             sse_emitter,
             data_emitter,
             db: None,
+            run_finished: None,
         }
+    }
+
+    /// Sets the channel that is sent the context of every run that ended.
+    /// Call it before the service is shared.
+    pub fn set_run_finished_sender(&mut self, tx: tokio::sync::mpsc::UnboundedSender<AgentEntityContext>) {
+        self.run_finished = Some(tx);
     }
 
     /// Sets the database reference for task status updates on agent completion.
@@ -187,6 +198,7 @@ impl AgentService {
         let active_agents = Arc::clone(&self.active_agents);
         let _agent_logs = Arc::clone(&self.agent_logs);
         let db = self.db.clone();
+        let run_finished = self.run_finished.clone();
         let entity_id_bg = entity_id.clone();
         let entity_context_bg = entity_context.clone();
 
@@ -216,6 +228,10 @@ impl AgentService {
                 let mut agents = active_agents.write().await;
                 agents.remove(&entity_id_bg);
             }
+
+            // After the removal, so a listener that starts the next run does
+            // not hit "Agent is already running".
+            notify_run_finished(&run_finished, entity_context_bg);
         });
 
         info!(
@@ -446,9 +462,10 @@ async fn record_task_outcome(db: &Option<Database>, task_id: &str, outcome: Agen
 
 /// Handles completion of a spec agent run.
 ///
-/// A successful run of a spec in stage `refine` is one Q&A turn: its output
-/// must end with a `REFINE_STATE` block (see [`handle_refine_success`]). Runs
-/// in other stages, and failed runs, are handled as before.
+/// A successful run is parsed and stored according to the stage of the spec:
+/// `refine` (one Q&A turn), `generate` (spec and tasks) or `validate` (a
+/// validation pass). See [`handle_spec_success`]. Failed runs mark the spec
+/// `failed`.
 async fn handle_spec_completion(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     spec_id: &str,
@@ -458,23 +475,7 @@ async fn handle_spec_completion(
     match result {
         Ok(res) if res.success => {
             info!(spec_id = %spec_id, "Spec agent completed successfully");
-            if spec_stage(db, spec_id).await == Some(SpecStage::Refine) {
-                handle_refine_success(res, spec_id, sse, db).await;
-                return;
-            }
-
-            let spec_content = res
-                .summary
-                .as_deref()
-                .and_then(extract_spec_from_output)
-                .or_else(|| res.summary.clone());
-
-            if !record_spec_outcome(db, spec_id, SpecStatus::Ready, spec_content, None).await {
-                return;
-            }
-
-            sse.emit_status(spec_id, "ready").await;
-            sse.emit_complete(spec_id, None, res.summary.as_deref()).await;
+            handle_spec_success(res, spec_id, sse, db).await;
         }
         Ok(res) => {
             let err = res.error.as_deref().unwrap_or("Unknown error");
@@ -501,6 +502,17 @@ async fn handle_spec_completion(
     }
 }
 
+/// Tells the run-finished listener, if any, that a run ended. A closed
+/// channel is ignored: nobody is listening.
+fn notify_run_finished(
+    tx: &Option<tokio::sync::mpsc::UnboundedSender<AgentEntityContext>>,
+    ctx: AgentEntityContext,
+) {
+    if let Some(tx) = tx {
+        let _ = tx.send(ctx);
+    }
+}
+
 /// The stage of a spec, or `None` when there is no database or the spec
 /// cannot be read (e.g. it was deleted mid-run; the default path then finds
 /// no row to update and emits nothing).
@@ -523,36 +535,77 @@ fn refine_outcome(output: Option<&str>) -> Result<RefineResult, String> {
         .and_then(parse_refine_result)
 }
 
-/// The text a refine turn's block is parsed from: the agent's whole final
-/// text, or the summary when the runner gave none (the summary can be cut to
-/// the last lines, which may drop the block's markers).
-fn refine_output(res: &crate::agent::AgentRunResult) -> Option<&str> {
+/// The text a run's blocks are parsed from: the agent's whole final text, or
+/// the summary when the runner gave none (the summary can be cut to the last
+/// lines, which may drop the block's markers).
+fn final_output(res: &crate::agent::AgentRunResult) -> Option<&str> {
     res.final_text.as_deref().or(res.summary.as_deref())
 }
 
-/// Finishes one refine turn: stores the agent's question or proposed brief
-/// and sets `ready`, or marks the run `failed` with a readable reason when
-/// the output has no valid `REFINE_STATE` block, so the user can retry.
-async fn handle_refine_success(
+/// A successful run's parsed output, by stage.
+enum StageResult {
+    Refine(RefineResult),
+    Generate(GenerateResult),
+    Validate(ValidateResult),
+}
+
+/// Parses a successful run's output for the stage the spec is in. The error
+/// is the text of the error event.
+fn parse_stage_output(stage: Option<SpecStage>, output: Option<&str>) -> Result<StageResult, String> {
+    let invalid = |what: &str, reason: String| format!("{what} output was invalid: {reason}");
+    match stage {
+        Some(SpecStage::Refine) => refine_outcome(output)
+            .map(StageResult::Refine)
+            .map_err(|r| invalid("Refine", r)),
+        Some(SpecStage::Generate) => output
+            .ok_or_else(|| "missing GENERATED_SPEC block".to_string())
+            .and_then(parse_generate_result)
+            .map(StageResult::Generate)
+            .map_err(|r| invalid("Generate", r)),
+        Some(SpecStage::Validate) => output
+            .ok_or_else(|| "missing VALIDATION block".to_string())
+            .and_then(parse_validate_result)
+            .map(StageResult::Validate)
+            .map_err(|r| invalid("Validate", r)),
+        Some(other) => Err(format!("Spec run finished in stage {other}, which runs no agent")),
+        None => Err("Could not read the spec after its agent run".to_string()),
+    }
+}
+
+/// Finishes a successful run: stores the parsed result and sets `ready`, or
+/// marks the run `failed` with a readable reason when the output is unusable
+/// or cannot be saved, so the user can retry.
+async fn handle_spec_success(
     res: &crate::agent::AgentRunResult,
     spec_id: &str,
     sse: &Arc<SSEEmitter>,
     db: &Option<Database>,
 ) {
-    match refine_outcome(refine_output(res)) {
-        Ok(outcome) => {
-            if !record_refine_result(db, spec_id, outcome).await {
+    let stage = spec_stage(db, spec_id).await;
+    match parse_stage_output(stage, final_output(res)) {
+        Ok(parsed) => {
+            let stored = match parsed {
+                StageResult::Refine(r) => {
+                    store_result(db, spec_id, sse, "refine", move |conn, id| spec_service::apply_refine_result(conn, id, &r)).await
+                }
+                StageResult::Generate(r) => {
+                    store_result(db, spec_id, sse, "generate", move |conn, id| spec_service::apply_generate_result(conn, id, &r)).await
+                }
+                StageResult::Validate(r) => {
+                    store_result(db, spec_id, sse, "validate", move |conn, id| spec_service::apply_validate_result(conn, id, &r)).await
+                }
+            };
+            if !stored {
                 return;
             }
             sse.emit_status(spec_id, "ready").await;
             sse.emit_complete(spec_id, None, res.summary.as_deref()).await;
         }
-        Err(reason) => {
-            let err = format!("Refine output was invalid: {reason}");
+        Err(err) => {
             if !record_spec_outcome(db, spec_id, SpecStatus::Failed, None, Some(err.clone())).await {
                 return;
             }
-            warn!(spec_id = %spec_id, error = %err, "Refine run failed");
+            warn!(spec_id = %spec_id, error = %err, "Spec run failed");
 
             sse.emit_error(spec_id, &err).await;
             sse.emit_status(spec_id, "failed").await;
@@ -560,28 +613,41 @@ async fn handle_refine_success(
     }
 }
 
-/// Stores a refine turn's result. Like [`record_spec_outcome`], returns
-/// `false` when the user cancelled (or deleted) the spec first, so the caller
-/// emits nothing, and `true` when the write fails, so the events still go out.
-async fn record_refine_result(db: &Option<Database>, spec_id: &str, outcome: RefineResult) -> bool {
+/// Stores a run's result with `apply`. Like [`record_spec_outcome`], returns
+/// `false` when the caller must emit no success events: the user cancelled
+/// (or deleted) the spec first, or the write failed. A failed write marks
+/// the spec `failed` and emits the error itself, so a spec is never left
+/// `generating`. With no database, returns `true`.
+async fn store_result<F>(
+    db: &Option<Database>,
+    spec_id: &str,
+    sse: &Arc<SSEEmitter>,
+    what: &str,
+    apply: F,
+) -> bool
+where
+    F: FnOnce(&rusqlite::Connection, &str) -> Result<Spec, AppError> + Send + 'static,
+{
     let Some(db) = db else { return true };
     let id = spec_id.to_string();
-    match db
-        .call(move |conn| spec_service::apply_refine_result(conn, &id, &outcome))
-        .await
-    {
+    match db.call(move |conn| apply(conn, &id)).await {
         Ok(spec) if spec.status == SpecStatus::Cancelled => {
-            info!(spec_id = %spec_id, "Spec was cancelled, ignoring refine result");
+            info!(spec_id = %spec_id, "Spec was cancelled, ignoring {what} result");
             false
         }
         Ok(_) => true,
         Err(AppError::NotFound(_)) => {
-            info!(spec_id = %spec_id, "Spec was deleted, ignoring refine result");
+            info!(spec_id = %spec_id, "Spec was deleted, ignoring {what} result");
             false
         }
         Err(e) => {
-            error!(spec_id = %spec_id, error = %e, "Failed to store the refine result");
-            true
+            error!(spec_id = %spec_id, error = %e, "Failed to store the {what} result");
+            let msg = format!("Could not save the agent's result: {e}");
+            if record_spec_outcome(&Some(db.clone()), spec_id, SpecStatus::Failed, None, Some(msg.clone())).await {
+                sse.emit_error(spec_id, &msg).await;
+                sse.emit_status(spec_id, "failed").await;
+            }
+            false
         }
     }
 }
@@ -612,21 +678,6 @@ async fn record_spec_outcome(
             error!(spec_id = %spec_id, error = %e, "Failed to update spec status to {status_name}");
             true
         }
-    }
-}
-
-/// Extracts the markdown spec from the prompt-mandated delimiters.
-fn extract_spec_from_output(output: &str) -> Option<String> {
-    let start_marker = "---SPEC_START---";
-    let end_marker = "---SPEC_END---";
-    let start_idx = output.find(start_marker)?;
-    let content_start = start_idx + start_marker.len();
-    let end_idx = output[content_start..].find(end_marker)?;
-    let spec = output[content_start..content_start + end_idx].trim();
-    if spec.is_empty() {
-        None
-    } else {
-        Some(spec.to_string())
     }
 }
 
@@ -1053,11 +1104,11 @@ mod tests {
     }
 
     #[test]
-    fn refine_output_prefers_the_final_text_over_the_summary() {
+    fn final_output_prefers_the_final_text_over_the_summary() {
         let mut res = success("last lines only").unwrap();
-        assert_eq!(refine_output(&res), Some("last lines only"));
+        assert_eq!(final_output(&res), Some("last lines only"));
         res.final_text = Some(QUESTION_OUTPUT.to_string());
-        assert_eq!(refine_output(&res), Some(QUESTION_OUTPUT));
+        assert_eq!(final_output(&res), Some(QUESTION_OUTPUT));
     }
 
     #[tokio::test]
@@ -1165,22 +1216,172 @@ mod tests {
         assert!(sse.get_history(&spec_id).await.is_empty());
     }
 
+    const SPEC_DOC: &str = "# Alerts\n\n## User stories\n- US-1: as a user\n\n## Out of scope (v1)\n- SMS\n\n## Approach\nUse a queue.\n\n## Project commands\n- install: `npm ci`\n- test: `npm test`\n- lint: N/A — no linter\n- build: `npm run build`\n";
+
+    fn generate_output(notes: &str) -> String {
+        let tasks = serde_json::json!({"tasks":[{"id":"T001","title":"Queue","description":"Add a queue","user_story":null,"touches":["package.json"]}],"notes":notes});
+        format!("---GENERATED_SPEC_START---\n{SPEC_DOC}\n---GENERATED_SPEC_END---\n---GENERATED_TASKS_START---\n{tasks}\n---GENERATED_TASKS_END---\n")
+    }
+
+    fn validate_output(gap_count: u32) -> String {
+        format!("x\n---VALIDATION_START---\n{{\"coverage\":80,\"gap_count\":{gap_count},\"gaps\":[{{\"id\":\"V001\",\"kind\":\"missing\",\"artifact\":\"tasks\",\"description\":\"No task\"}}],\"covered\":[\"a\"]}}\n---VALIDATION_END---")
+    }
+
     #[tokio::test]
-    async fn completion_outside_refine_keeps_writing_the_draft() {
+    async fn generate_completion_stores_the_result_and_moves_to_validate() {
         let (db, spec_id) = db_with_generating_spec(SpecStage::Generate).await;
         let sse = Arc::new(SSEEmitter::new());
 
-        handle_spec_completion(
-            &success("---SPEC_START---\n# Spec\n---SPEC_END---"),
-            &spec_id,
-            &sse,
-            &Some(db.clone()),
-        )
-        .await;
+        handle_spec_completion(&success(&generate_output("Two risks")), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.stage, SpecStage::Validate);
+        assert_eq!(spec.status, SpecStatus::Ready);
+        assert_eq!(spec.draft_spec.as_deref(), Some(SPEC_DOC.trim()));
+        assert_eq!(spec.generated_tasks.len(), 1);
+        assert_eq!(spec.generate_messages.last().unwrap().content, "Two risks");
+        let history = sse.get_history(&spec_id).await;
+        assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "ready" })]);
+        assert_eq!(events_of(&history, SSEEventType::Complete).len(), 1);
+        assert!(events_of(&history, SSEEventType::Error).is_empty());
+    }
+
+    #[tokio::test]
+    async fn generate_completion_without_blocks_fails_with_a_readable_error() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Generate).await;
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(&success("Done, no blocks."), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Failed);
+        assert_eq!(spec.stage, SpecStage::Generate);
+        let history = sse.get_history(&spec_id).await;
+        assert_eq!(
+            events_of(&history, SSEEventType::Error),
+            vec![&serde_json::json!({ "message": "Generate output was invalid: missing GENERATED_SPEC block" })]
+        );
+        assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
+        assert!(events_of(&history, SSEEventType::Complete).is_empty());
+    }
+
+    #[tokio::test]
+    async fn generate_completion_after_a_cancel_changes_nothing() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Generate).await;
+        let id = spec_id.clone();
+        db.call(move |conn| spec_service::cancel_if_generating(conn, &id)).await.unwrap();
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(&success(&generate_output("n")), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Cancelled);
+        assert_eq!(spec.stage, SpecStage::Generate);
+        assert!(spec.generated_tasks.is_empty());
+        assert!(sse.get_history(&spec_id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn validate_completion_stores_the_validation() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Validate).await;
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(&success(&validate_output(1)), &spec_id, &sse, &Some(db.clone())).await;
 
         let spec = load(&db, &spec_id).await;
         assert_eq!(spec.status, SpecStatus::Ready);
-        assert_eq!(spec.draft_spec.as_deref(), Some("# Spec"));
-        assert!(spec.refine_messages.is_empty());
+        assert_eq!(spec.stage, SpecStage::Validate);
+        assert_eq!(spec.validation.expect("validation stored").iteration, 1);
+        let history = sse.get_history(&spec_id).await;
+        assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "ready" })]);
+        assert_eq!(events_of(&history, SSEEventType::Complete).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn validate_completion_with_a_gap_count_mismatch_fails() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Validate).await;
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(&success(&validate_output(2)), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Failed);
+        assert!(spec.validation.is_none());
+        let history = sse.get_history(&spec_id).await;
+        assert_eq!(
+            events_of(&history, SSEEventType::Error),
+            vec![&serde_json::json!({ "message": "Validate output was invalid: gap_count is 2 but 1 gaps are listed" })]
+        );
+        assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
+    }
+
+    #[tokio::test]
+    async fn completion_in_a_stage_that_runs_no_agent_fails() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Sent).await;
+        let sse = Arc::new(SSEEmitter::new());
+
+        handle_spec_completion(&success("whatever"), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Failed);
+        let history = sse.get_history(&spec_id).await;
+        assert_eq!(
+            events_of(&history, SSEEventType::Error),
+            vec![&serde_json::json!({ "message": "Spec run finished in stage sent, which runs no agent" })]
+        );
+        assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
+    }
+
+    #[tokio::test]
+    async fn a_database_error_while_storing_a_result_fails_the_spec_instead_of_leaving_it_generating() {
+        for stage in [SpecStage::Refine, SpecStage::Generate, SpecStage::Validate] {
+            let (db, spec_id) = db_with_generating_spec(stage).await;
+            // Make every write of the result fail, but not the status update.
+            db.call(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER block_result BEFORE UPDATE OF validation, generated_tasks, brief_state, refine_messages ON specs BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            let sse = Arc::new(SSEEmitter::new());
+            let output = match stage {
+                SpecStage::Refine => QUESTION_OUTPUT.to_string(),
+                SpecStage::Generate => generate_output("n"),
+                _ => validate_output(1),
+            };
+
+            handle_spec_completion(&success(&output), &spec_id, &sse, &Some(db.clone())).await;
+
+            let spec = load(&db, &spec_id).await;
+            assert_eq!(spec.status, SpecStatus::Failed, "stage {stage}");
+            let history = sse.get_history(&spec_id).await;
+            let errors = events_of(&history, SSEEventType::Error);
+            assert_eq!(errors.len(), 1, "stage {stage}");
+            assert!(
+                errors[0]["message"].as_str().unwrap().starts_with("Could not save the agent's result: "),
+                "stage {stage}: {errors:?}"
+            );
+            assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
+        }
+    }
+
+    #[test]
+    fn notify_run_finished_sends_the_context_when_a_sender_is_set() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        notify_run_finished(&Some(tx), AgentEntityContext::Spec { spec_id: "s1".into() });
+        match rx.try_recv().unwrap() {
+            AgentEntityContext::Spec { spec_id } => assert_eq!(spec_id, "s1"),
+            other => panic!("unexpected context {other:?}"),
+        }
+    }
+
+    #[test]
+    fn notify_run_finished_does_nothing_without_a_sender_or_a_listener() {
+        notify_run_finished(&None, AgentEntityContext::Spec { spec_id: "s1".into() });
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        notify_run_finished(&Some(tx), AgentEntityContext::Spec { spec_id: "s1".into() });
     }
 }
