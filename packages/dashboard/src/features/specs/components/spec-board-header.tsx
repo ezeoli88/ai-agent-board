@@ -2,16 +2,14 @@
 
 import { useMemo } from 'react'
 import { Link } from '@tanstack/react-router'
-import { ArrowLeftRight, FolderGit2, FileText, Plus } from 'lucide-react'
+import { ArrowLeftRight, FolderGit2, FileText } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useRepos, useRepoStore } from '@/features/repos'
-import { useSpecUIStore } from '../stores/spec-ui-store'
 
 export function SpecBoardHeader() {
   const { data: repos } = useRepos()
   const selectedRepo = useRepoStore((s) => s.selectedRepo)
   const selectedRepoId = useRepoStore((s) => s.selectedRepoId)
-  const openCreateModal = useSpecUIStore((s) => s.openCreateModal)
 
   const repo = useMemo(() => {
     if (selectedRepo) return selectedRepo
@@ -38,18 +36,13 @@ export function SpecBoardHeader() {
         </div>
       </div>
 
-      <div className="flex items-center gap-2">
-        <Button size="sm" onClick={openCreateModal}>
-          <Plus className="h-4 w-4 mr-1" />
-          New Spec
-        </Button>
-        <Button variant="ghost" size="sm" asChild>
-          <Link to="/repos">
-            <ArrowLeftRight className="h-4 w-4 mr-1" />
-            Cambiar repo
-          </Link>
-        </Button>
-      </div>
+      {/* New Spec lives in the app header, like New Task on the Board. */}
+      <Button variant="ghost" size="sm" asChild>
+        <Link to="/repos">
+          <ArrowLeftRight className="h-4 w-4 mr-1" />
+          Cambiar repo
+        </Link>
+      </Button>
     </header>
   )
 }
