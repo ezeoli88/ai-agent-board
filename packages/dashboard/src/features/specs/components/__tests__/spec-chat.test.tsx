@@ -92,4 +92,18 @@ describe('SpecChat', () => {
     await waitFor(() => expect(screen.getAllByText('agrega tests')).toHaveLength(1))
     expect(screen.getAllByText('Adding tests')).toHaveLength(1)
   }, 10_000) // waits out the hook's real 3 s reconnect delay
+
+  it('hides agent state blocks from assistant messages', async () => {
+    renderWithProviders(<SpecChat spec={buildSpec('ready')} />)
+    const es = latestEventSource()
+    act(() => {
+      es.simulateOpen()
+      es.simulateMessage(
+        'chat_message',
+        chat('m1', 'assistant', 'Which provider?\n---REFINE_STATE_START---\n{"x":1}\n---REFINE_STATE_END---', '2026-12-11T09:00:05Z'),
+      )
+    })
+    expect(await screen.findByText('Which provider?')).toBeInTheDocument()
+    expect(screen.queryByText(/REFINE_STATE/)).not.toBeInTheDocument()
+  })
 })

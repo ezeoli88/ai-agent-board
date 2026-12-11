@@ -23,6 +23,7 @@ import { cn } from '@/lib/utils'
 import { generateId } from '@/lib/utils'
 import { useSpecSSE } from '../hooks/use-spec-sse'
 import { useSpecFeedback } from '../hooks/use-spec-actions'
+import { stripAgentBlocks } from '../lib/strip-agent-blocks'
 import type { Spec } from '../types'
 import type { ChatMessageEvent, ToolActivityEvent } from '@dash-agent/shared'
 import type { SpecLogEntry } from '../hooks/use-spec-sse'
@@ -321,7 +322,10 @@ export function SpecChat({ spec, className, onViewSpec }: SpecChatProps) {
   const renderEntry = (entry: ChatEntry, index: number) => {
     if (entry.type === 'message') {
       const msg = entry.data as ChatMessageEvent
-      return <ChatMessageBubble key={`${msg.id}-${index}`} message={msg} />
+      // Los bloques ---X_START--- son para el servidor, no para el usuario
+      const shown =
+        msg.role === 'assistant' ? { ...msg, content: stripAgentBlocks(msg.content) } : msg
+      return <ChatMessageBubble key={`${msg.id}-${index}`} message={shown} />
     }
     const tool = entry.data as ToolActivityEvent
     return <ToolBadge key={`${tool.id}-${index}`} activity={tool} />
