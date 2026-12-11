@@ -490,6 +490,7 @@ impl CLIAgentRunner {
                 error: Some("Agent is already running".to_string()),
                 summary: None,
                 changes_data: None,
+                final_text: None,
             });
         }
 
@@ -597,6 +598,7 @@ impl CLIAgentRunner {
                         error: Some(format!("Failed to write prompt temp file: {e}")),
                         summary: None,
                         changes_data: None,
+                        final_text: None,
                     });
                 }
                 prompt_file_path = Some(prompt_path.clone());
@@ -719,6 +721,7 @@ impl CLIAgentRunner {
                     error: Some(format!("Failed to start CLI agent: {e}")),
                     summary: None,
                     changes_data: None,
+                    final_text: None,
                 });
             }
         };
@@ -882,6 +885,7 @@ impl CLIAgentRunner {
                                 error: Some("Agent was cancelled".to_string()),
                                 summary: None,
                                 changes_data: None,
+                                final_text: None,
                             })
                         } else if let Some(agy_error) = self.agy_failed_turn().await {
                             // agy can exit 0 even when its turn failed.
@@ -892,15 +896,18 @@ impl CLIAgentRunner {
                                 error: Some(agy_error),
                                 summary: None,
                                 changes_data: None,
+                                final_text: None,
                             })
                         } else if code == 0 {
                             let summary = self.extract_summary().await;
+                            let final_text = self.extract_final_text().await;
                             Ok(AgentRunResult {
                                 success: true,
                                 pr_url: None,
                                 error: None,
                                 summary: Some(summary),
                                 changes_data: None,
+                                final_text,
                             })
                         } else {
                             // Check for auth errors
@@ -912,6 +919,7 @@ impl CLIAgentRunner {
                                     error: Some(auth_msg),
                                     summary: None,
                                     changes_data: None,
+                                    final_text: None,
                                 })
                             } else {
                                 let error_msg = format!("CLI process exited with code {code}");
@@ -921,6 +929,7 @@ impl CLIAgentRunner {
                                     error: Some(error_msg),
                                     summary: None,
                                     changes_data: None,
+                                    final_text: None,
                                 })
                             }
                         }
@@ -933,6 +942,7 @@ impl CLIAgentRunner {
                             error: Some(format!("CLI process error: {e}")),
                             summary: None,
                             changes_data: None,
+                            final_text: None,
                         })
                     }
                 }
@@ -948,6 +958,7 @@ impl CLIAgentRunner {
                     error: Some("Agent was cancelled".to_string()),
                     summary: None,
                     changes_data: None,
+                    final_text: None,
                 })
             }
 
@@ -966,6 +977,7 @@ impl CLIAgentRunner {
                     error: Some(msg),
                     summary: None,
                     changes_data: None,
+                    final_text: None,
                 })
             }
 
@@ -984,6 +996,7 @@ impl CLIAgentRunner {
                     error: Some(msg),
                     summary: None,
                     changes_data: None,
+                    final_text: None,
                 })
             }
         };
@@ -1001,10 +1014,6 @@ impl CLIAgentRunner {
         result
     }
 
-    /// Extracts a summary from the accumulated output.
-    ///
-    /// For Claude Code, tries to find the `result` JSON event. Falls back to
-    /// the last meaningful lines of output.
     /// For agy ("Gemini"), the error of a turn its final `result` event reports as
     /// failed. `None` for other agents.
     async fn agy_failed_turn(&self) -> Option<String> {
@@ -1014,50 +1023,98 @@ impl CLIAgentRunner {
         super::agy::agy_failed_result(&self.output.lock().await)
     }
 
+    /// Extracts a summary from the accumulated output (see [`summary_from_output`]).
     async fn extract_summary(&self) -> String {
-        let output = self.output.lock().await;
+        summary_from_output(&self.options.agent_type, &self.output.lock().await)
+    }
 
-        // agy ("Gemini"): the final response of the turn.
-        if self.options.agent_type == AgentType::Gemini {
-            if let Some(response) = super::agy::agy_final_response(&output) {
-                return response;
-            }
+    /// Extracts the agent's final assistant text from the accumulated output
+    /// (see [`final_text_from_output`]).
+    async fn extract_final_text(&self) -> Option<String> {
+        final_text_from_output(&self.options.agent_type, &self.output.lock().await)
+    }
+}
+
+/// Most bytes the last-lines fallback summary keeps.
+const MAX_FALLBACK_SUMMARY_BYTES: usize = 2000;
+
+/// The summary of a successful run (stored and shown).
+///
+/// For agy ("Gemini"), the final response of the turn. For Claude Code, the
+/// text of the `result` JSON event. Otherwise, or when those are missing, the
+/// last 5 non-empty lines, cut to [`MAX_FALLBACK_SUMMARY_BYTES`] on a char
+/// boundary (a cut inside a multi-byte character would panic).
+fn summary_from_output(agent_type: &AgentType, output: &str) -> String {
+    // agy ("Gemini"): the final response of the turn.
+    if *agent_type == AgentType::Gemini {
+        if let Some(response) = super::agy::agy_final_response(output) {
+            return response;
         }
+    }
 
-        // For Claude Code, try to find the result message in JSON output
-        if self.options.agent_type == AgentType::ClaudeCode {
-            for line in output.lines().rev() {
-                let trimmed = line.trim();
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if parsed.get("type").and_then(|t| t.as_str()) == Some("result") {
-                        if let Some(result) = parsed.get("result").and_then(|r| r.as_str()) {
-                            return result.to_string();
-                        }
-                    }
-                }
-            }
+    // For Claude Code, try to find the result message in JSON output
+    if *agent_type == AgentType::ClaudeCode {
+        if let Some(result) = claude_result_text(output) {
+            return result;
         }
+    }
 
-        // Fall back to the last non-empty lines
-        let lines: Vec<&str> = output
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        let last_lines: String = lines
-            .iter()
-            .rev()
-            .take(5)
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
+    // Fall back to the last non-empty lines
+    let lines: Vec<&str> = output
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let last_lines: String = lines
+        .iter()
+        .rev()
+        .take(5)
+        .rev()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
 
-        let len = last_lines.len().min(2000);
-        if len == 0 {
-            "CLI agent completed".to_string()
-        } else {
-            last_lines[..len].to_string()
+    let mut len = last_lines.len().min(MAX_FALLBACK_SUMMARY_BYTES);
+    while !last_lines.is_char_boundary(len) {
+        len -= 1;
+    }
+    if len == 0 {
+        "CLI agent completed".to_string()
+    } else {
+        last_lines[..len].to_string()
+    }
+}
+
+/// Claude Code (`--output-format stream-json`): the `result` text of the last
+/// `{"type":"result"}` event that has one.
+fn claude_result_text(output: &str) -> Option<String> {
+    output.lines().rev().find_map(|line| {
+        let parsed: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        if parsed.get("type").and_then(|t| t.as_str()) != Some("result") {
+            return None;
         }
+        parsed.get("result").and_then(|r| r.as_str()).map(str::to_string)
+    })
+}
+
+/// The agent's final assistant text, whole, read from each CLI's own output
+/// format (one arm per CLI). Spec stages parse their machine-readable block
+/// from it; unlike the summary it is never cut to the last lines.
+fn final_text_from_output(agent_type: &AgentType, output: &str) -> Option<String> {
+    match agent_type {
+        // The same `result` event the summary uses.
+        AgentType::ClaudeCode => claude_result_text(output),
+        // The final response of the turn.
+        AgentType::Gemini => super::agy::agy_final_response(output),
+        // `exec --json` NDJSON: the text of the last agent message event,
+        // unescaped from its JSON string.
+        AgentType::Codex => parsers::codex::final_agent_message(output),
+        // Plain-text stdout: all of it (blank lines are not recorded).
+        AgentType::Copilot => {
+            let text = output.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        }
+        // API-based; never runs through the CLI runner.
+        AgentType::MiniMax => None,
     }
 }
 
@@ -1426,5 +1483,115 @@ mod tests {
         // It waited a full `max_silence` after the last activity, not after start.
         assert!(fired_at >= touched_at + max_silence);
         assert!(fired_at > started + max_silence);
+    }
+
+    // ------------------------------------------------------------------------
+    // Summary and final text
+    // ------------------------------------------------------------------------
+
+    use crate::agent::sdd_output::parse_refine_result;
+
+    /// A real-shaped `codex exec --json` stream whose last agent message ends
+    /// with a REFINE_STATE block. In the NDJSON the block's quotes and line
+    /// breaks are escaped inside the event's `text` string.
+    const CODEX_REFINE_OUTPUT: &str = concat!(
+        r#"{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}"#, "\n",
+        r#"{"type":"turn.started"}"#, "\n",
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Reading the README**"}}"#, "\n",
+        r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"bash -lc 'rg --files'","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#, "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc 'rg --files'","aggregated_output":"README.md\n","exit_code":0,"status":"completed"}}"#, "\n",
+        r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Looking at the request first."}}"#, "\n",
+        r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Revisé el repo.\n---REFINE_STATE_START---\n{\"categories\":{\"problem\":\"clear\",\"user\":\"clear\",\"done_criteria\":\"ambiguous\",\"out_of_scope\":\"missing\",\"constraints\":\"clear\",\"ui_flow\":\"clear\"},\n \"security_findings\":[],\n \"question\":\"¿Qué proveedor de email usamos?\",\n \"brief\":null}\n---REFINE_STATE_END---"}}"#, "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":24763,"cached_input_tokens":24448,"output_tokens":122}}"#, "\n",
+    );
+
+    #[test]
+    fn codex_final_text_is_the_last_agent_message_unescaped() {
+        // The block arrives escaped inside the event string.
+        assert!(CODEX_REFINE_OUTPUT.contains(r#"{\"categories\":"#));
+
+        let text = final_text_from_output(&AgentType::Codex, CODEX_REFINE_OUTPUT).unwrap();
+
+        assert!(text.starts_with("Revisé el repo.\n---REFINE_STATE_START---\n{\"categories\":"));
+        assert!(text.ends_with("---REFINE_STATE_END---"));
+        let refine = parse_refine_result(&text).unwrap();
+        assert_eq!(refine.question.as_deref(), Some("¿Qué proveedor de email usamos?"));
+        // The summary (last raw NDJSON lines) can't be parsed: why final_text exists.
+        assert!(parse_refine_result(&summary_from_output(&AgentType::Codex, CODEX_REFINE_OUTPUT)).is_err());
+    }
+
+    #[test]
+    fn codex_final_text_reads_content_blocks_and_skips_non_messages() {
+        let out = concat!(
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"message","content":[{"type":"output_text","text":"part 1, "},{"type":"output_text","text":"part 2"}]}}"#, "\n",
+            // Not agent messages: ignored even though they come later.
+            r#"{"type":"item.started","item":{"id":"item_1","type":"agent_message","text":"   "}}"#, "\n",
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"reasoning","text":"thinking"}}"#, "\n",
+            r#"{"type":"error","message":"stream disconnected"}"#, "\n",
+            "not json\n",
+        );
+        assert_eq!(final_text_from_output(&AgentType::Codex, out).as_deref(), Some("part 1, part 2"));
+        assert_eq!(
+            final_text_from_output(&AgentType::Codex, r#"{"type":"turn.completed","usage":{}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn copilot_final_text_is_the_whole_stdout() {
+        let out = concat!(
+            "● Read README.md\n",
+            "  └ 42 lines read\n",
+            "Revisé el repo.\n",
+            "---REFINE_STATE_START---\n",
+            r#"{"categories":{"problem":"clear","user":"clear","done_criteria":"ambiguous","#, "\n",
+            r#" "out_of_scope":"missing","constraints":"clear","ui_flow":"clear"},"#, "\n",
+            r#" "security_findings":[],"#, "\n",
+            r#" "question":"¿Qué proveedor?","brief":null}"#, "\n",
+            "---REFINE_STATE_END---\n",
+            "Total usage est:       1 Premium request\n",
+        );
+
+        let text = final_text_from_output(&AgentType::Copilot, out).unwrap();
+
+        assert_eq!(text, out.trim());
+        assert_eq!(parse_refine_result(&text).unwrap().question.as_deref(), Some("¿Qué proveedor?"));
+        // The 5-line summary loses the START marker.
+        assert!(parse_refine_result(&summary_from_output(&AgentType::Copilot, out)).is_err());
+        assert_eq!(final_text_from_output(&AgentType::Copilot, " \n"), None);
+    }
+
+    #[test]
+    fn claude_and_agy_final_text_match_their_summary_sources() {
+        let claude = concat!(
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Q?"}]}}"#, "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Notes.\nQ?"}"#, "\n",
+        );
+        assert_eq!(final_text_from_output(&AgentType::ClaudeCode, claude).as_deref(), Some("Notes.\nQ?"));
+        assert_eq!(summary_from_output(&AgentType::ClaudeCode, claude), "Notes.\nQ?");
+        assert_eq!(final_text_from_output(&AgentType::ClaudeCode, "plain text"), None);
+
+        let agy = r#"{"event":"result","result":{"status":"SUCCESS","response":"DONE\n"}}"#;
+        assert_eq!(final_text_from_output(&AgentType::Gemini, agy).as_deref(), Some("DONE"));
+        assert_eq!(summary_from_output(&AgentType::Gemini, agy), "DONE");
+
+        assert_eq!(final_text_from_output(&AgentType::MiniMax, "anything"), None);
+    }
+
+    #[test]
+    fn fallback_summary_cuts_on_a_char_boundary() {
+        // "ñ" takes bytes 1999..2001: a cut at byte 2000 would split it.
+        let spanish = format!("{}ñandú", "a".repeat(1999));
+        assert_eq!(summary_from_output(&AgentType::Codex, &spanish), "a".repeat(1999));
+
+        // A 4-byte emoji over bytes 1998..2002.
+        let emoji = format!("{}😀 fin", "b".repeat(1998));
+        assert_eq!(summary_from_output(&AgentType::Copilot, &emoji), "b".repeat(1998));
+
+        // ASCII is cut at exactly 2000 bytes, as before.
+        let ascii = "c".repeat(2500);
+        assert_eq!(summary_from_output(&AgentType::Codex, &ascii), "c".repeat(2000));
+        assert_eq!(summary_from_output(&AgentType::Codex, ""), "CLI agent completed");
     }
 }

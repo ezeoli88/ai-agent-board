@@ -17,6 +17,11 @@ pub struct AgentRunResult {
     pub summary: Option<String>,
     /// Serialized changes/diff data.
     pub changes_data: Option<String>,
+    /// The agent's final assistant text, whole (never truncated), read from
+    /// each CLI's own output format. Spec stages parse their machine-readable
+    /// block from it; `None` when the run failed or the CLI gave none.
+    #[serde(default)]
+    pub final_text: Option<String>,
 }
 
 /// Supported agent types (CLI and API-based).

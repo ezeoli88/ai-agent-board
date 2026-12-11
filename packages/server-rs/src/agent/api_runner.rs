@@ -224,6 +224,7 @@ impl APIAgentRunner {
                     error: Some("Cancelled by user".into()),
                     summary: None,
                     changes_data: None,
+                    final_text: None,
                 });
             }
 
@@ -276,6 +277,7 @@ impl APIAgentRunner {
                         error: Some(err_msg),
                         summary: None,
                         changes_data: None,
+                        final_text: None,
                     });
                 }
             };
@@ -400,10 +402,13 @@ impl APIAgentRunner {
             .and_then(|msg| msg.get("content").and_then(|c| c.as_str()))
             .map(|s| s.to_string());
 
+        // The last assistant message is already whole here, so it is the
+        // final text too.
         Ok(AgentRunResult {
             success: true,
             pr_url: None,
             error: None,
+            final_text: summary.clone(),
             summary,
             changes_data: None,
         })

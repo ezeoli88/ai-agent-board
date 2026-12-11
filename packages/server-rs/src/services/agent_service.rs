@@ -517,10 +517,17 @@ async fn spec_stage(db: &Option<Database>, spec_id: &str) -> Option<SpecStage> {
 }
 
 /// What a successful refine run returned, or why its output is unusable.
-fn refine_outcome(summary: Option<&str>) -> Result<RefineResult, String> {
-    summary
+fn refine_outcome(output: Option<&str>) -> Result<RefineResult, String> {
+    output
         .ok_or_else(|| "missing REFINE_STATE block".to_string())
         .and_then(parse_refine_result)
+}
+
+/// The text a refine turn's block is parsed from: the agent's whole final
+/// text, or the summary when the runner gave none (the summary can be cut to
+/// the last lines, which may drop the block's markers).
+fn refine_output(res: &crate::agent::AgentRunResult) -> Option<&str> {
+    res.final_text.as_deref().or(res.summary.as_deref())
 }
 
 /// Finishes one refine turn: stores the agent's question or proposed brief
@@ -532,7 +539,7 @@ async fn handle_refine_success(
     sse: &Arc<SSEEmitter>,
     db: &Option<Database>,
 ) {
-    match refine_outcome(res.summary.as_deref()) {
+    match refine_outcome(refine_output(res)) {
         Ok(outcome) => {
             if !record_refine_result(db, spec_id, outcome).await {
                 return;
@@ -1033,6 +1040,7 @@ mod tests {
         db.call(move |conn| spec_service::get_spec_by_id(conn, &id)).await.unwrap()
     }
 
+    /// A successful run whose runner gave no final text (the summary is used).
     fn success(summary: &str) -> Result<AgentRunResult, AppError> {
         Ok(AgentRunResult {
             success: true,
@@ -1040,7 +1048,37 @@ mod tests {
             error: None,
             summary: Some(summary.to_string()),
             changes_data: None,
+            final_text: None,
         })
+    }
+
+    #[test]
+    fn refine_output_prefers_the_final_text_over_the_summary() {
+        let mut res = success("last lines only").unwrap();
+        assert_eq!(refine_output(&res), Some("last lines only"));
+        res.final_text = Some(QUESTION_OUTPUT.to_string());
+        assert_eq!(refine_output(&res), Some(QUESTION_OUTPUT));
+    }
+
+    #[tokio::test]
+    async fn refine_completion_parses_the_final_text_when_the_summary_lost_the_block() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Refine).await;
+        let sse = Arc::new(SSEEmitter::new());
+        // The summary kept only the tail of the block; the final text is whole.
+        let mut res = success("\"brief\":null}\n---REFINE_STATE_END---").unwrap();
+        res.final_text = Some(QUESTION_OUTPUT.to_string());
+
+        handle_spec_completion(&Ok(res), &spec_id, &sse, &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Ready);
+        assert_eq!(spec.refine_messages[0].content, "Which email provider?");
+        // The stored/displayed summary is still the runner's summary.
+        let history = sse.get_history(&spec_id).await;
+        assert_eq!(
+            events_of(&history, SSEEventType::Complete),
+            vec![&serde_json::json!({ "summary": "\"brief\":null}\n---REFINE_STATE_END---" })]
+        );
     }
 
     fn events_of(history: &[SSEEvent], kind: SSEEventType) -> Vec<&serde_json::Value> {
