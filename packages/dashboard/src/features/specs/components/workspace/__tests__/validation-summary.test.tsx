@@ -54,6 +54,21 @@ describe('ValidationSummary', () => {
     expect(screen.getByText('US-2')).toBeInTheDocument()
   })
 
+  it('lists an item the agent repeated twice, without a duplicate key', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const user = userEvent.setup()
+    renderWithProviders(
+      <ValidationSummary
+        spec={createMockSpec({ ...base, validation: createMockValidation({ covered: ['US-1', 'US-1'] }) })}
+      />,
+    )
+    await user.click(screen.getByRole('button', { name: /Covered \(2\)/ }))
+    expect(screen.getAllByText('US-1')).toHaveLength(2)
+    const duplicateKeyWarnings = consoleError.mock.calls.filter((args) => String(args[0]).includes('same key'))
+    consoleError.mockRestore()
+    expect(duplicateKeyWarnings).toEqual([])
+  })
+
   it('Send anyway posts the override and disappears once overridden', async () => {
     let called = 0
     server.use(

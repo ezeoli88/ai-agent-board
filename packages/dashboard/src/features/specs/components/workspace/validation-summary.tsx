@@ -103,8 +103,9 @@ function CoveredList({ covered }: { covered: string[] }) {
       </CollapsibleTrigger>
       <CollapsibleContent>
         <ul className="list-disc space-y-0.5 pl-5 text-sm">
-          {covered.map((item) => (
-            <li key={item}>{item}</li>
+          {/* An agent may repeat an item: the index keeps keys unique. */}
+          {covered.map((item, i) => (
+            <li key={`${i}-${item}`}>{item}</li>
           ))}
         </ul>
       </CollapsibleContent>

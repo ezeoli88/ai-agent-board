@@ -38,9 +38,11 @@ interface UseSpecSSEReturn {
 }
 
 /**
- * Streams a spec's agent output. The server replays the spec's whole history
- * (chat, tool activity, logs) on every connection, so connecting is how the
- * chat is loaded, whatever the spec's status.
+ * Streams a spec's agent output. On every connection the server replays the
+ * latest run's events (chat, tool activity, logs: those after its last
+ * `status: generating`), then the current status, so `logs` always shows one
+ * run: the replay replaces what is on screen, and a run that starts on an
+ * open stream starts a fresh log list.
  */
 export function useSpecSSE({ specId, enabled = true, status }: UseSpecSSEOptions): UseSpecSSEReturn {
   const queryClient = useQueryClient()
@@ -54,9 +56,11 @@ export function useSpecSSE({ specId, enabled = true, status }: UseSpecSSEOptions
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const receivedTerminalEventRef = useRef(false)
   // Set on each new connection: its first event replaces what is on screen,
-  // because the server replays the full history. Replacing on the first event,
-  // not on connect, avoids flashing an empty chat.
+  // because the server replays the latest run from its start. Replacing on the
+  // first event, not on connect, avoids flashing an empty chat.
   const replaceOnNextEventRef = useRef(false)
+  // The last spec status this connection reported (undefined until its first).
+  const lastSpecStatusRef = useRef<string | undefined>(undefined)
   // Bumped to open a new stream after the previous one ended.
   const [connectionKey, setConnectionKey] = useState(0)
   const prevStatusRef = useRef(status)
@@ -116,6 +120,7 @@ export function useSpecSSE({ specId, enabled = true, status }: UseSpecSSEOptions
 
       receivedTerminalEventRef.current = false
       replaceOnNextEventRef.current = true
+      lastSpecStatusRef.current = undefined
       setConnectionStatus('connecting')
 
       const baseUrl = import.meta.env.VITE_API_BASE_URL || window.location.origin
@@ -153,6 +158,14 @@ export function useSpecSSE({ specId, enabled = true, status }: UseSpecSSEOptions
           try {
             const parsed = JSON.parse(event.data) as { status: string }
             startReplayIfNeeded()
+            const previous = lastSpecStatusRef.current
+            lastSpecStatusRef.current = parsed.status
+            // A new run on a stream that stayed open (e.g. Retry after a
+            // failure): its log starts empty, as a new connection's would. The
+            // first status of a connection follows its replay, so it is kept.
+            if (parsed.status === 'generating' && previous !== undefined && previous !== 'generating') {
+              setLogs([])
+            }
             // The server sends the current status after each replay and on
             // every change, so it says whether an agent is running.
             setIsAgentRunning(parsed.status === 'generating')

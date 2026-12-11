@@ -39,7 +39,9 @@ function TaskRow({ task }: { task: GeneratedTask }) {
             </span>
             <span className="flex shrink-0 items-center gap-2">
               <Badge variant="secondary">{task.user_story ?? 'No story'}</Badge>
-              <span className="text-xs text-muted-foreground">{task.touches.length} files</span>
+              <span className="text-xs text-muted-foreground">
+                {task.touches.length} {task.touches.length === 1 ? 'file' : 'files'}
+              </span>
               <ChevronDown
                 className={cn('size-4 transition-transform motion-reduce:transition-none', open && 'rotate-180')}
                 aria-hidden="true"
@@ -50,8 +52,9 @@ function TaskRow({ task }: { task: GeneratedTask }) {
         <CollapsibleContent className="space-y-2 border-t px-3 py-2">
           <p className="whitespace-pre-wrap break-words text-sm">{task.description}</p>
           <ul className="flex flex-wrap gap-1">
-            {task.touches.map((path) => (
-              <li key={path}>
+            {/* An agent may list a path twice: the index keeps keys unique. */}
+            {task.touches.map((path, i) => (
+              <li key={`${i}-${path}`}>
                 <code className="rounded bg-muted px-1.5 py-0.5 text-xs">{path}</code>
               </li>
             ))}

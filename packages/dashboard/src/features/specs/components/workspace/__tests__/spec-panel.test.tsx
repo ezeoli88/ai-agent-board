@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw'
 import { server } from '@/test/msw-server'
 import { createMockSpec } from '@/test/fixtures'
-import { renderWithRouterProviders, screen, userEvent, waitFor } from '@/test/test-utils'
+import { renderWithRouterProviders, screen, userEvent, waitFor, within } from '@/test/test-utils'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import type { Spec } from '../../../types'
 import { SpecPanel } from '../spec-panel'
@@ -82,6 +82,8 @@ describe('SpecPanel', () => {
     )
 
     await user.click(await screen.findByRole('button', { name: 'Edit brief' }))
+    const dialog = await screen.findByRole('alertdialog')
+    await user.click(within(dialog).getByRole('button', { name: 'Edit brief' }))
 
     await waitFor(() => expect(reopened).toBe(true))
   })
