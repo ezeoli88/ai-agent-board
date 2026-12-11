@@ -63,6 +63,47 @@ export const RefineMessageSchema = z.object({
 export type RefineMessage = z.infer<typeof RefineMessageSchema>;
 
 // ============================================================================
+// Generated Tasks and Validation
+// ============================================================================
+
+export const GeneratedTaskSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string(),
+  user_story: z.string().nullable(),
+  touches: z.array(z.string()),
+});
+export type GeneratedTask = z.infer<typeof GeneratedTaskSchema>;
+
+export const GAP_KINDS = ['partial', 'missing'] as const;
+export const GAP_ARTIFACTS = ['spec', 'tasks', 'brief'] as const;
+
+export const ValidationGapSchema = z.object({
+  id: z.string(),
+  kind: z.enum(GAP_KINDS),
+  artifact: z.enum(GAP_ARTIFACTS),
+  description: z.string(),
+});
+export type ValidationGap = z.infer<typeof ValidationGapSchema>;
+
+export const ValidationSchema = z.object({
+  iteration: z.number(),
+  coverage: z.number(),
+  gaps: z.array(ValidationGapSchema),
+  covered: z.array(z.string()),
+  created_at: z.string(),
+  /** True once the spec text was edited or regenerated after this validation ran. */
+  stale: z.boolean(),
+});
+export type Validation = z.infer<typeof ValidationSchema>;
+
+export const ValidationOverrideSchema = z.object({
+  iteration: z.number(),
+  at: z.string(),
+});
+export type ValidationOverride = z.infer<typeof ValidationOverrideSchema>;
+
+// ============================================================================
 // Spec Attachments
 // ============================================================================
 
@@ -108,6 +149,10 @@ export const SpecSchema = z.object({
   brief_state: BriefStateSchema.nullable(),
   brief_confirmed_at: z.string().nullable(),
   refine_messages: z.array(RefineMessageSchema),
+  generated_tasks: z.array(GeneratedTaskSchema),
+  generate_messages: z.array(RefineMessageSchema),
+  validation: ValidationSchema.nullable(),
+  validation_override: ValidationOverrideSchema.nullable(),
   task_id: z.string().nullable(),
   created_at: z.string(),
   updated_at: z.string(),

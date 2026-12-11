@@ -368,6 +368,15 @@ export const specsApi = {
 
   reopenBrief: (id: string) =>
     apiClient.post<Spec>(`/specs/${id}/reopen-brief`),
+
+  generate: (id: string) =>
+    apiClient.post<{ status: string }>(`/specs/${id}/generate`),
+
+  validate: (id: string) =>
+    apiClient.post<{ status: string }>(`/specs/${id}/validate`),
+
+  overrideValidation: (id: string) =>
+    apiClient.post<Spec>(`/specs/${id}/override-validation`),
 };
 
 // Export types for consumers

@@ -1,5 +1,12 @@
 import type { Task, TaskStatus } from '@/features/tasks/types'
-import type { BriefCategory, BriefState, CategoryState, Spec } from '@/features/specs/types'
+import type {
+  BriefCategory,
+  BriefState,
+  CategoryState,
+  GeneratedTask,
+  Spec,
+  Validation,
+} from '@/features/specs/types'
 
 let taskCounter = 0
 
@@ -53,6 +60,10 @@ export function createMockSpec(overrides: Partial<Spec> = {}): Spec {
     brief_state: null,
     brief_confirmed_at: null,
     refine_messages: [],
+    generated_tasks: [],
+    generate_messages: [],
+    validation: null,
+    validation_override: null,
     task_id: null,
     created_at: '2026-12-11T09:00:00Z',
     updated_at: '2026-12-11T09:00:00Z',
@@ -78,6 +89,31 @@ export function createBriefState(
       ...categories,
     },
     security_findings: [],
+  }
+}
+
+/** A generated task with sensible defaults. Override any field via `overrides`. */
+export function createMockGeneratedTask(overrides: Partial<GeneratedTask> = {}): GeneratedTask {
+  return {
+    id: 'T001',
+    title: 'Add the thing',
+    description: 'Implement the thing.',
+    user_story: 'US-1',
+    touches: ['src/thing.ts'],
+    ...overrides,
+  }
+}
+
+/** A fresh validation (iteration 1, 100% coverage, no gaps). Override via `overrides`. */
+export function createMockValidation(overrides: Partial<Validation> = {}): Validation {
+  return {
+    iteration: 1,
+    coverage: 100,
+    gaps: [],
+    covered: ['US-1'],
+    created_at: '2026-12-11T09:00:00Z',
+    stale: false,
+    ...overrides,
   }
 }
 

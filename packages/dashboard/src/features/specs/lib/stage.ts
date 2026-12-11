@@ -1,4 +1,4 @@
-import { BRIEF_CATEGORIES, type Spec } from '../types'
+import { BRIEF_CATEGORIES, type Spec, type Validation } from '../types'
 
 export type StepKey = 'refine' | 'generate' | 'validate' | 'send'
 export type StepState = 'done' | 'current' | 'running' | 'warning' | 'pending'
@@ -31,10 +31,36 @@ function stageIndex(stage: Spec['stage']): number {
   }
 }
 
+/** The validation when present and not stale; a stale one no longer describes the spec. */
+export function currentValidation(spec: Spec): Validation | null {
+  return spec.validation && !spec.validation.stale ? spec.validation : null
+}
+
+/** True when the override was granted for the current validation's iteration. */
+export function isOverridden(spec: Spec): boolean {
+  const validation = currentValidation(spec)
+  return !!validation && spec.validation_override?.iteration === validation.iteration
+}
+
+/** True when the spec may be sent to Tasks: validated with no gaps, or gaps overridden. */
+export function canSendToTasks(spec: Spec): boolean {
+  if (spec.stage !== 'validate' || spec.status !== 'ready') return false
+  const validation = currentValidation(spec)
+  if (!validation) return false
+  return validation.gaps.length === 0 || isOverridden(spec)
+}
+
 export function getSteps(spec: Spec): Step[] {
   const current = stageIndex(spec.stage)
+  const sendable = canSendToTasks(spec)
+  const hasGaps = (currentValidation(spec)?.gaps.length ?? 0) > 0
   return STEPS.map(({ key, label }, i): Step => {
     let state: StepState
+    if (spec.stage === 'validate' && spec.status === 'ready') {
+      if (sendable && key === 'validate') return { key, label, state: 'done' }
+      if (sendable && key === 'send') return { key, label, state: 'current' }
+      if (hasGaps && key === 'validate') return { key, label, state: 'warning' }
+    }
     if (i < current) state = 'done'
     else if (i > current) state = 'pending'
     else if (spec.status === 'generating') state = 'running'
@@ -75,8 +101,22 @@ export function getListHint(spec: Spec): { text: string; tone: HintTone } {
     if (isBriefReady(spec)) return { text: 'Brief ready to confirm', tone: 'warning' }
     return { text: 'Asking you something', tone: 'warning' }
   }
-  // Phase 1: generate/validate have no UI of their own yet
-  return { text: 'Coming in the next phase', tone: 'muted' }
+  if (spec.stage === 'generate') {
+    if (spec.status === 'generating') return { text: 'Breaking into tasks…', tone: 'info' }
+    if (spec.status === 'cancelled') return { text: 'Stopped', tone: 'muted' }
+    return { text: 'Ready to generate', tone: 'muted' }
+  }
+  // stage === 'validate'
+  if (spec.status === 'generating') return { text: 'Checking coverage…', tone: 'info' }
+  if (spec.status === 'cancelled') return { text: 'Stopped', tone: 'muted' }
+  const validation = currentValidation(spec)
+  if (!validation) return { text: 'Not validated', tone: 'warning' }
+  if (canSendToTasks(spec)) {
+    const overridden = validation.gaps.length > 0 && isOverridden(spec)
+    return { text: overridden ? 'Ready to send (override)' : 'Ready to send', tone: 'success' }
+  }
+  const n = validation.gaps.length
+  return { text: n === 1 ? '1 gap' : `${n} gaps`, tone: 'warning' }
 }
 
 export function isActiveStage(spec: Spec): boolean {

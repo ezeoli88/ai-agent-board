@@ -9,6 +9,10 @@ export type {
   CategoryState,
   RefineMessage,
   SecurityFinding,
+  GeneratedTask,
+  ValidationGap,
+  Validation,
+  ValidationOverride,
   CreateSpecInput,
   UpdateSpecInput,
 } from '@dash-agent/shared'
@@ -17,6 +21,8 @@ export {
   SPEC_STAGES,
   SPEC_AGENT_TYPES,
   BRIEF_CATEGORIES,
+  GAP_KINDS,
+  GAP_ARTIFACTS,
   MAX_ATTACHMENT_BYTES,
   ALLOWED_ATTACHMENT_EXTENSIONS,
 } from '@dash-agent/shared'

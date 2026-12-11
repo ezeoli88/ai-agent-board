@@ -51,3 +51,30 @@ export function useReopenBrief() {
     onSuccess: (_data, id) => invalidateSpec(queryClient, id),
   })
 }
+
+/** Starts task generation from the confirmed brief. */
+export function useGenerateSpec() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => specsApi.generate(id),
+    onSuccess: (_data, id) => invalidateSpec(queryClient, id),
+  })
+}
+
+/** Re-runs the coverage validation. */
+export function useValidateSpec() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => specsApi.validate(id),
+    onSuccess: (_data, id) => invalidateSpec(queryClient, id),
+  })
+}
+
+/** Accepts the current validation's gaps so the spec can be sent to Tasks. */
+export function useOverrideValidation() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => specsApi.overrideValidation(id),
+    onSuccess: (_data, id) => invalidateSpec(queryClient, id),
+  })
+}
