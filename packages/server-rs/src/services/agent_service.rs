@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,17 +8,18 @@ use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::agent::sdd_output::{
-    parse_generate_result, parse_refine_result, parse_validate_result, GenerateResult, RefineResult, ValidateResult,
+    parse_generate_result, parse_refine_result, parse_task_verdict, parse_validate_result, verdict_failure_message,
+    GenerateResult, RefineResult, TaskVerdict, ValidateResult, VerdictResult, VerdictTests,
 };
 use crate::agent::{AgentEntityContext, APIAgentRunner, APIRunnerOptions, CLIAgentRunner, CLIRunnerOptions};
 use crate::db::Database;
 use crate::error::AppError;
 use crate::models::sdd::SpecStage;
-use crate::models::task::TaskStatus;
+use crate::models::task::{SpecPrVerification, Task, TaskKind, TaskStatus};
 use crate::models::spec::{Spec, SpecStatus};
 use crate::services::git_service::GitService;
 use crate::services::task_service::AgentOutcome;
-use crate::services::{task_service, spec_service};
+use crate::services::{checkout_git, repo_service, spec_chain_service, spec_service, task_service};
 use crate::utils::{DataEventEmitter, SSEEmitter};
 
 /// Default timeout duration (10 minutes).
@@ -210,7 +212,7 @@ impl AgentService {
 
             match &entity_context_bg {
                 AgentEntityContext::Task { task_id } => {
-                    handle_task_completion(&result, task_id, &workspace_path, &sse, &db).await;
+                    handle_task_completion(&result, task_id, &workspace_path, &sse, &data_emitter, &db).await;
                 }
                 AgentEntityContext::Spec { spec_id } => {
                     handle_spec_completion(&result, spec_id, &sse, &db).await;
@@ -362,10 +364,32 @@ impl AgentService {
 
 /// Handles completion of a task agent run.
 ///
+/// Runs of a spec's implement chain (`spec_task` and `spec_pr` rows) finish in
+/// the repository's checkout: see [`handle_chain_completion`]. Every other
+/// task takes [`handle_standard_completion`], unchanged.
+async fn handle_task_completion(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+    task_id: &str,
+    workspace_path: &Path,
+    sse: &Arc<SSEEmitter>,
+    data_emitter: &DataEventEmitter,
+    db: &Option<Database>,
+) {
+    if let Some(db) = db {
+        if let Some(run) = load_chain_run(db, task_id).await {
+            handle_chain_completion(result, run, sse, data_emitter, db).await;
+            return;
+        }
+    }
+    handle_standard_completion(result, task_id, workspace_path, sse, db).await;
+}
+
+/// Handles completion of a standard task's agent run.
+///
 /// The final status is written with a guarded UPDATE that never overwrites a
 /// `canceled` task. When the user canceled (or deleted) the task first, the
 /// run's outcome is dropped: no DB write, no SSE events, no failure log.
-async fn handle_task_completion(
+async fn handle_standard_completion(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     task_id: &str,
     workspace_path: &std::path::Path,
@@ -450,6 +474,471 @@ async fn handle_task_completion(
             sse.emit_error(task_id, &e.to_string()).await;
             sse.emit_status(task_id, "failed").await;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Implement chain runs: spec tasks and the spec PR card
+// ---------------------------------------------------------------------------
+
+/// Why a chain run fails when its repository has no checkout on this machine.
+const NO_CHECKOUT: &str = "The repository has no local checkout";
+
+/// Added to a verification's notes when the spec branch changed under it.
+const BRANCH_MOVED_NOTE: &str = "The branch moved during the checks.";
+
+/// `changes_data` with no files, for when git cannot compute the diff.
+const NO_CHANGES: &str = r#"{"files":[],"diff":""}"#;
+
+/// A finished run of a spec's implement chain.
+struct ChainRun {
+    /// The `spec_task` or `spec_pr` row, as it was when the run ended.
+    task: Task,
+    /// Where the run worked, or why that can't be known (the run then fails
+    /// with this reason).
+    context: Result<ChainContext, String>,
+}
+
+/// The spec branch and checkout a chain run worked in.
+struct ChainContext {
+    /// The checkout (the repository's local path).
+    repo: PathBuf,
+    /// The spec branch.
+    branch: String,
+    /// The spec's base commit: the PR card's diffs start there.
+    spec_base: String,
+    /// Verification run only: the commit the spec branch was at when the
+    /// checks began (the last task's commit).
+    checks_from: Option<String>,
+}
+
+/// The chain run `task_id` belongs to, or `None` for a standard task (or one
+/// that cannot be read, which the standard path then handles as before).
+async fn load_chain_run(db: &Database, task_id: &str) -> Option<ChainRun> {
+    let id = task_id.to_string();
+    let loaded = db
+        .call(move |conn| {
+            let task = task_service::get_task_by_id(conn, &id)?;
+            if task.kind == TaskKind::Standard {
+                return Ok(None);
+            }
+            let context = chain_context(conn, &task);
+            Ok(Some(ChainRun { task, context }))
+        })
+        .await;
+    loaded.unwrap_or_else(|e| {
+        warn!(task_id = %task_id, error = %e, "Could not read the task after its agent run");
+        None
+    })
+}
+
+/// Reads the spec branch and checkout of a chain task.
+fn chain_context(conn: &rusqlite::Connection, task: &Task) -> Result<ChainContext, String> {
+    let spec_id = task.spec_id.as_deref().ok_or("The task has no spec.")?;
+    let spec = spec_service::get_spec_by_id(conn, spec_id).map_err(|e| e.to_string())?;
+    let branch = spec.branch_name.clone().ok_or("The spec has no branch.")?;
+    let spec_base = spec.base_commit.clone().ok_or("The spec has no base commit.")?;
+    let repository = match task.repository_id.as_deref() {
+        Some(id) => repo_service::get_repository_by_id(conn, id).map_err(|e| e.to_string())?,
+        None => None,
+    };
+    let repo = repository
+        .as_ref()
+        .and_then(repo_service::get_repo_local_path)
+        .ok_or(NO_CHECKOUT)?;
+    let checks_from = if task.kind == TaskKind::SpecPr && task.verification.is_none() {
+        let tasks = task_service::list_spec_tasks(conn, spec_id).map_err(|e| e.to_string())?;
+        tasks
+            .into_iter()
+            .filter(|t| t.kind == TaskKind::SpecTask)
+            .filter_map(|t| t.commit_sha)
+            .last()
+            .or_else(|| Some(spec_base.clone()))
+    } else {
+        None
+    };
+    Ok(ChainContext {
+        repo,
+        branch,
+        spec_base,
+        checks_from,
+    })
+}
+
+/// Finishes a chain run:
+/// - a spec task is committed on success, else marked `failed`;
+/// - the PR card's first run (`verification` NULL) stores the checks' result;
+/// - a later PR card run (a change request) is committed on success, and the
+///   card returns to review either way.
+///
+/// Nothing happens for a task that is no longer `coding` (e.g. canceled):
+/// nothing is committed and its changes stay in the checkout. Every recorded
+/// outcome emits `status` (and `error` when it sets the task's error) on the
+/// task's stream, and `data-change` for the spec; `start_agent` emits the
+/// task's own `data-change` after this returns. The chain driver, told by the
+/// run-finished listener, decides what runs next.
+async fn handle_chain_completion(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+    run: ChainRun,
+    sse: &Arc<SSEEmitter>,
+    data_emitter: &DataEventEmitter,
+    db: &Database,
+) {
+    let task = &run.task;
+    if task.status != TaskStatus::Coding {
+        info!(task_id = %task.id, status = %task.status, "Chain task is no longer running, ignoring agent completion");
+        return;
+    }
+    let recorded = match task.kind {
+        TaskKind::SpecTask => finish_spec_task(result, &run, sse, db).await,
+        TaskKind::SpecPr if task.verification.is_none() => finish_verification(result, &run, sse, db).await,
+        TaskKind::SpecPr => finish_pr_changes(result, &run, sse, db).await,
+        // `load_chain_run` sends standard tasks to the standard path.
+        TaskKind::Standard => false,
+    };
+    if recorded {
+        if let Some(spec_id) = task.spec_id.as_deref() {
+            data_emitter.emit_change("spec", "updated", Some(spec_id));
+        }
+    }
+}
+
+/// A committed spec task run.
+struct TaskCommit {
+    sha: String,
+    changes_data: String,
+    extra_files: Vec<String>,
+}
+
+/// Records a spec task run as `done` (committed) or `failed`. Returns whether
+/// the task changed; it doesn't when it left `coding` meanwhile.
+async fn finish_spec_task(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+    run: &ChainRun,
+    sse: &Arc<SSEEmitter>,
+    db: &Database,
+) -> bool {
+    let task_id = run.task.id.as_str();
+    match commit_spec_task(result, run, sse).await {
+        Ok(commit) => {
+            let id = task_id.to_string();
+            let sha = commit.sha.clone();
+            let written = db
+                .call(move |conn| {
+                    spec_chain_service::record_task_committed(conn, &id, &commit.sha, &commit.changes_data, &commit.extra_files)
+                })
+                .await;
+            match written {
+                Ok(true) => {
+                    sse.emit_status(task_id, "done").await;
+                    true
+                }
+                Ok(false) => {
+                    warn!(task_id = %task_id, commit = %sha, "Task left coding while its run was committed; the commit stays on the spec branch");
+                    false
+                }
+                Err(e) => {
+                    error!(task_id = %task_id, commit = %sha, error = %e, "Failed to record the task's commit");
+                    false
+                }
+            }
+        }
+        Err(reason) => {
+            let (id, error) = (task_id.to_string(), reason.clone());
+            match db
+                .call(move |conn| spec_chain_service::record_task_failed(conn, &id, &error))
+                .await
+            {
+                Ok(true) => {
+                    warn!(task_id = %task_id, error = %reason, "Spec task failed");
+                    sse.emit_error(task_id, &reason).await;
+                    sse.emit_status(task_id, "failed").await;
+                    true
+                }
+                Ok(false) => {
+                    info!(task_id = %task_id, "Task was no longer running, ignoring agent completion");
+                    false
+                }
+                Err(e) => {
+                    error!(task_id = %task_id, error = %e, "Failed to update task status to failed");
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Commits a successful spec task run as `T00N · <title>`, after checking
+/// that the checkout is still on the spec branch at the commit the run
+/// started from. Otherwise returns why the task fails; nothing is committed.
+async fn commit_spec_task(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+    run: &ChainRun,
+    sse: &Arc<SSEEmitter>,
+) -> Result<TaskCommit, String> {
+    successful_verdict(result)?;
+    let ctx = run.context.as_ref().map_err(Clone::clone)?;
+    let from = run.task.base_commit.as_deref().ok_or("The task has no base commit.")?;
+    let message = task_commit_message(run.task.spec_order, &run.task.title);
+    let sha = commit_on_branch(ctx, Some(from), &message, &run.task.id, sse).await?;
+
+    // The commit is made: from here on, a git error only loses detail.
+    let changes_data = changes_between(&ctx.repo, from, &sha).await;
+    let extra_files = match checkout_git::changed_files(&ctx.repo, from, &sha).await {
+        Ok(changed) => spec_chain_service::extra_files(&changed, &run.task.touches),
+        Err(e) => {
+            warn!(task_id = %run.task.id, error = %e, "Could not list the files the commit changed");
+            Vec::new()
+        }
+    };
+    Ok(TaskCommit {
+        sha,
+        changes_data,
+        extra_files,
+    })
+}
+
+/// Records the PR card's verification run and returns the card to review.
+/// The checks never commit; a run that failed or gave no usable report is
+/// recorded as `blocked`. Returns whether the card changed.
+async fn finish_verification(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+    run: &ChainRun,
+    sse: &Arc<SSEEmitter>,
+    db: &Database,
+) -> bool {
+    let task_id = run.task.id.as_str();
+    let (verification, changes_data) = checks_result(result, run).await;
+    let id = task_id.to_string();
+    match db
+        .call(move |conn| spec_chain_service::record_verification(conn, &id, &verification, &changes_data))
+        .await
+    {
+        Ok(()) => {
+            sse.emit_status(task_id, "awaiting_review").await;
+            true
+        }
+        Err(e) => {
+            log_dropped_pr_outcome(task_id, &e);
+            false
+        }
+    }
+}
+
+/// What the verification found, and the spec branch's changes since its base.
+async fn checks_result(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+    run: &ChainRun,
+) -> (SpecPrVerification, String) {
+    let ctx = match &run.context {
+        Ok(ctx) => ctx,
+        Err(reason) => return (blocked_checks(reason.clone()), NO_CHANGES.to_string()),
+    };
+    let mut verification = match run_verdict(result) {
+        Ok(v) => SpecPrVerification {
+            result: verdict_result_name(v.result).to_string(),
+            tests: verdict_tests_name(v.tests).to_string(),
+            notes: v.notes,
+            dirty_files: vec![],
+        },
+        Err(reason) => blocked_checks(reason),
+    };
+
+    match checkout_git::dirty_files(&ctx.repo).await {
+        Ok(files) => verification.dirty_files = files,
+        Err(e) => append_note(&mut verification.notes, &error_text(&e)),
+    }
+    match checkout_git::ensure_on_branch(&ctx.repo, &ctx.branch, ctx.checks_from.as_deref()).await {
+        Ok(()) => {}
+        Err(AppError::Precondition { .. }) => append_note(&mut verification.notes, BRANCH_MOVED_NOTE),
+        Err(e) => append_note(&mut verification.notes, &error_text(&e)),
+    }
+
+    // The spec branch's own tip (`refs/heads/<branch>`), even when the
+    // checkout is now on another branch.
+    let tip = match checkout_git::resolve_base(&ctx.repo, &ctx.branch).await {
+        Ok(tip) => Some(tip),
+        Err(e) => {
+            warn!(task_id = %run.task.id, error = %e, "Could not resolve the spec branch");
+            ctx.checks_from.clone()
+        }
+    };
+    let changes_data = match tip {
+        Some(tip) => changes_between(&ctx.repo, &ctx.spec_base, &tip).await,
+        None => NO_CHANGES.to_string(),
+    };
+    (verification, changes_data)
+}
+
+/// Records a change request's run on the PR card: committed as `Review
+/// changes: …` on success, else the reason in `error`. The card returns to
+/// review either way. Returns whether the card changed.
+async fn finish_pr_changes(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+    run: &ChainRun,
+    sse: &Arc<SSEEmitter>,
+    db: &Database,
+) -> bool {
+    let task_id = run.task.id.as_str();
+    let outcome = commit_pr_changes(result, run, sse).await;
+    let failure = outcome.as_ref().err().cloned();
+    let id = task_id.to_string();
+    match db
+        .call(move |conn| spec_chain_service::record_pr_changes(conn, &id, outcome))
+        .await
+    {
+        Ok(()) => {
+            if let Some(reason) = failure {
+                warn!(task_id = %task_id, error = %reason, "Change request run failed");
+                sse.emit_error(task_id, &reason).await;
+            }
+            sse.emit_status(task_id, "awaiting_review").await;
+            true
+        }
+        Err(e) => {
+            log_dropped_pr_outcome(task_id, &e);
+            false
+        }
+    }
+}
+
+/// Commits a successful change request run. Returns the commit and the spec
+/// branch's changes since its base, or why the run failed.
+async fn commit_pr_changes(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+    run: &ChainRun,
+    sse: &Arc<SSEEmitter>,
+) -> Result<(String, String), String> {
+    successful_verdict(result)?;
+    let ctx = run.context.as_ref().map_err(Clone::clone)?;
+    let message = changes_commit_message(run.task.run_note.as_deref());
+    // Only the branch is checked: no branch tip is stored when a change
+    // request starts (the route that starts it may pass one later).
+    let sha = commit_on_branch(ctx, None, &message, &run.task.id, sse).await?;
+    let changes_data = changes_between(&ctx.repo, &ctx.spec_base, &sha).await;
+    Ok((sha, changes_data))
+}
+
+/// Commits everything in the checkout as `message`, once it is checked to be
+/// on the spec branch (at `expected_head`, when given). Returns the commit,
+/// or the precondition or git error as the reason the run fails.
+async fn commit_on_branch(
+    ctx: &ChainContext,
+    expected_head: Option<&str>,
+    message: &str,
+    task_id: &str,
+    sse: &Arc<SSEEmitter>,
+) -> Result<String, String> {
+    checkout_git::ensure_on_branch(&ctx.repo, &ctx.branch, expected_head)
+        .await
+        .map_err(|e| error_text(&e))?;
+    let sha = checkout_git::commit_all(&ctx.repo, message)
+        .await
+        .map_err(|e| error_text(&e))?;
+    let short = sha.get(..7).unwrap_or(&sha);
+    sse.emit_log(task_id, "info", &format!("Committed {short}: {message}"), None).await;
+    Ok(sha)
+}
+
+/// The `TASK_RESULT` verdict a run reported, or why there is none: the
+/// runner's error or an unusable report.
+fn run_verdict(result: &Result<crate::agent::AgentRunResult, AppError>) -> Result<TaskVerdict, String> {
+    match result {
+        Err(e) => Err(e.to_string()),
+        Ok(res) if !res.success => Err(res.error.clone().unwrap_or_else(|| "Unknown error".to_string())),
+        Ok(res) => parse_task_verdict(final_output(res).unwrap_or_default())
+            .map_err(|e| format!("The agent's report was missing or invalid: {e}")),
+    }
+}
+
+/// [`run_verdict`], where a `blocked` verdict or failing tests also fail the run.
+fn successful_verdict(result: &Result<crate::agent::AgentRunResult, AppError>) -> Result<TaskVerdict, String> {
+    let verdict = run_verdict(result)?;
+    if verdict.is_success() {
+        Ok(verdict)
+    } else {
+        Err(verdict_failure_message(&verdict))
+    }
+}
+
+fn verdict_result_name(result: VerdictResult) -> &'static str {
+    match result {
+        VerdictResult::Done => "done",
+        VerdictResult::Blocked => "blocked",
+    }
+}
+
+fn verdict_tests_name(tests: VerdictTests) -> &'static str {
+    match tests {
+        VerdictTests::Pass => "pass",
+        VerdictTests::Fail => "fail",
+        VerdictTests::NotApplicable => "n/a",
+    }
+}
+
+/// Checks that could not run or report: `{blocked, n/a, <reason>}`.
+fn blocked_checks(reason: String) -> SpecPrVerification {
+    SpecPrVerification {
+        result: "blocked".to_string(),
+        tests: "n/a".to_string(),
+        notes: reason,
+        dirty_files: vec![],
+    }
+}
+
+fn append_note(notes: &mut String, note: &str) {
+    *notes = if notes.trim().is_empty() {
+        note.to_string()
+    } else {
+        format!("{} {note}", notes.trim_end())
+    };
+}
+
+/// The `changes_data` between two commits, or no changes when git can't
+/// compute it.
+async fn changes_between(repo: &Path, from: &str, to: &str) -> String {
+    checkout_git::changes_data(repo, from, to).await.unwrap_or_else(|e| {
+        warn!(from, to, error = %e, "Could not compute the changes between two commits");
+        NO_CHANGES.to_string()
+    })
+}
+
+/// An error's text as the user reads it: a git failure without the
+/// "Internal error:" prefix.
+fn error_text(e: &AppError) -> String {
+    match e {
+        AppError::Internal(inner) => inner.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// A spec task's commit message: `T001 · <title>`, numbered by the task's
+/// place in the chain.
+fn task_commit_message(spec_order: Option<i64>, title: &str) -> String {
+    format!("T{:03} · {}", spec_order.unwrap_or_default(), title.trim())
+}
+
+/// A change request's commit message: `Review changes: <first line of the
+/// request, trimmed, at most 72 characters>`.
+fn changes_commit_message(request: Option<&str>) -> String {
+    let first_line = request.unwrap_or_default().trim().lines().next().unwrap_or_default();
+    let summary: String = first_line.trim().chars().take(72).collect();
+    let summary = summary.trim_end();
+    if summary.is_empty() {
+        "Review changes".to_string()
+    } else {
+        format!("Review changes: {summary}")
+    }
+}
+
+/// A PR card outcome that was not recorded. A `Conflict` means the card is no
+/// longer running (e.g. it was closed meanwhile): its outcome is dropped.
+fn log_dropped_pr_outcome(task_id: &str, e: &AppError) {
+    match e {
+        AppError::Conflict(_) => {
+            info!(task_id = %task_id, reason = %e, "PR card is no longer running, ignoring agent completion");
+        }
+        other => error!(task_id = %task_id, error = %other, "Failed to record the PR card's run"),
     }
 }
 
@@ -1404,5 +1893,699 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
         notify_run_finished(&Some(tx), AgentEntityContext::Spec { spec_id: "s1".into() });
+    }
+
+    /// Completion of implement-chain runs (spec tasks and the spec PR card).
+    /// Each test works in a throwaway `TestRepo` on a spec branch, registered
+    /// as the repository's checkout in an in-memory database. No agent runs:
+    /// the handler is called with a constructed `AgentRunResult`.
+    mod chain_runs {
+        use super::*;
+        use crate::models::sdd::{GeneratedTask, Validation};
+        use crate::services::checkout_git::test_support::TestRepo;
+        use crate::services::spec_chain_service::SendPlan;
+        use crate::utils::DataChangeEvent;
+        use serde_json::{json, Value};
+
+        const SPEC_BRANCH: &str = "spec/add-greeting-12345678";
+
+        /// A checkout (a `TestRepo` on the spec branch) and a database whose
+        /// repository is that checkout, holding a sent spec with `n` tasks.
+        struct Chain {
+            repo: TestRepo,
+            db: Database,
+            spec_id: String,
+            /// The spec's base commit: where the spec branch starts.
+            base: String,
+            tasks: Vec<Task>,
+        }
+
+        fn generated_task(n: usize) -> GeneratedTask {
+            GeneratedTask {
+                id: format!("T{n:03}"),
+                title: format!("Task {n}"),
+                description: format!("Do {n}"),
+                user_story: None,
+                touches: vec![format!("src/t{n}.rs")],
+            }
+        }
+
+        impl Chain {
+            async fn new(n: usize) -> Self {
+                let repo = TestRepo::new();
+                repo.git(&["switch", "-q", "-c", SPEC_BRANCH]);
+                let base = repo.git(&["rev-parse", "HEAD"]);
+                let url = format!("file://{}", repo.path().display());
+                let plan = SendPlan {
+                    branch_name: SPEC_BRANCH.into(),
+                    base_branch: "main".into(),
+                    base_commit: base.clone(),
+                };
+                let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+                let (spec_id, tasks) = db
+                    .call(move |conn| {
+                        crate::db::migrations::run_migrations(conn)?;
+                        conn.execute(
+                            "INSERT INTO repositories (id, name, url) VALUES ('repo-1', 'Repo', ?1)",
+                            [&url],
+                        )?;
+                        let spec = spec_service::create_spec(
+                            conn,
+                            &CreateSpecInput {
+                                repository_id: "repo-1".into(),
+                                user_input: "Greet users".into(),
+                                title: Some("Add greeting".into()),
+                                agent_type: None,
+                                agent_model: None,
+                                agent_effort: None,
+                            },
+                        )?;
+                        spec_service::update_spec(
+                            conn,
+                            &spec.id,
+                            &UpdateSpecInput {
+                                stage: Some(SpecStage::Validate),
+                                status: Some(SpecStatus::Ready),
+                                generated_tasks: Some((1..=n).map(generated_task).collect()),
+                                validation: Some(Some(Validation {
+                                    iteration: 1,
+                                    coverage: 100,
+                                    gaps: vec![],
+                                    covered: vec![],
+                                    created_at: "t".into(),
+                                    stale: false,
+                                })),
+                                ..Default::default()
+                            },
+                        )?;
+                        let tasks = spec_chain_service::begin_send(conn, &spec.id, &plan)?;
+                        Ok((spec.id, tasks))
+                    })
+                    .await
+                    .unwrap();
+                Self { repo, db, spec_id, base, tasks }
+            }
+
+            /// Marks task `i` (0-based) running from `head`, as the chain
+            /// driver does before it starts the agent. Returns its id.
+            async fn start(&self, i: usize, head: &str) -> String {
+                let id = self.tasks[i].id.clone();
+                let (tid, head) = (id.clone(), head.to_string());
+                self.db
+                    .call(move |conn| spec_chain_service::begin_task_run(conn, &tid, &head, None))
+                    .await
+                    .unwrap();
+                id
+            }
+
+            /// Every task run and committed by the test (not the handler),
+            /// then the PR card, which starts `coding` for its verification.
+            /// Returns the card's id and the spec branch's tip.
+            async fn verifying_card(&self) -> (String, String) {
+                let mut head = self.base.clone();
+                for (i, task) in self.tasks.iter().enumerate() {
+                    self.start(i, &head).await;
+                    self.repo.write(&format!("src/t{}.rs", i + 1), "done\n");
+                    head = self.repo.commit(&format!("T{:03} · {}", i + 1, task.title));
+                    let (id, sha) = (task.id.clone(), head.clone());
+                    let committed = self
+                        .db
+                        .call(move |conn| spec_chain_service::record_task_committed(conn, &id, &sha, "{}", &[]))
+                        .await
+                        .unwrap();
+                    assert!(committed);
+                }
+                let spec_id = self.spec_id.clone();
+                let card = self
+                    .db
+                    .call(move |conn| spec_chain_service::create_pr_task(conn, &spec_id))
+                    .await
+                    .unwrap();
+                (card.id, head)
+            }
+
+            /// A verified PR card on which the user requested `request`: the
+            /// card is `coding` for a changes run. Returns its id and the tip.
+            async fn reviewing_card(&self, request: &str) -> (String, String) {
+                let (card, tip) = self.verifying_card().await;
+                let (id, request) = (card.clone(), request.to_string());
+                self.db
+                    .call(move |conn| {
+                        spec_chain_service::record_verification(conn, &id, &passed_checks(), "{}")?;
+                        spec_chain_service::begin_pr_changes(conn, &id, &request)
+                    })
+                    .await
+                    .unwrap();
+                (card, tip)
+            }
+
+            async fn task(&self, id: &str) -> Task {
+                let id = id.to_string();
+                self.db.call(move |conn| task_service::get_task_by_id(conn, &id)).await.unwrap()
+            }
+
+            async fn spec(&self) -> Spec {
+                load(&self.db, &self.spec_id).await
+            }
+
+            fn head(&self) -> String {
+                self.repo.git(&["rev-parse", "HEAD"])
+            }
+
+            /// `git status --porcelain` of the checkout (trimmed).
+            fn status(&self) -> String {
+                self.repo.git(&["status", "--porcelain", "--untracked-files=all"])
+            }
+
+            /// Runs the completion handler for `task_id`. Returns the task's
+            /// SSE history and the data-change events it emitted.
+            async fn finish(
+                &self,
+                task_id: &str,
+                result: Result<AgentRunResult, AppError>,
+            ) -> (Vec<SSEEvent>, Vec<DataChangeEvent>) {
+                let sse = Arc::new(SSEEmitter::new());
+                let data = DataEventEmitter::new();
+                let mut rx = data.subscribe();
+                handle_task_completion(&result, task_id, self.repo.path(), &sse, &data, &Some(self.db.clone()))
+                    .await;
+                let mut changes = Vec::new();
+                while let Ok(event) = rx.try_recv() {
+                    changes.push(event);
+                }
+                (sse.get_history(task_id).await, changes)
+            }
+
+            /// The only data-change the handler emits itself: the spec's.
+            /// (`start_agent` emits the task's after the handler returns.)
+            fn assert_spec_changed(&self, changes: &[DataChangeEvent]) {
+                let seen: Vec<(&str, &str, Option<&str>)> = changes
+                    .iter()
+                    .map(|c| (c.entity.as_str(), c.action.as_str(), c.id.as_deref()))
+                    .collect();
+                assert_eq!(seen, vec![("spec", "updated", Some(self.spec_id.as_str()))]);
+            }
+        }
+
+        fn passed_checks() -> SpecPrVerification {
+            SpecPrVerification {
+                result: "done".into(),
+                tests: "pass".into(),
+                notes: "ok".into(),
+                dirty_files: vec![],
+            }
+        }
+
+        /// A successful run whose final text ends with a `TASK_RESULT` block.
+        fn verdict(result: &str, tests: &str, notes: &str) -> Result<AgentRunResult, AppError> {
+            let block = json!({ "result": result, "tests": tests, "notes": notes });
+            Ok(AgentRunResult {
+                success: true,
+                pr_url: None,
+                error: None,
+                summary: Some("Finished.".into()),
+                changes_data: None,
+                final_text: Some(format!(
+                    "I made the change.\n---TASK_RESULT_START---\n{block}\n---TASK_RESULT_END---"
+                )),
+            })
+        }
+
+        /// A run the runner reports as failed (e.g. the CLI exited non-zero).
+        fn runner_failed(error: &str) -> Result<AgentRunResult, AppError> {
+            Ok(AgentRunResult {
+                success: false,
+                pr_url: None,
+                error: Some(error.into()),
+                summary: None,
+                changes_data: None,
+                final_text: None,
+            })
+        }
+
+        fn changed_paths(changes_data: Option<&str>) -> Vec<String> {
+            let data: Value = serde_json::from_str(changes_data.expect("changes_data stored")).unwrap();
+            let mut paths: Vec<String> = data["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["path"].as_str().unwrap().to_string())
+                .collect();
+            paths.sort();
+            paths
+        }
+
+        // ---------------------------------------------------- messages
+
+        #[test]
+        fn task_commit_message_labels_the_task_from_its_order() {
+            assert_eq!(task_commit_message(Some(1), "Add greeting"), "T001 · Add greeting");
+            assert_eq!(task_commit_message(Some(12), "Wire the queue"), "T012 · Wire the queue");
+        }
+
+        #[test]
+        fn changes_commit_message_uses_the_first_line_trimmed_to_72_chars() {
+            assert_eq!(
+                changes_commit_message(Some("  Rename the button  \nand keep the tests green")),
+                "Review changes: Rename the button"
+            );
+            // 72 characters, not bytes.
+            let long = "é".repeat(80);
+            assert_eq!(
+                changes_commit_message(Some(&long)),
+                format!("Review changes: {}", "é".repeat(72))
+            );
+            // Leading blank lines are trimmed away with the rest.
+            assert_eq!(changes_commit_message(Some("\n\n  Fix it\n")), "Review changes: Fix it");
+            assert_eq!(changes_commit_message(Some("  ")), "Review changes");
+            assert_eq!(changes_commit_message(None), "Review changes");
+        }
+
+        // ---------------------------------------------------- spec tasks
+
+        #[tokio::test]
+        async fn a_done_spec_task_is_committed_with_its_changes_and_extra_files() {
+            let chain = Chain::new(2).await;
+            let id = chain.start(0, &chain.base).await;
+            chain.repo.write("src/t1.rs", "fn greet() {}\n");
+            chain.repo.write("notes.md", "scratch\n");
+
+            let (events, changes) = chain.finish(&id, verdict("done", "pass", "Added greet.")).await;
+
+            let sha = chain.head();
+            assert_ne!(sha, chain.base);
+            assert_eq!(chain.repo.git(&["rev-parse", "HEAD^"]), chain.base);
+            assert_eq!(
+                chain.repo.git(&["log", "-1", "--format=%s|%an <%ae>"]),
+                "T001 · Task 1|Agent Board <agent@agent-board.local>"
+            );
+            assert_eq!(chain.repo.git(&["branch", "--show-current"]), SPEC_BRANCH);
+            assert_eq!(chain.status(), "");
+
+            let task = chain.task(&id).await;
+            assert_eq!(task.status, TaskStatus::Done);
+            assert_eq!(task.commit_sha.as_deref(), Some(sha.as_str()));
+            assert_eq!(task.error, None);
+            assert_eq!(task.extra_files, vec!["notes.md".to_string()]);
+            assert_eq!(changed_paths(task.changes_data.as_deref()), vec!["notes.md", "src/t1.rs"]);
+            let data: Value = serde_json::from_str(task.changes_data.as_deref().unwrap()).unwrap();
+            assert!(data["diff"].as_str().unwrap().contains("+fn greet() {}"), "{data}");
+
+            assert_eq!(events_of(&events, SSEEventType::Status), vec![&json!({ "status": "done" })]);
+            assert!(events_of(&events, SSEEventType::Error).is_empty());
+            chain.assert_spec_changed(&changes);
+            // The next task is untouched.
+            assert_eq!(chain.task(&chain.tasks[1].id).await.status, TaskStatus::Draft);
+        }
+
+        #[tokio::test]
+        async fn a_done_spec_task_without_changes_gets_an_empty_commit() {
+            let chain = Chain::new(1).await;
+            let id = chain.start(0, &chain.base).await;
+
+            chain.finish(&id, verdict("done", "n/a", "The environment works.")).await;
+
+            let sha = chain.head();
+            assert_ne!(sha, chain.base);
+            assert_eq!(chain.repo.git(&["rev-parse", "HEAD^"]), chain.base);
+            assert_eq!(chain.repo.git(&["diff", "--name-only", &chain.base, &sha]), "");
+            assert_eq!(chain.repo.git(&["log", "-1", "--format=%s"]), "T001 · Task 1");
+            let task = chain.task(&id).await;
+            assert_eq!(task.status, TaskStatus::Done);
+            assert_eq!(task.commit_sha.as_deref(), Some(sha.as_str()));
+            assert!(task.extra_files.is_empty());
+            assert!(changed_paths(task.changes_data.as_deref()).is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_unsuccessful_run_fails_the_task_without_committing() {
+            let cases: Vec<(&str, Result<AgentRunResult, AppError>, &str)> = vec![
+                (
+                    "blocked",
+                    verdict("blocked", "n/a", "No database."),
+                    "The agent did not finish the task: No database.",
+                ),
+                (
+                    "failing tests",
+                    verdict("done", "fail", "2 tests fail."),
+                    "The agent reported failing tests: 2 tests fail.",
+                ),
+                (
+                    "missing block",
+                    success("All done, no report."),
+                    "The agent's report was missing or invalid: missing TASK_RESULT block",
+                ),
+                ("runner failure", runner_failed("CLI exited with code 1"), "CLI exited with code 1"),
+                (
+                    "runner error",
+                    Err(AppError::Internal(anyhow::anyhow!("spawn failed"))),
+                    "Internal error: spawn failed",
+                ),
+            ];
+            for (case, result, expected) in cases {
+                let chain = Chain::new(1).await;
+                let id = chain.start(0, &chain.base).await;
+                chain.repo.write("src/t1.rs", "partial\n");
+
+                let (events, changes) = chain.finish(&id, result).await;
+
+                assert_eq!(chain.head(), chain.base, "{case}: nothing is committed");
+                assert_eq!(chain.status(), "?? src/t1.rs", "{case}: the change stays");
+                let task = chain.task(&id).await;
+                assert_eq!(task.status, TaskStatus::Failed, "{case}");
+                assert_eq!(task.error.as_deref(), Some(expected), "{case}");
+                assert_eq!(task.commit_sha, None, "{case}");
+                assert_eq!(
+                    events_of(&events, SSEEventType::Error),
+                    vec![&json!({ "message": expected })],
+                    "{case}"
+                );
+                assert_eq!(
+                    events_of(&events, SSEEventType::Status),
+                    vec![&json!({ "status": "failed" })],
+                    "{case}"
+                );
+                chain.assert_spec_changed(&changes);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_canceled_spec_task_stays_canceled_and_uncommitted() {
+            let chain = Chain::new(1).await;
+            let id = chain.start(0, &chain.base).await;
+            chain.repo.write("src/t1.rs", "partial\n");
+            let tid = id.clone();
+            chain
+                .db
+                .call(move |conn| {
+                    conn.execute("UPDATE tasks SET status = 'canceled' WHERE id = ?1", [&tid])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            let (events, changes) = chain.finish(&id, verdict("done", "pass", "ok")).await;
+
+            assert_eq!(chain.head(), chain.base);
+            assert_eq!(chain.status(), "?? src/t1.rs");
+            let task = chain.task(&id).await;
+            assert_eq!(task.status, TaskStatus::Canceled);
+            assert_eq!(task.commit_sha, None);
+            assert_eq!(task.error, None);
+            assert!(events.is_empty(), "{events:?}");
+            assert!(changes.is_empty(), "{changes:?}");
+        }
+
+        #[tokio::test]
+        async fn a_commit_made_during_the_run_fails_the_task_with_head_moved() {
+            let chain = Chain::new(1).await;
+            let id = chain.start(0, &chain.base).await;
+            chain.repo.write("mine.txt", "the user's work\n");
+            let user_commit = chain.repo.commit("User commit during the run");
+            chain.repo.write("src/t1.rs", "agent work\n");
+
+            let (events, _) = chain.finish(&id, verdict("done", "pass", "ok")).await;
+
+            assert_eq!(chain.head(), user_commit, "nothing else is committed");
+            assert_eq!(chain.status(), "?? src/t1.rs");
+            let task = chain.task(&id).await;
+            assert_eq!(task.status, TaskStatus::Failed);
+            let expected = format!(
+                "The spec branch moved outside agent-board (expected {}, found {}). Nothing was committed.",
+                &chain.base[..7],
+                &user_commit[..7]
+            );
+            assert_eq!(task.error.as_deref(), Some(expected.as_str()));
+            assert_eq!(events_of(&events, SSEEventType::Error), vec![&json!({ "message": expected })]);
+            assert_eq!(events_of(&events, SSEEventType::Status), vec![&json!({ "status": "failed" })]);
+        }
+
+        #[tokio::test]
+        async fn a_branch_switched_during_the_run_fails_the_task_with_wrong_branch() {
+            let chain = Chain::new(1).await;
+            let id = chain.start(0, &chain.base).await;
+            chain.repo.write("src/t1.rs", "agent work\n");
+            chain.repo.git(&["switch", "-q", "main"]);
+
+            chain.finish(&id, verdict("done", "pass", "ok")).await;
+
+            assert_eq!(chain.repo.git(&["rev-parse", "main"]), chain.base);
+            assert_eq!(chain.repo.git(&["rev-parse", SPEC_BRANCH]), chain.base);
+            assert_eq!(chain.repo.git(&["branch", "--show-current"]), "main", "never switched back");
+            assert_eq!(chain.status(), "?? src/t1.rs");
+            let task = chain.task(&id).await;
+            assert_eq!(task.status, TaskStatus::Failed);
+            let error = task.error.unwrap();
+            assert!(
+                error.starts_with("The checkout is on ") && error.contains("main") && error.contains(SPEC_BRANCH),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failing_commit_hook_fails_the_task_and_keeps_the_changes() {
+            let chain = Chain::new(1).await;
+            let id = chain.start(0, &chain.base).await;
+            chain
+                .repo
+                .write(".git/hooks/pre-commit", "#!/bin/sh\necho 'lint says no' >&2\nexit 1\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let hook = chain.repo.path().join(".git/hooks/pre-commit");
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            chain.repo.write("src/t1.rs", "agent work\n");
+
+            chain.finish(&id, verdict("done", "pass", "ok")).await;
+
+            assert_eq!(chain.head(), chain.base);
+            assert!(chain.status().contains("src/t1.rs"), "{}", chain.status());
+            let task = chain.task(&id).await;
+            assert_eq!(task.status, TaskStatus::Failed);
+            let error = task.error.unwrap();
+            assert!(error.starts_with("Commit failed: ") && error.contains("lint says no"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn a_spec_task_without_a_local_checkout_fails() {
+            let chain = Chain::new(1).await;
+            let id = chain.start(0, &chain.base).await;
+            chain
+                .db
+                .call(|conn| {
+                    conn.execute(
+                        "UPDATE repositories SET url = 'https://example.com/acme/app.git' WHERE id = 'repo-1'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            chain.repo.write("src/t1.rs", "agent work\n");
+
+            chain.finish(&id, verdict("done", "pass", "ok")).await;
+
+            assert_eq!(chain.head(), chain.base);
+            let task = chain.task(&id).await;
+            assert_eq!(task.status, TaskStatus::Failed);
+            assert_eq!(task.error.as_deref(), Some("The repository has no local checkout"));
+        }
+
+        // ------------------------------------------- PR card: verification
+
+        #[tokio::test]
+        async fn a_verification_run_stores_the_verdict_and_dirty_files() {
+            let chain = Chain::new(2).await;
+            let (card_id, tip) = chain.verifying_card().await;
+            chain.repo.write("build/out.txt", "artifact\n");
+
+            let (events, changes) = chain.finish(&card_id, verdict("done", "pass", "All checks pass.")).await;
+
+            assert_eq!(chain.head(), tip, "the verification never commits");
+            let card = chain.task(&card_id).await;
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            assert_eq!(
+                card.verification,
+                Some(SpecPrVerification {
+                    result: "done".into(),
+                    tests: "pass".into(),
+                    notes: "All checks pass.".into(),
+                    dirty_files: vec!["build/out.txt".into()],
+                })
+            );
+            assert_eq!(card.error, None);
+            // The whole spec branch, between commits: never the working tree.
+            assert_eq!(changed_paths(card.changes_data.as_deref()), vec!["src/t1.rs", "src/t2.rs"]);
+            assert_eq!(chain.spec().await.status, SpecStatus::Ready);
+            assert_eq!(
+                events_of(&events, SSEEventType::Status),
+                vec![&json!({ "status": "awaiting_review" })]
+            );
+            assert!(events_of(&events, SSEEventType::Error).is_empty());
+            chain.assert_spec_changed(&changes);
+        }
+
+        #[tokio::test]
+        async fn a_verification_run_without_a_usable_report_is_recorded_as_blocked() {
+            let cases: Vec<(Result<AgentRunResult, AppError>, &str)> = vec![
+                (
+                    success("Checks done."),
+                    "The agent's report was missing or invalid: missing TASK_RESULT block",
+                ),
+                (runner_failed("Agent was cancelled"), "Agent was cancelled"),
+            ];
+            for (result, reason) in cases {
+                let chain = Chain::new(1).await;
+                let (card_id, tip) = chain.verifying_card().await;
+
+                chain.finish(&card_id, result).await;
+
+                assert_eq!(chain.head(), tip);
+                let card = chain.task(&card_id).await;
+                assert_eq!(card.status, TaskStatus::AwaitingReview, "{reason}");
+                assert_eq!(
+                    card.verification,
+                    Some(SpecPrVerification {
+                        result: "blocked".into(),
+                        tests: "n/a".into(),
+                        notes: reason.into(),
+                        dirty_files: vec![],
+                    })
+                );
+                assert_eq!(changed_paths(card.changes_data.as_deref()), vec!["src/t1.rs"]);
+                assert_eq!(chain.spec().await.status, SpecStatus::Ready, "{reason}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_verification_run_notes_a_branch_that_moved() {
+            let chain = Chain::new(1).await;
+            let (card_id, _) = chain.verifying_card().await;
+            chain.repo.write("fix.txt", "the user's fix\n");
+            let moved = chain.repo.commit("User commit during the checks");
+
+            chain.finish(&card_id, verdict("done", "pass", "All good.")).await;
+
+            assert_eq!(chain.head(), moved);
+            let card = chain.task(&card_id).await;
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            let verification = card.verification.unwrap();
+            assert_eq!(verification.result, "done");
+            assert_eq!(verification.notes, "All good. The branch moved during the checks.");
+            // The diff is the branch as it is now.
+            assert_eq!(changed_paths(card.changes_data.as_deref()), vec!["fix.txt", "src/t1.rs"]);
+        }
+
+        // ------------------------------------------- PR card: changes run
+
+        #[tokio::test]
+        async fn a_changes_run_commits_review_changes_and_returns_to_review() {
+            let chain = Chain::new(1).await;
+            let (card_id, tip) = chain.reviewing_card("  Rename the greeting to hello  \nKeep the tests.").await;
+            chain.repo.write("src/t1.rs", "hello\n");
+
+            let (events, changes) = chain.finish(&card_id, verdict("done", "pass", "Renamed.")).await;
+
+            let sha = chain.head();
+            assert_eq!(chain.repo.git(&["rev-parse", "HEAD^"]), tip);
+            assert_eq!(
+                chain.repo.git(&["log", "-1", "--format=%s|%an"]),
+                "Review changes: Rename the greeting to hello|Agent Board"
+            );
+            assert_eq!(chain.status(), "");
+            let card = chain.task(&card_id).await;
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            assert_eq!(card.commit_sha.as_deref(), Some(sha.as_str()));
+            assert_eq!(card.error, None);
+            assert_eq!(card.verification, Some(passed_checks()), "the checks stay as they were");
+            let data: Value = serde_json::from_str(card.changes_data.as_deref().unwrap()).unwrap();
+            assert_eq!(data["files"][0]["path"], "src/t1.rs");
+            assert_eq!(data["files"][0]["oldContent"], "", "diffed from the spec's base");
+            assert_eq!(data["files"][0]["newContent"], "hello\n");
+            assert_eq!(chain.spec().await.status, SpecStatus::Ready);
+            assert_eq!(
+                events_of(&events, SSEEventType::Status),
+                vec![&json!({ "status": "awaiting_review" })]
+            );
+            assert!(events_of(&events, SSEEventType::Error).is_empty());
+            chain.assert_spec_changed(&changes);
+        }
+
+        #[tokio::test]
+        async fn a_failed_changes_run_returns_to_review_with_the_error_and_no_commit() {
+            let chain = Chain::new(1).await;
+            let (card_id, tip) = chain.reviewing_card("Rename it").await;
+            chain.repo.write("src/t1.rs", "partial\n");
+
+            let (events, changes) = chain.finish(&card_id, verdict("blocked", "n/a", "Unclear request.")).await;
+
+            assert_eq!(chain.head(), tip);
+            assert!(chain.status().contains("src/t1.rs"), "the change stays");
+            let card = chain.task(&card_id).await;
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            let expected = "The agent did not finish the task: Unclear request.";
+            assert_eq!(card.error.as_deref(), Some(expected));
+            assert_eq!(card.commit_sha, None);
+            assert_eq!(card.verification, Some(passed_checks()));
+            assert_eq!(chain.spec().await.status, SpecStatus::Ready);
+            assert_eq!(events_of(&events, SSEEventType::Error), vec![&json!({ "message": expected })]);
+            assert_eq!(
+                events_of(&events, SSEEventType::Status),
+                vec![&json!({ "status": "awaiting_review" })]
+            );
+            chain.assert_spec_changed(&changes);
+        }
+
+        #[tokio::test]
+        async fn a_changes_run_on_another_branch_returns_to_review_with_wrong_branch() {
+            let chain = Chain::new(1).await;
+            let (card_id, tip) = chain.reviewing_card("Rename it").await;
+            chain.repo.write("other.txt", "agent work\n");
+            chain.repo.git(&["switch", "-q", "main"]);
+
+            chain.finish(&card_id, verdict("done", "pass", "Renamed.")).await;
+
+            assert_eq!(chain.repo.git(&["rev-parse", SPEC_BRANCH]), tip);
+            assert_eq!(chain.repo.git(&["rev-parse", "main"]), chain.base);
+            let card = chain.task(&card_id).await;
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            let error = card.error.unwrap();
+            assert!(error.starts_with("The checkout is on ") && error.contains(SPEC_BRANCH), "{error}");
+        }
+
+        // ---------------------------------------------- standard tasks
+
+        #[tokio::test]
+        async fn a_standard_task_still_takes_the_standard_path() {
+            let chain = Chain::new(1).await;
+            chain
+                .db
+                .call(|conn| {
+                    conn.execute(
+                        "INSERT INTO tasks (id, title, description, repo_url, repository_id, status)
+                         VALUES ('task-std', 't', 'd', 'u', 'repo-1', 'coding')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            let (events, changes) = chain
+                .finish("task-std", Err(AppError::Internal(anyhow::anyhow!("boom"))))
+                .await;
+
+            let task = chain.task("task-std").await;
+            assert_eq!(task.status, TaskStatus::Failed);
+            assert_eq!(task.error.as_deref(), Some("Internal error: boom"));
+            assert_eq!(
+                events_of(&events, SSEEventType::Error),
+                vec![&json!({ "message": "Internal error: boom" })]
+            );
+            assert_eq!(events_of(&events, SSEEventType::Status), vec![&json!({ "status": "failed" })]);
+            assert!(changes.is_empty(), "no spec to tell: {changes:?}");
+            assert_eq!(chain.head(), chain.base);
+        }
     }
 }
