@@ -12,7 +12,7 @@ function mockSpecs(specs: ReturnType<typeof createMockSpec>[]) {
 }
 
 describe('SpecListPanel', () => {
-  // ScrollArea de Radix usa ResizeObserver, ausente en jsdom
+  // Radix ScrollArea uses ResizeObserver, which jsdom lacks
   beforeAll(() => installRadixSelectPolyfills())
 
   beforeEach(() => {

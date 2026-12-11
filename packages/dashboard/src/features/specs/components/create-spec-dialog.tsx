@@ -96,11 +96,11 @@ export function CreateSpecDialog() {
 
   const handleFilesPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files ?? [])
-    e.target.value = '' // permite volver a elegir el mismo archivo
+    e.target.value = '' // lets the user pick the same file again
     const { accepted, rejected } = checkAttachmentFiles(picked)
     for (const { message } of rejected) toast.error(message)
     if (accepted.length === 0) return
-    // Elegir otra vez un archivo con el mismo nombre reemplaza al anterior
+    // Picking a file with the same name again replaces the earlier one
     setFiles((prev) => [...prev.filter((f) => !accepted.some((a) => a.name === f.name)), ...accepted])
   }
 

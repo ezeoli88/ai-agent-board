@@ -16,7 +16,7 @@ interface SentStageProps {
  */
 export function SentStage({ spec }: SentStageProps) {
   const openTaskDrawer = useTaskUIStore((state) => state.openDrawer)
-  // final_spec es la edición del usuario; si no hay, el borrador del agente
+  // final_spec is the user's edit; without one, the agent's draft
   const specDocument = spec.final_spec ?? spec.draft_spec
   const taskId = spec.task_id
 

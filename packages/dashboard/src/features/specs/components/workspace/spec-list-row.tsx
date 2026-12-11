@@ -28,7 +28,7 @@ interface SpecListRowProps {
 
 export function SpecListRow({ spec, selected, onSelect }: SpecListRowProps) {
   const hint = getListHint(spec)
-  // La barra cubre solo refine/generate/validate; "send" no es un tramo de trabajo
+  // The bar covers only refine/generate/validate; "send" is not a stretch of work
   const segments = getSteps(spec).slice(0, 3)
   const title = spec.title?.trim() || truncateText(spec.user_input, 80) || 'Untitled Spec'
 

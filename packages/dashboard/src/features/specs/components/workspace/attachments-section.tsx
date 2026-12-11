@@ -25,7 +25,7 @@ export function AttachmentsSection({ specId, disabled = false }: AttachmentsSect
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files ?? [])
-    e.target.value = '' // permite volver a elegir el mismo archivo
+    e.target.value = '' // lets the user pick the same file again
     const { accepted, rejected } = checkAttachmentFiles(picked)
     for (const { message } of rejected) toast.error(message)
     if (accepted.length === 0) return

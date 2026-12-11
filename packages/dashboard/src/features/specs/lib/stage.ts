@@ -75,7 +75,7 @@ export function getListHint(spec: Spec): { text: string; tone: HintTone } {
     if (isBriefReady(spec)) return { text: 'Brief ready to confirm', tone: 'warning' }
     return { text: 'Asking you something', tone: 'warning' }
   }
-  // Fase 1: generate/validate aún no tienen UI propia
+  // Phase 1: generate/validate have no UI of their own yet
   return { text: 'Coming in the next phase', tone: 'muted' }
 }
 

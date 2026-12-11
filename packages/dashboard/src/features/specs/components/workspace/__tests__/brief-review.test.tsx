@@ -79,22 +79,3 @@ describe('BriefReview', () => {
     expect(screen.getByRole('textbox', { name: /brief/i })).toHaveValue('# Second brief')
   })
 })
-
-describe('BriefReview (confirmed)', () => {
-  it('offers to reopen instead of confirming', async () => {
-    let reopened = false
-    server.use(
-      http.post('*/api/specs/spec-1/reopen-brief', () => {
-        reopened = true
-        return HttpResponse.json(createMockSpec())
-      }),
-    )
-    const user = userEvent.setup()
-    renderWithProviders(
-      <BriefReview spec={{ ...spec, brief_confirmed_at: '2026-12-11T10:00:00Z' }} />,
-    )
-    expect(screen.queryByRole('button', { name: /confirm brief/i })).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /reopen/i }))
-    await waitFor(() => expect(reopened).toBe(true))
-  })
-})

@@ -27,14 +27,6 @@ export function useCancelSpec() {
   })
 }
 
-export function useApproveSpec() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: (id: string) => specsApi.approve(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: specKeys.all }),
-  })
-}
-
 function invalidateSpec(queryClient: ReturnType<typeof useQueryClient>, id: string) {
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: specKeys.detail(id) }),

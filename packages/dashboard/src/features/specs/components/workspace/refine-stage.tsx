@@ -23,8 +23,8 @@ interface RefineStageProps {
 /** Panel of the `refine` stage: conversation, brief checklist, attachments and confirmation. */
 export function RefineStage({ spec }: RefineStageProps) {
   const refine = useRefineSpec()
-  // El stream avisa de status/complete/error e invalida el detalle y las listas,
-  // así la nueva pregunta o el brief aparecen sin recargar.
+  // The stream reports status/complete/error and invalidates the detail and
+  // the lists, so the new question or brief shows up without a reload.
   const { logs } = useSpecSSE({ specId: spec.id, status: spec.status })
 
   const notStarted = isNotStarted(spec)

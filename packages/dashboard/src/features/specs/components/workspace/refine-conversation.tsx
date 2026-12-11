@@ -41,7 +41,7 @@ export function RefineConversation({ spec }: RefineConversationProps) {
       {
         onSuccess: () => {
           setAnswer('')
-          // El servidor ya guardó la respuesta y arrancó el turno siguiente
+          // The server already stored the answer and started the next turn
           queryClient.invalidateQueries({ queryKey: specKeys.detail(spec.id) })
           queryClient.invalidateQueries({ queryKey: specKeys.lists() })
         },

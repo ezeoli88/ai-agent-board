@@ -50,7 +50,7 @@ export function SpecPanel({ specId }: SpecPanelProps) {
 function LoadedPanel({ spec }: { spec: Spec }) {
   const navigate = useNavigate()
   const updateSpec = useUpdateSpec()
-  // Mientras corre un agente el título queda fijo; Stop agent reemplaza a Delete
+  // While an agent runs the title is locked and Stop agent replaces Delete
   const isGenerating = spec.status === 'generating'
 
   const handleSaveTitle = async (title: string) => {

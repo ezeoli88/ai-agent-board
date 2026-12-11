@@ -16,7 +16,7 @@ interface StagePlaceholderProps {
  */
 export function StagePlaceholder({ spec }: StagePlaceholderProps) {
   const reopen = useReopenBrief()
-  // El servidor rechaza reabrir mientras corre un agente
+  // The server refuses to reopen while an agent runs
   const isBusy = reopen.isPending || spec.status === 'generating'
 
   return (

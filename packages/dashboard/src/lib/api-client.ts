@@ -107,7 +107,7 @@ async function request<T>(
   const url = buildUrl(endpoint, params);
 
   const authToken = getAuthToken();
-  // FormData: el browser fija el Content-Type multipart con su boundary
+  // FormData: the browser sets the multipart Content-Type with its boundary
   const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
   const headers: HeadersInit = {
     ...(isFormData ? {} : { "Content-Type": "application/json" }),
@@ -350,9 +350,6 @@ export const specsApi = {
 
   cancel: (id: string) =>
     apiClient.post<{ status: string }>(`/specs/${id}/cancel`),
-
-  approve: (id: string) =>
-    apiClient.post<{ task: unknown }>(`/specs/${id}/approve`),
 
   listAttachments: (id: string) =>
     apiClient.get<SpecAttachment[]>(`/specs/${id}/attachments`),
