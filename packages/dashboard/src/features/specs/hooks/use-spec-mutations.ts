@@ -26,6 +26,11 @@ export function useDeleteSpec() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (id: string) => specsApi.delete(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: specKeys.all }),
+    // Drop the deleted spec's detail instead of invalidating it: a refetch
+    // would only return 404.
+    onSuccess: (_data, id) => {
+      queryClient.removeQueries({ queryKey: specKeys.detail(id) })
+      return queryClient.invalidateQueries({ queryKey: specKeys.lists() })
+    },
   })
 }

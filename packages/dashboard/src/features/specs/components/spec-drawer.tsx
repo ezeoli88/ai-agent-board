@@ -22,6 +22,7 @@ import { useSpecUIStore } from '../stores/spec-ui-store'
 import { SpecStatusBadge } from './spec-status-badge'
 import { SpecChat } from './spec-chat'
 import { CancelSpecButton } from './cancel-spec-button'
+import { DeleteSpecButton } from './delete-spec-button'
 
 /**
  * SpecDrawer - A right-side Sheet that shows a quick preview of a spec.
@@ -119,7 +120,19 @@ export function SpecDrawer() {
                 {/* Gated on the server status, not on the SSE `isAgentRunning`
                     flag: a stuck run whose SSE stream never connects must
                     still be stoppable. */}
-                {spec.status === 'generating' && <CancelSpecButton specId={spec.id} />}
+                {spec.status === 'generating' ? (
+                  <CancelSpecButton specId={spec.id} />
+                ) : (
+                  // A spec a task was created from can't be deleted: the
+                  // task's spec_id references it.
+                  !spec.task_id && (
+                    <DeleteSpecButton
+                      specId={spec.id}
+                      onDeleted={closeDrawer}
+                      className="text-muted-foreground hover:text-destructive"
+                    />
+                  )
+                )}
               </div>
               <VisuallyHidden.Root>
                 <SheetTitle>{spec.title}</SheetTitle>
