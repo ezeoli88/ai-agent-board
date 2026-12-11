@@ -236,6 +236,63 @@ pub fn parse_validate_result(output: &str) -> Result<ValidateResult, String> {
     })
 }
 
+/// How a task run ended, as the agent reports it.
+#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictResult {
+    Done,
+    Blocked,
+}
+
+/// What the agent says about the tests it ran.
+#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum VerdictTests {
+    #[serde(rename = "pass")]
+    Pass,
+    #[serde(rename = "fail")]
+    Fail,
+    #[serde(rename = "n/a")]
+    NotApplicable,
+}
+
+/// The `TASK_RESULT` block an implement, verification or changes run ends with.
+#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TaskVerdict {
+    pub result: VerdictResult,
+    pub tests: VerdictTests,
+    pub notes: String,
+}
+
+#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
+impl TaskVerdict {
+    /// The run succeeded: the agent finished and the tests pass or do not apply.
+    pub fn is_success(&self) -> bool {
+        self.result == VerdictResult::Done && self.tests != VerdictTests::Fail
+    }
+}
+
+/// Parses the `TASK_RESULT` block a task run ends with (last block wins).
+/// Errors are shown to the user as the reason the run failed.
+#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
+pub fn parse_task_verdict(output: &str) -> Result<TaskVerdict, String> {
+    let block = extract_block(output, "TASK_RESULT").ok_or("missing TASK_RESULT block")?;
+    serde_json::from_str(strip_code_fence(block))
+        .map_err(|e| format!("invalid TASK_RESULT JSON: {e}"))
+}
+
+/// Why a verdict that is not a success failed the run.
+#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
+pub fn verdict_failure_message(v: &TaskVerdict) -> String {
+    if v.result == VerdictResult::Blocked {
+        format!("The agent did not finish the task: {}", v.notes)
+    } else {
+        format!("The agent reported failing tests: {}", v.notes)
+    }
+}
+
 /// Models often wrap JSON in a Markdown code fence even when told not to;
 /// accept ```` ```json … ``` ```` around the block's JSON.
 fn strip_code_fence(block: &str) -> &str {
@@ -635,5 +692,55 @@ mod tests {
             parse_validate_result(&val(&format!("{{\"coverage\":50,\"gap_count\":1,\"gaps\":[{blank}]}}"))).unwrap_err(),
             "V001 has no description"
         );
+    }
+
+    fn verdict_block(json: &str) -> String {
+        format!("Ran the tests.\n---TASK_RESULT_START---\n{json}\n---TASK_RESULT_END---")
+    }
+
+    #[test]
+    fn parses_a_done_verdict_with_passing_tests() {
+        let v = parse_task_verdict(&verdict_block(r#"{"result":"done","tests":"pass","notes":"Added the email; also touched mail.ts."}"#)).unwrap();
+        assert_eq!(v.result, VerdictResult::Done);
+        assert_eq!(v.tests, VerdictTests::Pass);
+        assert_eq!(v.notes, "Added the email; also touched mail.ts.");
+        assert!(v.is_success());
+    }
+
+    #[test]
+    fn verdict_accepts_a_code_fence_and_the_last_block_wins() {
+        let fenced = verdict_block("```json\n{\"result\":\"done\",\"tests\":\"n/a\",\"notes\":\"ok\"}\n```");
+        let v = parse_task_verdict(&fenced).unwrap();
+        assert_eq!(v.tests, VerdictTests::NotApplicable);
+        assert!(v.is_success());
+
+        let two = format!(
+            "{}\n{}",
+            verdict_block(r#"{"result":"blocked","tests":"fail","notes":"first"}"#),
+            verdict_block(r#"{"result":"done","tests":"pass","notes":"second"}"#)
+        );
+        assert_eq!(parse_task_verdict(&two).unwrap().notes, "second");
+    }
+
+    #[test]
+    fn blocked_or_failing_verdicts_are_not_a_success() {
+        let blocked = parse_task_verdict(&verdict_block(r#"{"result":"blocked","tests":"n/a","notes":"No database."}"#)).unwrap();
+        assert!(!blocked.is_success());
+        assert_eq!(verdict_failure_message(&blocked), "The agent did not finish the task: No database.");
+
+        let failing = parse_task_verdict(&verdict_block(r#"{"result":"done","tests":"fail","notes":"2 tests fail."}"#)).unwrap();
+        assert!(!failing.is_success());
+        assert_eq!(verdict_failure_message(&failing), "The agent reported failing tests: 2 tests fail.");
+    }
+
+    #[test]
+    fn verdict_errors_name_what_is_wrong() {
+        assert!(parse_task_verdict("all done").unwrap_err().contains("missing TASK_RESULT block"));
+        let unknown = parse_task_verdict(&verdict_block(r#"{"result":"finished","tests":"pass","notes":"x"}"#)).unwrap_err();
+        assert!(unknown.contains("invalid TASK_RESULT JSON") && unknown.contains("finished"), "{unknown}");
+        let no_notes = parse_task_verdict(&verdict_block(r#"{"result":"done","tests":"pass"}"#)).unwrap_err();
+        assert!(no_notes.contains("notes"), "{no_notes}");
+        let bad_tests = parse_task_verdict(&verdict_block(r#"{"result":"done","tests":"maybe","notes":"x"}"#)).unwrap_err();
+        assert!(bad_tests.contains("maybe"), "{bad_tests}");
     }
 }
