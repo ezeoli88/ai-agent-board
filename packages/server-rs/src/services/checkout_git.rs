@@ -1,0 +1,1217 @@
+//! Git commands the server runs in a user's own checkout (the implement chain).
+//!
+//! This module is the only place the server runs git against a checkout, and it
+//! is deliberately a short allow-list:
+//!
+//! - `status --porcelain=v1 -z --untracked-files=all`
+//! - `symbolic-ref --short -q HEAD`
+//! - `rev-parse`
+//! - `show-ref --verify --quiet`
+//! - `switch -c <branch> <sha>`
+//! - `add -A` (only when committing a task run)
+//! - `commit` with the Agent Board identity passed per command
+//! - `diff`, `show`
+//! - `remote get-url origin`
+//! - `push origin refs/heads/<branch>:refs/heads/<branch>`
+//!
+//! Nothing here may discard, revert, stash, merge, rebase or delete anything in
+//! a checkout, or change its configuration or remotes. Every command goes
+//! through [`git_command`]. In test builds that function panics unless the
+//! repository is a throwaway repo under `std::env::temp_dir()`.
+
+// Most helpers are only called by the implement chain, which later tasks wire in.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::path::Path;
+use std::process::Stdio;
+
+use serde_json::{json, Value};
+
+use crate::error::AppError;
+
+/// The checkout is on another branch, or on a detached HEAD.
+pub(crate) const WRONG_BRANCH: &str = "WRONG_BRANCH";
+/// The branch tip is not the commit agent-board expects.
+pub(crate) const HEAD_MOVED: &str = "HEAD_MOVED";
+/// The checkout has uncommitted changes.
+pub(crate) const DIRTY_TREE: &str = "DIRTY_TREE";
+
+/// Commit identity, passed with `-c` on each commit (never written to config).
+const IDENTITY_NAME: &str = "user.name=Agent Board";
+const IDENTITY_EMAIL: &str = "user.email=agent@agent-board.local";
+
+/// Same per-file content limit as `agent_service::get_changed_file_list`.
+const MAX_CONTENT_SIZE: usize = 500_000;
+
+/// Environment variables that would point git at another repository, index or
+/// commit identity than the ones this module means. They are removed from every
+/// command so `repo` alone decides where git runs.
+const SCRUBBED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+];
+
+// ---------------------------------------------------------------------------
+// The single git runner
+// ---------------------------------------------------------------------------
+
+/// Builds the git command for `args` in `repo`. Every git process this module
+/// (and its test helpers) starts is built here.
+///
+/// In test builds it first asserts that `repo` is a throwaway repo under
+/// `std::env::temp_dir()`, so a wrong path panics before any git process starts.
+fn git_command(repo: &Path, args: &[&str]) -> std::process::Command {
+    #[cfg(test)]
+    assert_test_repo_path(repo, args);
+
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(repo)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Read-only commands (status) must not take the index lock the user's
+        // own git commands need.
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    for var in SCRUBBED_ENV {
+        cmd.env_remove(var);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd
+}
+
+/// Test builds only: panics unless `repo` resolves to a directory strictly
+/// under the resolved `std::env::temp_dir()`. Apart from `init`, it must also
+/// be a repository root, so git cannot walk up into a parent repository.
+#[cfg(test)]
+fn assert_test_repo_path(repo: &Path, args: &[&str]) {
+    let temp = std::fs::canonicalize(std::env::temp_dir())
+        .expect("checkout_git test guard: cannot resolve std::env::temp_dir()");
+    let resolved = std::fs::canonicalize(repo).unwrap_or_else(|e| {
+        panic!(
+            "checkout_git test guard: refusing to run git in {} ({e}); tests may only use repos under {}",
+            repo.display(),
+            temp.display()
+        )
+    });
+    assert!(
+        resolved != temp && resolved.starts_with(&temp),
+        "checkout_git test guard: refusing to run git in {} (outside {})",
+        resolved.display(),
+        temp.display()
+    );
+    if args.first() != Some(&"init") {
+        assert!(
+            resolved.join(".git").exists(),
+            "checkout_git test guard: refusing to run git in {}: not the root of a test repository",
+            resolved.display()
+        );
+    }
+}
+
+/// Raw result of one git command. `stdout` is kept untrimmed: porcelain
+/// output starts with significant spaces, and file contents must stay exact.
+struct GitOutput {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+impl GitOutput {
+    fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// Stdout as one trimmed line (shas, branch names, urls).
+    fn line(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).trim().to_string()
+    }
+
+    /// Stderr, else stdout, else the exit code.
+    fn reason(&self) -> String {
+        if !self.stderr.is_empty() {
+            return self.stderr.clone();
+        }
+        let stdout = self.line();
+        if !stdout.is_empty() {
+            return stdout;
+        }
+        match self.code {
+            Some(code) => format!("git exited with code {code}"),
+            None => "git was terminated".to_string(),
+        }
+    }
+
+    fn failure(&self, what: &str) -> AppError {
+        AppError::Internal(anyhow::anyhow!("{what}: {}", self.reason()))
+    }
+}
+
+async fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput, AppError> {
+    let output = tokio::process::Command::from(git_command(repo, args))
+        .output()
+        .await
+        .map_err(|e| {
+            AppError::Internal(anyhow::anyhow!(
+                "Failed to run git {}: {e}",
+                args.first().copied().unwrap_or_default()
+            ))
+        })?;
+    Ok(GitOutput {
+        code: output.status.code(),
+        stdout: output.stdout,
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
+}
+
+/// Runs git and turns a non-zero exit into `Internal("<what>: <reason>")`.
+async fn run_git_ok(repo: &Path, args: &[&str], what: &str) -> Result<GitOutput, AppError> {
+    let output = run_git(repo, args).await?;
+    if output.ok() {
+        Ok(output)
+    } else {
+        Err(output.failure(what))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public helpers
+// ---------------------------------------------------------------------------
+
+/// Tracked and untracked paths with uncommitted changes. A rename is listed
+/// as its new path.
+pub(crate) async fn dirty_files(repo: &Path) -> Result<Vec<String>, AppError> {
+    let output = run_git_ok(
+        repo,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        "Could not read the checkout status",
+    )
+    .await?;
+    parse_status_z(&output.stdout)
+}
+
+/// The current branch, or `None` on a detached HEAD.
+pub(crate) async fn current_branch(repo: &Path) -> Result<Option<String>, AppError> {
+    let output = run_git(repo, &["symbolic-ref", "--short", "-q", "HEAD"]).await?;
+    match output.code {
+        Some(0) => Ok(Some(output.line())),
+        Some(1) => Ok(None),
+        _ => Err(output.failure("Could not read the current branch")),
+    }
+}
+
+/// The full sha of `HEAD`.
+pub(crate) async fn head_sha(repo: &Path) -> Result<String, AppError> {
+    let output = run_git_ok(
+        repo,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        "Could not read HEAD",
+    )
+    .await?;
+    Ok(output.line())
+}
+
+/// The sha of `refs/heads/<branch>`, else of `refs/remotes/origin/<branch>`.
+pub(crate) async fn resolve_base(repo: &Path, branch: &str) -> Result<String, AppError> {
+    for full_ref in [
+        format!("refs/heads/{branch}"),
+        format!("refs/remotes/origin/{branch}"),
+    ] {
+        if ref_exists(repo, &full_ref).await? {
+            let output = run_git_ok(
+                repo,
+                &["rev-parse", "--verify", &format!("{full_ref}^{{commit}}")],
+                "Could not resolve the base branch",
+            )
+            .await?;
+            return Ok(output.line());
+        }
+    }
+    Err(AppError::Validation(format!(
+        "Base branch {branch} not found locally or as origin/{branch}."
+    )))
+}
+
+/// Whether `refs/heads/<name>` exists.
+pub(crate) async fn branch_exists(repo: &Path, name: &str) -> Result<bool, AppError> {
+    ref_exists(repo, &format!("refs/heads/{name}")).await
+}
+
+/// Whether the exact ref `full_ref` exists (no revision syntax is applied).
+async fn ref_exists(repo: &Path, full_ref: &str) -> Result<bool, AppError> {
+    let output = run_git(repo, &["show-ref", "--verify", "--quiet", full_ref]).await?;
+    match output.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(output.failure("Could not read refs")),
+    }
+}
+
+/// Creates `name` at `base_sha` and switches the checkout to it.
+pub(crate) async fn create_branch(repo: &Path, name: &str, base_sha: &str) -> Result<(), AppError> {
+    reject_option_like("branch name", name)?;
+    reject_option_like("base commit", base_sha)?;
+    run_git_ok(
+        repo,
+        &["switch", "-c", name, base_sha],
+        &format!("Could not create branch {name}"),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Stages everything and commits it as Agent Board (empty commits allowed).
+/// Returns the new commit's sha.
+pub(crate) async fn commit_all(repo: &Path, message: &str) -> Result<String, AppError> {
+    run_git_ok(repo, &["add", "-A"], "Commit failed").await?;
+    run_git_ok(
+        repo,
+        &[
+            "-c",
+            IDENTITY_NAME,
+            "-c",
+            IDENTITY_EMAIL,
+            "commit",
+            "--allow-empty",
+            "-m",
+            message,
+        ],
+        "Commit failed",
+    )
+    .await?;
+    head_sha(repo).await
+}
+
+/// Paths changed between two commits (a rename lists both paths).
+pub(crate) async fn changed_files(
+    repo: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<String>, AppError> {
+    reject_option_like("commit", from)?;
+    reject_option_like("commit", to)?;
+    let output = run_git_ok(
+        repo,
+        &["diff", "--name-only", "-z", "--no-renames", from, to, "--"],
+        "Could not list changed files",
+    )
+    .await?;
+    Ok(split_z(&output.stdout))
+}
+
+/// The `{files, diff}` JSON that `agent_service::extract_changes_data` stores,
+/// computed only between two commits, never from the working tree.
+///
+/// That function's per-file builder reads the working tree, so the fields are
+/// mirrored here: `path`, `status` (`added` | `deleted` | `modified`),
+/// `additions`, `deletions`, `oldContent`, `newContent`. A content field is
+/// left out when the blob is over 500 KB or is not UTF-8.
+pub(crate) async fn changes_data(repo: &Path, from: &str, to: &str) -> Result<String, AppError> {
+    reject_option_like("commit", from)?;
+    reject_option_like("commit", to)?;
+
+    let name_status = run_git_ok(
+        repo,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            from,
+            to,
+            "--",
+        ],
+        "Could not list changed files",
+    )
+    .await?;
+    let numstat = run_git_ok(
+        repo,
+        &["diff", "--numstat", "-z", "--no-renames", from, to, "--"],
+        "Could not count changed lines",
+    )
+    .await?;
+    let diff = run_git_ok(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--no-renames",
+            from,
+            to,
+            "--",
+        ],
+        "Could not read the diff",
+    )
+    .await?;
+
+    let counts = parse_numstat_z(&numstat.stdout);
+    let mut files = Vec::new();
+    for (status, path) in parse_name_status_z(&name_status.stdout)? {
+        let (additions, deletions) = counts.get(&path).copied().unwrap_or((0, 0));
+        files.push(file_json(repo, from, to, status, &path, additions, deletions).await);
+    }
+
+    let diff = String::from_utf8_lossy(&diff.stdout).into_owned();
+    serde_json::to_string(&json!({ "files": files, "diff": diff }))
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to serialize changes data: {e}")))
+}
+
+/// One `files` entry, with the same fields as `get_changed_file_list`.
+async fn file_json(
+    repo: &Path,
+    from: &str,
+    to: &str,
+    status: &str,
+    path: &str,
+    additions: i64,
+    deletions: i64,
+) -> Value {
+    let mut file = json!({
+        "path": path,
+        "status": status,
+        "additions": additions,
+        "deletions": deletions,
+    });
+    match status {
+        "added" => {
+            file["oldContent"] = json!("");
+            if let Some(content) = blob_text(repo, to, path).await {
+                if additions == 0 {
+                    file["additions"] = json!(content.lines().count() as i64);
+                }
+                file["newContent"] = json!(content);
+            }
+        }
+        "deleted" => {
+            if let Some(content) = blob_text(repo, from, path).await {
+                file["oldContent"] = json!(content);
+            }
+            file["newContent"] = json!("");
+        }
+        _ => {
+            if let Some(content) = blob_text(repo, from, path).await {
+                file["oldContent"] = json!(content);
+            }
+            if let Some(content) = blob_text(repo, to, path).await {
+                file["newContent"] = json!(content);
+            }
+        }
+    }
+    file
+}
+
+/// The exact content of `path` at commit `rev`, if it is UTF-8 and within the
+/// size limit.
+async fn blob_text(repo: &Path, rev: &str, path: &str) -> Option<String> {
+    let output = run_git(repo, &["show", &format!("{rev}:{path}")])
+        .await
+        .ok()?;
+    if !output.ok() || output.stdout.len() > MAX_CONTENT_SIZE {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// The url of the `origin` remote, or `None` when there is no `origin`.
+pub(crate) async fn origin_url(repo: &Path) -> Result<Option<String>, AppError> {
+    let output = run_git(repo, &["remote", "get-url", "origin"]).await?;
+    match output.code {
+        Some(0) => {
+            let url = output.line();
+            Ok((!url.is_empty()).then_some(url))
+        }
+        // git exits with 2 when the remote does not exist.
+        Some(2) => Ok(None),
+        _ => Err(output.failure("Could not read the origin remote")),
+    }
+}
+
+/// Pushes `refs/heads/<name>` to the same ref on `origin` (never forced).
+/// Git never prompts for credentials (`GIT_TERMINAL_PROMPT=0`).
+pub(crate) async fn push_branch(repo: &Path, name: &str) -> Result<(), AppError> {
+    let refspec = format!("refs/heads/{name}:refs/heads/{name}");
+    run_git_ok(repo, &["push", "origin", &refspec], "Push failed").await?;
+    Ok(())
+}
+
+/// Checks that the checkout is on `branch`, at `expected_head` when given, and
+/// has no uncommitted changes. Returns the first failure as a precondition.
+pub(crate) async fn ensure_clean_on_branch(
+    repo: &Path,
+    branch: &str,
+    expected_head: Option<&str>,
+) -> Result<(), AppError> {
+    ensure_on_branch(repo, branch, expected_head).await?;
+    let files = dirty_files(repo).await?;
+    if !files.is_empty() {
+        return Err(AppError::Precondition {
+            code: DIRTY_TREE,
+            message: "The checkout has uncommitted changes. Commit or stash them first."
+                .to_string(),
+            files,
+        });
+    }
+    Ok(())
+}
+
+/// [`ensure_clean_on_branch`] without the clean-tree check (Retry that keeps
+/// the previous run's changes).
+pub(crate) async fn ensure_on_branch(
+    repo: &Path,
+    branch: &str,
+    expected_head: Option<&str>,
+) -> Result<(), AppError> {
+    let current = current_branch(repo).await?;
+    if current.as_deref() != Some(branch) {
+        let found = current.as_deref().unwrap_or("detached HEAD");
+        return Err(AppError::Precondition {
+            code: WRONG_BRANCH,
+            message: format!("The checkout is on `{found}`. Switch to `{branch}` first."),
+            files: vec![],
+        });
+    }
+    if let Some(expected) = expected_head {
+        let head = head_sha(repo).await?;
+        if head != expected {
+            return Err(AppError::Precondition {
+                code: HEAD_MOVED,
+                message: format!(
+                    "The spec branch moved outside agent-board (expected {}, found {}). Nothing was committed.",
+                    short_sha(expected),
+                    short_sha(&head)
+                ),
+                files: vec![],
+            });
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Parsing and argument helpers
+// ---------------------------------------------------------------------------
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+/// Refuses a value git would read as an option where a branch or commit is
+/// expected.
+fn reject_option_like(what: &str, value: &str) -> Result<(), AppError> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(AppError::Validation(format!("Invalid {what}: {value:?}")));
+    }
+    Ok(())
+}
+
+/// The NUL-separated fields of `-z` output (the trailing empty field dropped).
+fn split_z(raw: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(raw)
+        .split('\0')
+        .filter(|field| !field.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parses `status --porcelain=v1 -z` output entry by entry. Each entry is
+/// `XY <path>`; a rename or copy is followed by one more entry holding the
+/// original path, which is skipped.
+fn parse_status_z(raw: &[u8]) -> Result<Vec<String>, AppError> {
+    let text = String::from_utf8_lossy(raw);
+    let mut entries = text.split('\0').filter(|entry| !entry.is_empty());
+    let mut files = Vec::new();
+    while let Some(entry) = entries.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || !bytes[0].is_ascii() || !bytes[1].is_ascii() || bytes[2] != b' ' {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "Unexpected git status entry: {entry:?}"
+            )));
+        }
+        files.push(entry[3..].to_string());
+        if matches!(bytes[0], b'R' | b'C') || matches!(bytes[1], b'R' | b'C') {
+            entries.next();
+        }
+    }
+    Ok(files)
+}
+
+/// Parses `diff --name-status -z --no-renames` output into
+/// `(added | deleted | modified, path)` pairs.
+fn parse_name_status_z(raw: &[u8]) -> Result<Vec<(&'static str, String)>, AppError> {
+    let text = String::from_utf8_lossy(raw);
+    let mut fields = text.split('\0').filter(|field| !field.is_empty());
+    let mut entries = Vec::new();
+    while let Some(status) = fields.next() {
+        let mut path = fields.next();
+        // Renames and copies carry two paths; keep the new one.
+        if status.starts_with('R') || status.starts_with('C') {
+            path = fields.next();
+        }
+        let Some(path) = path else {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "Unexpected git diff entry: {status:?}"
+            )));
+        };
+        let status = match status {
+            "A" => "added",
+            "D" => "deleted",
+            _ => "modified",
+        };
+        entries.push((status, path.to_string()));
+    }
+    Ok(entries)
+}
+
+/// Parses `diff --numstat -z --no-renames` output into line counts per path.
+/// Binary files (`-`) count as 0, like `get_changed_file_list`.
+fn parse_numstat_z(raw: &[u8]) -> std::collections::HashMap<String, (i64, i64)> {
+    let text = String::from_utf8_lossy(raw);
+    let mut fields = text.split('\0').filter(|field| !field.is_empty());
+    let mut counts = std::collections::HashMap::new();
+    while let Some(entry) = fields.next() {
+        let mut parts = entry.splitn(3, '\t');
+        let additions = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let deletions = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let path = match parts.next() {
+            Some(path) if !path.is_empty() => Some(path),
+            // A rename's entry ends after the counts; old and new paths follow.
+            _ => fields.next().and_then(|_old| fields.next()),
+        };
+        if let Some(path) = path {
+            counts.insert(path.to_string(), (additions, deletions));
+        }
+    }
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// Test support
+// ---------------------------------------------------------------------------
+
+/// Throwaway repositories for tests, reused by other modules' tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    use super::git_command;
+
+    /// Identity of commits the tests make themselves (not Agent Board's).
+    const TEST_NAME: &str = "user.name=Test User";
+    const TEST_EMAIL: &str = "user.email=test@example.com";
+
+    /// A git repository in a fresh `agent-board-git-test-<uuid>` directory
+    /// under `std::env::temp_dir()`, removed on drop. Every git command it runs
+    /// goes through the same guarded runner as production code.
+    pub(crate) struct TestRepo {
+        path: PathBuf,
+    }
+
+    impl TestRepo {
+        /// A repository on `main` with one commit (`README.md`). It sets
+        /// `core.autocrlf=false` and `commit.gpgsign=false` in this repo only.
+        pub(crate) fn new() -> Self {
+            let repo = Self::uninitialized();
+            repo.git(&["init", "-q", "-b", "main"]);
+            repo.set_local_test_config();
+            repo.write("README.md", "# Test repo\n");
+            repo.commit("Initial commit");
+            repo
+        }
+
+        /// An empty bare repository, to use as an `origin` by path.
+        pub(crate) fn new_bare() -> Self {
+            let repo = Self::uninitialized();
+            repo.git(&["init", "-q", "--bare", "-b", "main"]);
+            repo
+        }
+
+        /// A fresh empty directory, not yet a repository.
+        pub(super) fn uninitialized() -> Self {
+            let temp = std::env::temp_dir();
+            let path = temp.join(format!("agent-board-git-test-{}", uuid::Uuid::new_v4()));
+            assert!(
+                path.starts_with(&temp),
+                "TestRepo path {} is not under {}",
+                path.display(),
+                temp.display()
+            );
+            std::fs::create_dir_all(&path).expect("create test repo dir");
+            Self { path }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// Writes `text` to `rel` (relative to the repo root), creating parent
+        /// directories.
+        pub(crate) fn write(&self, rel: &str, text: &str) {
+            let full = self.path.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            std::fs::write(&full, text).expect("write test file");
+        }
+
+        /// Runs git in this repo and returns its trimmed stdout. Panics on
+        /// failure.
+        pub(crate) fn git(&self, args: &[&str]) -> String {
+            let output = git_command(&self.path, args)
+                .output()
+                .expect("failed to start git");
+            assert!(
+                output.status.success(),
+                "git {} failed in {}: {}",
+                args.join(" "),
+                self.path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        /// Stages everything and commits it as the test user. Returns the sha.
+        pub(crate) fn commit(&self, message: &str) -> String {
+            self.git(&["add", "-A"]);
+            self.git(&[
+                "-c",
+                TEST_NAME,
+                "-c",
+                TEST_EMAIL,
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                message,
+            ]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+
+        /// Appends the settings to this temp repo's own config file, so no git
+        /// config command is needed and nothing outside the repo changes.
+        fn set_local_test_config(&self) {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(self.path.join(".git/config"))
+                .expect("open test repo config");
+            file.write_all(b"[core]\n\tautocrlf = false\n[commit]\n\tgpgsign = false\n")
+                .expect("write test repo config");
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            if self.path.starts_with(std::env::temp_dir()) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::TestRepo;
+    use super::*;
+
+    fn precondition(error: AppError) -> (&'static str, String, Vec<String>) {
+        match error {
+            AppError::Precondition {
+                code,
+                message,
+                files,
+            } => (code, message, files),
+            other => panic!("expected a precondition error, got {other:?}"),
+        }
+    }
+
+    fn filesystem_root() -> std::path::PathBuf {
+        std::env::temp_dir()
+            .ancestors()
+            .last()
+            .expect("temp_dir has a root")
+            .to_path_buf()
+    }
+
+    // --- guard -------------------------------------------------------------
+
+    #[tokio::test]
+    #[should_panic(expected = "checkout_git test guard")]
+    async fn guard_refuses_a_missing_path_outside_temp_dir() {
+        let missing =
+            filesystem_root().join(format!("agent-board-guard-probe-{}", uuid::Uuid::new_v4()));
+        assert!(!missing.exists());
+        let _ = head_sha(&missing).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "checkout_git test guard")]
+    async fn guard_refuses_an_existing_directory_outside_temp_dir() {
+        let _ = head_sha(&filesystem_root()).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "checkout_git test guard")]
+    async fn guard_refuses_temp_dir_itself() {
+        let _ = head_sha(&std::env::temp_dir()).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "checkout_git test guard")]
+    async fn guard_refuses_a_temp_directory_that_is_not_a_repository() {
+        let dir = TestRepo::uninitialized();
+        let _ = head_sha(dir.path()).await;
+    }
+
+    // --- TestRepo ----------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_repo_has_one_commit_on_main_and_is_removed_on_drop() {
+        let repo = TestRepo::new();
+        let path = repo.path().to_path_buf();
+        assert!(path.starts_with(std::env::temp_dir()));
+        assert!(path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("agent-board-git-test-")));
+        assert_eq!(
+            current_branch(&path).await.unwrap().as_deref(),
+            Some("main")
+        );
+        assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), "1");
+
+        drop(repo);
+        assert!(!path.exists(), "TestRepo dir should be removed on drop");
+    }
+
+    // --- dirty_files -------------------------------------------------------
+
+    #[test]
+    fn parse_status_reads_entries_not_offsets() {
+        let raw = b" M a.txt\0R  renamed.txt\0b.txt\0?? sub/new file.txt\0";
+        assert_eq!(
+            parse_status_z(raw).unwrap(),
+            vec!["a.txt", "renamed.txt", "sub/new file.txt"]
+        );
+        assert_eq!(parse_status_z(b"").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn parse_status_rejects_a_malformed_entry() {
+        assert!(parse_status_z(b"garbage\0").is_err());
+    }
+
+    #[tokio::test]
+    async fn dirty_files_lists_modified_untracked_and_renamed_paths() {
+        let repo = TestRepo::new();
+        repo.write("a.txt", "a\n");
+        repo.write("b.txt", "b\n");
+        repo.commit("Add files");
+        assert_eq!(
+            dirty_files(repo.path()).await.unwrap(),
+            Vec::<String>::new()
+        );
+
+        repo.write("a.txt", "changed\n");
+        repo.write("sub/dir/new file.txt", "new\n");
+        repo.git(&["mv", "b.txt", "renamed.txt"]);
+
+        assert_eq!(
+            dirty_files(repo.path()).await.unwrap(),
+            vec!["a.txt", "renamed.txt", "sub/dir/new file.txt"]
+        );
+    }
+
+    // --- branches ----------------------------------------------------------
+
+    #[tokio::test]
+    async fn create_branch_switches_and_branch_exists_sees_it() {
+        let repo = TestRepo::new();
+        let base = head_sha(repo.path()).await.unwrap();
+        assert!(branch_exists(repo.path(), "main").await.unwrap());
+        assert!(!branch_exists(repo.path(), "spec/add-login-1234abcd")
+            .await
+            .unwrap());
+
+        create_branch(repo.path(), "spec/add-login-1234abcd", &base)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            current_branch(repo.path()).await.unwrap().as_deref(),
+            Some("spec/add-login-1234abcd")
+        );
+        assert!(branch_exists(repo.path(), "spec/add-login-1234abcd")
+            .await
+            .unwrap());
+        assert_eq!(head_sha(repo.path()).await.unwrap(), base);
+    }
+
+    #[tokio::test]
+    async fn create_branch_refuses_an_option_like_name() {
+        let repo = TestRepo::new();
+        let base = head_sha(repo.path()).await.unwrap();
+        let err = create_branch(repo.path(), "--orphan", &base)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        assert_eq!(
+            current_branch(repo.path()).await.unwrap().as_deref(),
+            Some("main")
+        );
+    }
+
+    #[tokio::test]
+    async fn current_branch_is_none_on_a_detached_head() {
+        let repo = TestRepo::new();
+        repo.git(&["switch", "-q", "--detach", "HEAD"]);
+        assert_eq!(current_branch(repo.path()).await.unwrap(), None);
+    }
+
+    // --- commit_all --------------------------------------------------------
+
+    #[tokio::test]
+    async fn commit_all_commits_every_change_as_agent_board() {
+        let repo = TestRepo::new();
+        let before = head_sha(repo.path()).await.unwrap();
+        repo.write("README.md", "# Changed\n");
+        repo.write("src/new.txt", "hello\n");
+
+        let sha = commit_all(repo.path(), "T001 · Add greeting")
+            .await
+            .unwrap();
+
+        assert_ne!(sha, before);
+        assert_eq!(head_sha(repo.path()).await.unwrap(), sha);
+        assert_eq!(repo.git(&["rev-parse", &format!("{sha}^")]), before);
+        assert_eq!(
+            repo.git(&["log", "-1", "--format=%an <%ae>|%cn <%ce>|%s", &sha]),
+            "Agent Board <agent@agent-board.local>|Agent Board <agent@agent-board.local>|T001 · Add greeting"
+        );
+        assert_eq!(
+            dirty_files(repo.path()).await.unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_all_without_changes_makes_an_empty_commit() {
+        let repo = TestRepo::new();
+        let before = head_sha(repo.path()).await.unwrap();
+
+        let sha = commit_all(repo.path(), "Review changes: nothing to do")
+            .await
+            .unwrap();
+
+        assert_ne!(sha, before);
+        assert_eq!(repo.git(&["rev-parse", &format!("{sha}^")]), before);
+        assert_eq!(repo.git(&["diff", "--name-only", &before, &sha]), "");
+        assert_eq!(
+            repo.git(&["log", "-1", "--format=%an", &sha]),
+            "Agent Board"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_all_reports_a_failing_pre_commit_hook() {
+        let repo = TestRepo::new();
+        let before = head_sha(repo.path()).await.unwrap();
+        repo.write(
+            ".git/hooks/pre-commit",
+            "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hook = repo.path().join(".git/hooks/pre-commit");
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        repo.write("work.txt", "partial\n");
+
+        let err = commit_all(repo.path(), "T001 · Blocked").await.unwrap_err();
+
+        assert!(matches!(err, AppError::Internal(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("Commit failed: "), "{text}");
+        assert!(text.contains("hook says no"), "{text}");
+        assert_eq!(head_sha(repo.path()).await.unwrap(), before);
+        assert_eq!(dirty_files(repo.path()).await.unwrap(), vec!["work.txt"]);
+    }
+
+    // --- changed_files / changes_data -------------------------------------
+
+    fn file_entry<'a>(files: &'a [Value], path: &str) -> &'a Value {
+        files
+            .iter()
+            .find(|f| f["path"] == path)
+            .unwrap_or_else(|| panic!("no entry for {path} in {files:?}"))
+    }
+
+    #[tokio::test]
+    async fn changed_files_and_changes_data_use_only_the_two_commits() {
+        let repo = TestRepo::new();
+        repo.write("keep.txt", "one\ntwo\n");
+        repo.write("gone.txt", "bye\n");
+        let from = repo.commit("Base");
+        repo.write("keep.txt", "one\nTWO\nthree\n");
+        repo.write("added.txt", "fresh\n");
+        std::fs::remove_file(repo.path().join("gone.txt")).unwrap();
+        let to = commit_all(repo.path(), "T001 · Change files")
+            .await
+            .unwrap();
+
+        // Uncommitted work that must not show up.
+        repo.write("added.txt", "uncommitted edit\n");
+        repo.write("stray.txt", "untracked\n");
+
+        assert_eq!(
+            changed_files(repo.path(), &from, &to).await.unwrap(),
+            vec!["added.txt", "gone.txt", "keep.txt"]
+        );
+
+        let data: Value =
+            serde_json::from_str(&changes_data(repo.path(), &from, &to).await.unwrap()).unwrap();
+        let files = data["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(
+            file_entry(files, "added.txt"),
+            &json!({"path": "added.txt", "status": "added", "additions": 1, "deletions": 0,
+                    "oldContent": "", "newContent": "fresh\n"})
+        );
+        assert_eq!(
+            file_entry(files, "gone.txt"),
+            &json!({"path": "gone.txt", "status": "deleted", "additions": 0, "deletions": 1,
+                    "oldContent": "bye\n", "newContent": ""})
+        );
+        assert_eq!(
+            file_entry(files, "keep.txt"),
+            &json!({"path": "keep.txt", "status": "modified", "additions": 2, "deletions": 1,
+                    "oldContent": "one\ntwo\n", "newContent": "one\nTWO\nthree\n"})
+        );
+
+        let diff = data["diff"].as_str().unwrap();
+        assert!(diff.contains("+TWO"), "{diff}");
+        assert!(diff.contains("added.txt"), "{diff}");
+        assert!(!diff.contains("uncommitted edit"), "{diff}");
+        assert!(!diff.contains("stray.txt"), "{diff}");
+    }
+
+    // --- resolve_base ------------------------------------------------------
+
+    #[tokio::test]
+    async fn resolve_base_prefers_the_local_branch() {
+        let repo = TestRepo::new();
+        let older = head_sha(repo.path()).await.unwrap();
+        let newer = repo.commit("Second");
+        repo.git(&["update-ref", "refs/remotes/origin/main", &older]);
+
+        assert_eq!(resolve_base(repo.path(), "main").await.unwrap(), newer);
+    }
+
+    #[tokio::test]
+    async fn resolve_base_falls_back_to_origin_main() {
+        let repo = TestRepo::new();
+        let head = head_sha(repo.path()).await.unwrap();
+        create_branch(repo.path(), "work", &head).await.unwrap();
+        repo.git(&["update-ref", "refs/remotes/origin/main", &head]);
+        repo.git(&["update-ref", "-d", "refs/heads/main"]);
+        assert!(!branch_exists(repo.path(), "main").await.unwrap());
+
+        assert_eq!(resolve_base(repo.path(), "main").await.unwrap(), head);
+    }
+
+    #[tokio::test]
+    async fn resolve_base_rejects_an_unknown_branch() {
+        let repo = TestRepo::new();
+        let err = resolve_base(repo.path(), "nope").await.unwrap_err();
+        match err {
+            AppError::Validation(message) => {
+                assert!(
+                    message.starts_with("Base branch nope not found"),
+                    "{message}"
+                )
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
+
+    // --- origin / push -----------------------------------------------------
+
+    #[tokio::test]
+    async fn origin_url_is_none_without_an_origin() {
+        let repo = TestRepo::new();
+        assert_eq!(origin_url(repo.path()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn push_branch_pushes_to_a_bare_origin_under_temp_dir() {
+        let remote = TestRepo::new_bare();
+        let repo = TestRepo::new();
+        let remote_path = remote.path().to_str().unwrap().to_string();
+        repo.git(&["remote", "add", "origin", &remote_path]);
+        assert_eq!(origin_url(repo.path()).await.unwrap(), Some(remote_path));
+
+        let base = head_sha(repo.path()).await.unwrap();
+        create_branch(repo.path(), "spec/push-test-1234abcd", &base)
+            .await
+            .unwrap();
+        repo.write("pushed.txt", "pushed\n");
+        let sha = commit_all(repo.path(), "T001 · Push me").await.unwrap();
+
+        push_branch(repo.path(), "spec/push-test-1234abcd")
+            .await
+            .unwrap();
+
+        let remote_ref = repo.git(&["ls-remote", "origin", "refs/heads/spec/push-test-1234abcd"]);
+        assert_eq!(
+            remote_ref,
+            format!("{sha}\trefs/heads/spec/push-test-1234abcd")
+        );
+    }
+
+    // --- ensure_clean_on_branch / ensure_on_branch -------------------------
+
+    #[tokio::test]
+    async fn ensure_clean_on_branch_passes_on_a_clean_expected_branch() {
+        let repo = TestRepo::new();
+        let head = head_sha(repo.path()).await.unwrap();
+        ensure_clean_on_branch(repo.path(), "main", Some(&head))
+            .await
+            .unwrap();
+        ensure_clean_on_branch(repo.path(), "main", None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_clean_on_branch_reports_wrong_branch() {
+        let repo = TestRepo::new();
+        let err = ensure_clean_on_branch(repo.path(), "spec/x-1234abcd", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            precondition(err),
+            (
+                WRONG_BRANCH,
+                "The checkout is on `main`. Switch to `spec/x-1234abcd` first.".to_string(),
+                vec![]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_clean_on_branch_reports_a_detached_head_as_wrong_branch() {
+        let repo = TestRepo::new();
+        repo.git(&["switch", "-q", "--detach", "HEAD"]);
+        let err = ensure_clean_on_branch(repo.path(), "main", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            precondition(err),
+            (
+                WRONG_BRANCH,
+                "The checkout is on `detached HEAD`. Switch to `main` first.".to_string(),
+                vec![]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_clean_on_branch_reports_head_moved() {
+        let repo = TestRepo::new();
+        let expected = head_sha(repo.path()).await.unwrap();
+        let found = repo.commit("Commit made outside agent-board");
+
+        let err = ensure_clean_on_branch(repo.path(), "main", Some(&expected))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            precondition(err),
+            (
+                HEAD_MOVED,
+                format!(
+                    "The spec branch moved outside agent-board (expected {}, found {}). Nothing was committed.",
+                    &expected[..7],
+                    &found[..7]
+                ),
+                vec![]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_clean_on_branch_reports_dirty_tree_with_files() {
+        let repo = TestRepo::new();
+        let head = head_sha(repo.path()).await.unwrap();
+        repo.write("README.md", "# Edited by the user\n");
+        repo.write("notes/todo.txt", "untracked\n");
+
+        let err = ensure_clean_on_branch(repo.path(), "main", Some(&head))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            precondition(err),
+            (
+                DIRTY_TREE,
+                "The checkout has uncommitted changes. Commit or stash them first.".to_string(),
+                vec!["README.md".to_string(), "notes/todo.txt".to_string()]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_clean_on_branch_returns_the_first_failure() {
+        let repo = TestRepo::new();
+        let expected = head_sha(repo.path()).await.unwrap();
+        repo.commit("Moved");
+        repo.write("dirty.txt", "dirty\n");
+
+        let moved = ensure_clean_on_branch(repo.path(), "main", Some(&expected))
+            .await
+            .unwrap_err();
+        assert_eq!(precondition(moved).0, HEAD_MOVED);
+
+        let wrong = ensure_clean_on_branch(repo.path(), "other", Some(&expected))
+            .await
+            .unwrap_err();
+        assert_eq!(precondition(wrong).0, WRONG_BRANCH);
+    }
+
+    #[tokio::test]
+    async fn ensure_on_branch_allows_a_dirty_tree_but_checks_branch_and_head() {
+        let repo = TestRepo::new();
+        let head = head_sha(repo.path()).await.unwrap();
+        repo.write("kept.txt", "previous run's changes\n");
+
+        ensure_on_branch(repo.path(), "main", Some(&head))
+            .await
+            .unwrap();
+
+        let wrong = ensure_on_branch(repo.path(), "other", Some(&head))
+            .await
+            .unwrap_err();
+        assert_eq!(precondition(wrong).0, WRONG_BRANCH);
+
+        let moved = ensure_on_branch(repo.path(), "main", Some(&"0".repeat(40)))
+            .await
+            .unwrap_err();
+        assert_eq!(precondition(moved).0, HEAD_MOVED);
+    }
+}

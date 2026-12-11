@@ -1,6 +1,7 @@
 pub mod agent_detection_service;
 pub mod agent_service;
 pub mod auth_service;
+pub mod checkout_git;
 pub mod encryption_service;
 pub mod git_service;
 pub mod github_oauth_service;
