@@ -9,7 +9,9 @@ use tracing::{debug, info, warn};
 use crate::agent::sdd_output::RefineResult;
 use crate::db::Database;
 use crate::error::AppError;
-use crate::models::sdd::{BriefState, RefineMessage, RefineRole, SpecStage};
+use crate::models::sdd::{
+    BriefState, GeneratedTask, RefineMessage, RefineRole, SpecStage, Validation, ValidationOverride,
+};
 use crate::models::spec::{CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
 use crate::services::task_event_service::{self, PersistEvent};
 use crate::utils::{SSEEvent, SSEEventType};
@@ -21,7 +23,8 @@ use crate::utils::{SSEEvent, SSEEventType};
 const SPEC_COLUMNS: &str = "\
     id, repository_id, title, user_input, draft_spec, final_spec, \
     agent_type, agent_model, status, task_id, created_at, updated_at, approved_at, \
-    agent_effort, stage, brief, brief_state, brief_confirmed_at, refine_messages";
+    agent_effort, stage, brief, brief_state, brief_confirmed_at, refine_messages, \
+    generated_tasks, generate_messages, validation, validation_override";
 
 // ============================================================================
 // Helpers
@@ -33,7 +36,8 @@ const SPEC_COLUMNS: &str = "\
 ///   0:id, 1:repository_id, 2:title, 3:user_input, 4:draft_spec, 5:final_spec,
 ///   6:agent_type, 7:agent_model, 8:status, 9:task_id, 10:created_at,
 ///   11:updated_at, 12:approved_at, 13:agent_effort, 14:stage, 15:brief,
-///   16:brief_state, 17:brief_confirmed_at, 18:refine_messages
+///   16:brief_state, 17:brief_confirmed_at, 18:refine_messages, 19:generated_tasks,
+///   20:generate_messages, 21:validation, 22:validation_override
 fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
     let status_str: String = row.get(8)?;
     let status: SpecStatus = status_str.parse().map_err(|e: String| {
@@ -54,6 +58,10 @@ fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
     })?;
     let brief_state: Option<BriefState> = parse_json_column(row, 16)?;
     let refine_messages: Vec<RefineMessage> = parse_json_column(row, 18)?.unwrap_or_default();
+    let generated_tasks: Vec<GeneratedTask> = parse_json_column(row, 19)?.unwrap_or_default();
+    let generate_messages: Vec<RefineMessage> = parse_json_column(row, 20)?.unwrap_or_default();
+    let validation: Option<Validation> = parse_json_column(row, 21)?;
+    let validation_override: Option<ValidationOverride> = parse_json_column(row, 22)?;
 
     Ok(Spec {
         id: row.get(0)?,
@@ -75,6 +83,10 @@ fn row_to_spec(row: &Row) -> Result<Spec, rusqlite::Error> {
         brief_state,
         brief_confirmed_at: row.get(17)?,
         refine_messages,
+        generated_tasks,
+        generate_messages,
+        validation,
+        validation_override,
     })
 }
 
@@ -328,6 +340,48 @@ pub fn update_spec(
         let json = serde_json::to_string(val)
             .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize refine_messages: {e}")))?;
         sets.push(format!("refine_messages = ?{}", idx));
+        values.push(Box::new(json));
+        idx += 1;
+    }
+
+    // generated_tasks: Option<Vec<GeneratedTask>> (JSON column)
+    if let Some(ref val) = input.generated_tasks {
+        let json = serde_json::to_string(val)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize generated_tasks: {e}")))?;
+        sets.push(format!("generated_tasks = ?{}", idx));
+        values.push(Box::new(json));
+        idx += 1;
+    }
+
+    // generate_messages: Option<Vec<RefineMessage>> (JSON column)
+    if let Some(ref val) = input.generate_messages {
+        let json = serde_json::to_string(val)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize generate_messages: {e}")))?;
+        sets.push(format!("generate_messages = ?{}", idx));
+        values.push(Box::new(json));
+        idx += 1;
+    }
+
+    // validation: Option<Option<Validation>> (JSON column)
+    if let Some(ref val) = input.validation {
+        let json = val
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize validation: {e}")))?;
+        sets.push(format!("validation = ?{}", idx));
+        values.push(Box::new(json));
+        idx += 1;
+    }
+
+    // validation_override: Option<Option<ValidationOverride>> (JSON column)
+    if let Some(ref val) = input.validation_override {
+        let json = val
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize validation_override: {e}")))?;
+        sets.push(format!("validation_override = ?{}", idx));
         values.push(Box::new(json));
         idx += 1;
     }
@@ -964,6 +1018,10 @@ mod tests {
                 brief_state TEXT,
                 brief_confirmed_at TEXT,
                 refine_messages TEXT,
+                generated_tasks TEXT,
+                generate_messages TEXT,
+                validation TEXT,
+                validation_override TEXT,
                 FOREIGN KEY (repository_id) REFERENCES repositories(id),
                 FOREIGN KEY (task_id) REFERENCES tasks(id)
             );
@@ -1274,6 +1332,83 @@ mod tests {
         assert_eq!(updated.brief.as_deref(), Some("# Brief"));
         assert_eq!(updated.brief_state, Some(state));
         assert_eq!(updated.refine_messages, msgs);
+    }
+
+    #[test]
+    fn spec_round_trips_generate_and_validate_fields() {
+        use crate::models::sdd::{
+            GapArtifact, GapKind, GeneratedTask, RefineRole, Validation, ValidationGap, ValidationOverride,
+        };
+        let conn = migrated_db();
+        let spec = create_spec(
+            &conn,
+            &CreateSpecInput {
+                repository_id: "repo-1".into(),
+                user_input: "x".into(),
+                title: None,
+                agent_type: None,
+                agent_model: None,
+                agent_effort: None,
+            },
+        )
+        .unwrap();
+        assert!(spec.generated_tasks.is_empty());
+        assert!(spec.generate_messages.is_empty());
+        assert_eq!(spec.validation, None);
+        assert_eq!(spec.validation_override, None);
+
+        let tasks = vec![GeneratedTask {
+            id: "T001".into(),
+            title: "Add route".into(),
+            description: "d".into(),
+            user_story: Some("US-1".into()),
+            touches: vec!["src/a.rs".into()],
+        }];
+        let msgs = vec![RefineMessage { role: RefineRole::User, content: "split it".into(), at: "t".into() }];
+        let validation = Validation {
+            iteration: 2,
+            coverage: 90,
+            gaps: vec![ValidationGap {
+                id: "V001".into(),
+                kind: GapKind::Missing,
+                artifact: GapArtifact::Tasks,
+                description: "no task".into(),
+            }],
+            covered: vec!["US-1".into()],
+            created_at: "t".into(),
+            stale: true,
+        };
+        let over = ValidationOverride { iteration: 2, at: "t2".into() };
+        let updated = update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput {
+                generated_tasks: Some(tasks.clone()),
+                generate_messages: Some(msgs.clone()),
+                validation: Some(Some(validation.clone())),
+                validation_override: Some(Some(over.clone())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.generated_tasks, tasks);
+        assert_eq!(updated.generate_messages, msgs);
+        assert_eq!(updated.validation, Some(validation));
+        assert_eq!(updated.validation_override, Some(over));
+
+        let cleared = update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput {
+                validation: Some(None),
+                validation_override: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.validation, None);
+        assert_eq!(cleared.validation_override, None);
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().generated_tasks, tasks);
     }
 
     /// A spec approved into a task, linked both ways as `approve_spec` leaves

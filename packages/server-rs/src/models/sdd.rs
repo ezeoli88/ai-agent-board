@@ -118,6 +118,66 @@ pub struct RefineMessage {
     pub at: String,
 }
 
+/// One task the generate stage proposes. `user_story` is `US-<n>` or `None`;
+/// `touches` lists repo-relative paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GeneratedTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub user_story: Option<String>,
+    pub touches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapKind {
+    Partial,
+    Missing,
+}
+
+/// The artifact a validation gap points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapArtifact {
+    Spec,
+    Tasks,
+    Brief,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ValidationGap {
+    pub id: String,
+    pub kind: GapKind,
+    pub artifact: GapArtifact,
+    pub description: String,
+}
+
+/// Result of one validation pass over the generated spec and tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Validation {
+    pub iteration: u32,
+    pub coverage: u32,
+    pub gaps: Vec<ValidationGap>,
+    #[serde(default)]
+    pub covered: Vec<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// The user chose to send the spec on despite open gaps ("send anyway").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ValidationOverride {
+    pub iteration: u32,
+    pub at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +224,28 @@ mod tests {
         let state: BriefState = serde_json::from_str(json).unwrap();
         assert!(state.security_findings.is_empty());
         assert_eq!(state.categories.done_criteria, CategoryState::Missing);
+    }
+
+    #[test]
+    fn validation_gap_uses_snake_case_values() {
+        let gap = ValidationGap {
+            id: "V001".into(),
+            kind: GapKind::Partial,
+            artifact: GapArtifact::Spec,
+            description: "d".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&gap).unwrap(),
+            r#"{"id":"V001","kind":"partial","artifact":"spec","description":"d"}"#
+        );
+    }
+
+    #[test]
+    fn validation_defaults_covered_and_stale() {
+        let v: Validation =
+            serde_json::from_str(r#"{"iteration":1,"coverage":80,"gaps":[],"created_at":"t"}"#).unwrap();
+        assert!(v.covered.is_empty());
+        assert!(!v.stale);
     }
 }
 

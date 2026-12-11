@@ -1269,6 +1269,10 @@ mod tests {
             brief_state: None,
             brief_confirmed_at: None,
             refine_messages: Vec::new(),
+            generated_tasks: Vec::new(),
+            generate_messages: Vec::new(),
+            validation: None,
+            validation_override: None,
         }
     }
 

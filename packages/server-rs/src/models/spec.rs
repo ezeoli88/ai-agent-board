@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
-use crate::models::sdd::{BriefState, RefineMessage, SpecStage};
+use crate::models::sdd::{
+    BriefState, GeneratedTask, RefineMessage, SpecStage, Validation, ValidationOverride,
+};
 
 /// Agents that may run spec stages: the CLIs that can be made read-only by
 /// their own flags (see `agent::cli_runner::build_cli_command`). MiniMax has
@@ -87,6 +89,10 @@ pub struct Spec {
     pub brief_state: Option<BriefState>,
     pub brief_confirmed_at: Option<String>,
     pub refine_messages: Vec<RefineMessage>,
+    pub generated_tasks: Vec<GeneratedTask>,
+    pub generate_messages: Vec<RefineMessage>,
+    pub validation: Option<Validation>,
+    pub validation_override: Option<ValidationOverride>,
 }
 
 impl Spec {
@@ -142,6 +148,14 @@ pub struct UpdateSpecInput {
     pub brief_confirmed_at: Option<Option<String>>,
     #[serde(skip_deserializing)]
     pub refine_messages: Option<Vec<RefineMessage>>,
+    #[serde(skip_deserializing)]
+    pub generated_tasks: Option<Vec<GeneratedTask>>,
+    #[serde(skip_deserializing)]
+    pub generate_messages: Option<Vec<RefineMessage>>,
+    #[serde(skip_deserializing)]
+    pub validation: Option<Option<Validation>>,
+    #[serde(skip_deserializing)]
+    pub validation_override: Option<Option<ValidationOverride>>,
 }
 
 #[cfg(test)]
@@ -167,7 +181,11 @@ mod tests {
             r##"{"title":"T","stage":"sent","brief":"# B","brief_confirmed_at":"2026-12-11T00:00:00Z",
                 "brief_state":{"categories":{"problem":"clear","user":"clear","done_criteria":"clear",
                 "out_of_scope":"clear","constraints":"clear","ui_flow":"clear"}},
-                "refine_messages":[{"role":"user","content":"x","at":"t"}]}"##,
+                "refine_messages":[{"role":"user","content":"x","at":"t"}],
+                "generated_tasks":[{"id":"T001","title":"t","user_story":null,"touches":["a"]}],
+                "generate_messages":[{"role":"user","content":"x","at":"t"}],
+                "validation":{"iteration":1,"coverage":1,"gaps":[],"created_at":"t"},
+                "validation_override":{"iteration":1,"at":"t"}}"##,
         )
         .unwrap();
         assert_eq!(input.title.as_deref(), Some("T"));
@@ -176,6 +194,10 @@ mod tests {
         assert_eq!(input.brief_state, None);
         assert_eq!(input.brief_confirmed_at, None);
         assert_eq!(input.refine_messages, None);
+        assert_eq!(input.generated_tasks, None);
+        assert_eq!(input.generate_messages, None);
+        assert_eq!(input.validation, None);
+        assert_eq!(input.validation_override, None);
     }
 
     #[test]

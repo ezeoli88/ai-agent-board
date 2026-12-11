@@ -310,6 +310,16 @@ fn migrations() -> Vec<Migration> {
                 UPDATE specs SET stage = 'sent' WHERE task_id IS NOT NULL;
             ",
         },
+        Migration {
+            version: 16,
+            description: "SDD: generated tasks, generate chat, validation, override",
+            sql: "
+                ALTER TABLE specs ADD COLUMN generated_tasks TEXT;
+                ALTER TABLE specs ADD COLUMN generate_messages TEXT;
+                ALTER TABLE specs ADD COLUMN validation TEXT;
+                ALTER TABLE specs ADD COLUMN validation_override TEXT;
+            ",
+        },
     ]
 }
 
@@ -352,6 +362,17 @@ mod tests {
             assert!(att.contains(&c.to_string()), "missing spec_attachments.{c}");
         }
         assert!(get_current_schema_version(&conn).unwrap() >= 15);
+    }
+
+    #[test]
+    fn migration_16_adds_generate_and_validate_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let cols = column_names(&conn, "specs");
+        for c in ["generated_tasks", "generate_messages", "validation", "validation_override"] {
+            assert!(cols.contains(&c.to_string()), "missing specs.{c}");
+        }
+        assert!(get_current_schema_version(&conn).unwrap() >= 16);
     }
 
     #[test]
