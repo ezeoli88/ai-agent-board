@@ -2,9 +2,9 @@
 //!
 //! Implements CRUD plus lifecycle endpoints for the Spec Agent feature:
 //! refine, confirm/reopen brief, generate, validate, override, feedback,
-//! cancel, send to Tasks, and SSE log streaming. Generate/validate runs live
-//! in [`super::spec_runs`]; Send to Tasks and the implement chain in
-//! [`super::spec_chain`].
+//! cancel, send to Tasks, retry or cancel the chain, and SSE log streaming.
+//! Generate/validate runs live in [`super::spec_runs`]; Send to Tasks and the
+//! implement chain in [`super::spec_chain`].
 
 use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
@@ -88,6 +88,8 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/feedback", post(send_feedback))
         .route("/{id}/cancel", post(cancel_spec))
         .route("/{id}/send", post(spec_chain::send_spec))
+        .route("/{id}/resume", post(spec_chain::resume_spec))
+        .route("/{id}/cancel-chain", post(spec_chain::cancel_spec_chain))
         .route("/{id}/confirm-brief", post(confirm_brief))
         .route("/{id}/reopen-brief", post(reopen_brief))
         .route("/{id}/generate", post(generate_spec))
@@ -278,7 +280,8 @@ async fn get_spec(
 /// In stage generate or validate, a new spec text (`final_spec`) is refused
 /// while a run is going (409), and otherwise makes the validation stale (the
 /// override goes with it): the check, the update and the stale mark run in
-/// one `db.call`, so no run can start in between.
+/// one `db.call`, so no run can start in between. A sent or closed spec takes
+/// only title edits (see [`ensure_sent_spec_edit`]).
 async fn update_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -300,6 +303,9 @@ async fn update_spec(
         .db
         .call(move |conn| {
             let current = spec_service::get_spec_by_id(conn, &spec_id)?;
+            if matches!(current.stage, SpecStage::Sent | SpecStage::Closed) {
+                ensure_sent_spec_edit(&input)?;
+            }
             let edits_generated_spec = input.final_spec.is_some()
                 && matches!(current.stage, SpecStage::Generate | SpecStage::Validate);
             if edits_generated_spec && current.status == SpecStatus::Generating {
@@ -322,8 +328,10 @@ async fn update_spec(
 
 /// DELETE /api/specs/:id - Delete a spec.
 ///
-/// Also cancels any running agent. A task created from the spec stays and
-/// only loses its link. Only database rows change: no git commands run.
+/// Also cancels any running agent. A sent spec's chain tasks and PR card are
+/// deleted with it, but not while its chain runs (409). Any other task created
+/// from the spec stays and only loses its link. Only database rows change: no
+/// git commands run.
 async fn delete_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -337,12 +345,17 @@ async fn delete_spec(
     }
 
     let spec_id = id.clone();
-    let unlinked_tasks = state
+    let deleted = state
         .db
         .call(move |conn| spec_service::delete_spec(conn, &spec_id))
         .await?;
 
-    for task_id in &unlinked_tasks {
+    for task_id in &deleted.deleted_tasks {
+        state
+            .data_emitter
+            .emit_change("task", "deleted", Some(task_id));
+    }
+    for task_id in &deleted.unlinked_tasks {
         state
             .data_emitter
             .emit_change("task", "updated", Some(task_id));
@@ -626,7 +639,8 @@ async fn override_validation(
 /// Only a `generating` spec can be cancelled: sets status to cancelled
 /// atomically, then cancels the running agent. Returns 404 if the spec does
 /// not exist and 409 if it is in any other status (e.g. the run just
-/// finished); in those cases nothing else happens.
+/// finished); in those cases nothing else happens. A sent or closed spec runs
+/// no agent of its own (its tasks do, each stopped from its card): 409.
 async fn cancel_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -637,11 +651,13 @@ async fn cancel_spec(
     state
         .db
         .call(move |conn| {
+            let spec = spec_service::get_spec_by_id(conn, &spec_id)?;
+            if matches!(spec.stage, SpecStage::Sent | SpecStage::Closed) {
+                return Err(AppError::Conflict("Stop the running task from its card.".to_string()));
+            }
             if spec_service::cancel_if_generating(conn, &spec_id)? {
                 return Ok(());
             }
-            // Not cancelled: 404 if missing, otherwise report its status.
-            let spec = spec_service::get_spec_by_id(conn, &spec_id)?;
             Err(AppError::Conflict(format!(
                 "Spec is not generating (status: {})",
                 spec.status
@@ -1000,6 +1016,24 @@ fn ensure_can_answer(stage: &SpecStage, agent_running: bool) -> Result<(), AppEr
             "This spec no longer takes messages (stage: {other})."
         ))),
     }
+}
+
+/// Refuses a PATCH of a sent or closed spec that changes anything its tasks
+/// were made from: the spec text, the tasks, the brief or the agent. Only the
+/// title may change.
+fn ensure_sent_spec_edit(input: &UpdateSpecInput) -> Result<(), AppError> {
+    let frozen = input.final_spec.is_some()
+        || input.generated_tasks.is_some()
+        || input.brief.is_some()
+        || input.agent_type.is_some()
+        || input.agent_model.is_some()
+        || input.agent_effort.is_some();
+    if frozen {
+        return Err(AppError::Conflict(
+            "This spec was sent to Tasks: only its title can change.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Text of the synthetic `complete` event the log stream sends for a `ready`

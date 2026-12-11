@@ -450,19 +450,42 @@ pub fn update_spec(
     Ok(updated_spec)
 }
 
+/// Why a spec whose implement chain runs can't be deleted.
+pub const CHAIN_RUNNING_DELETE: &str =
+    "The spec's tasks are running. Stop the running task from its card, then delete the spec.";
+
+/// The tasks a spec delete changed, so the caller can tell clients.
+#[derive(Debug, Default, PartialEq)]
+pub struct DeletedSpec {
+    /// The spec's chain tasks and PR card, deleted with it.
+    pub deleted_tasks: Vec<String>,
+    /// Other tasks created from the spec, which only lost their link.
+    pub unlinked_tasks: Vec<String>,
+}
+
 /// Deletes a spec by its ID.
 ///
 /// Specs are disposable: once a task exists, its code is the source of truth.
-/// A task created from the spec stays and only loses its link
-/// (`tasks.spec_id`, whose foreign key would otherwise reject the delete).
-/// Both happen in one transaction. Returns the IDs of the unlinked tasks so
-/// the caller can tell clients they changed.
+/// A sent spec's chain tasks and PR card are deleted with it (see
+/// `spec_chain_service::delete_chain_tasks`), but never while its chain runs
+/// (`sent` + `generating`: `Conflict`). Any other task created from the spec
+/// stays and only loses its link (`tasks.spec_id`, whose foreign key would
+/// otherwise reject the delete). All of it happens in one transaction, chain
+/// tasks first; only database rows change.
 ///
 /// Returns `AppError::NotFound` if the spec didn't exist (nothing changes).
-pub fn delete_spec(conn: &Connection, id: &str) -> Result<Vec<String>, AppError> {
+pub fn delete_spec(conn: &Connection, id: &str) -> Result<DeletedSpec, AppError> {
     info!(id = id, "Deleting spec");
 
+    // Dropping `tx` on an early return rolls back.
     let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+
+    let spec = get_spec_by_id(&tx, id)?;
+    if spec.stage == SpecStage::Sent && spec.status == SpecStatus::Generating {
+        return Err(AppError::Conflict(CHAIN_RUNNING_DELETE.to_string()));
+    }
+
+    let deleted_tasks = crate::services::spec_chain_service::delete_chain_tasks(&tx, id)?;
 
     let unlinked_tasks: Vec<String> = {
         let mut stmt = tx
@@ -474,19 +497,17 @@ pub fn delete_spec(conn: &Connection, id: &str) -> Result<Vec<String>, AppError>
         rows.collect::<Result<_, _>>().map_err(AppError::Database)?
     };
 
-    let changes = tx
-        .execute("DELETE FROM specs WHERE id = ?1", [id])
+    tx.execute("DELETE FROM specs WHERE id = ?1", [id])
         .map_err(AppError::Database)?;
 
-    if changes == 0 {
-        // Dropping `tx` rolls back.
-        warn!(id = id, "Spec not found for deletion");
-        return Err(AppError::NotFound(format!("Spec not found: {id}")));
-    }
-
     tx.commit().map_err(AppError::Database)?;
-    info!(id = id, unlinked_tasks = ?unlinked_tasks, "Spec deleted successfully");
-    Ok(unlinked_tasks)
+    info!(
+        id = id,
+        deleted_tasks = ?deleted_tasks,
+        unlinked_tasks = ?unlinked_tasks,
+        "Spec deleted successfully"
+    );
+    Ok(DeletedSpec { deleted_tasks, unlinked_tasks })
 }
 
 /// Deletes every spec of a repository, unlinking the tasks created from them
@@ -1612,7 +1633,8 @@ mod tests {
 
     #[test]
     fn test_delete_spec() {
-        let conn = setup_db();
+        // The production schema: the delete also reads `tasks.kind`.
+        let conn = migrated_db();
         let input = CreateSpecInput {
             repository_id: "repo-1".to_string(),
             user_input: "To delete".to_string(),
@@ -1803,9 +1825,12 @@ mod tests {
         let conn = migrated_db();
         let (spec_id, task_id) = approved_spec(&conn, "task-1");
 
-        let unlinked = delete_spec(&conn, &spec_id).unwrap();
+        let deleted = delete_spec(&conn, &spec_id).unwrap();
 
-        assert_eq!(unlinked, vec![task_id.clone()]);
+        assert_eq!(
+            deleted,
+            DeletedSpec { deleted_tasks: vec![], unlinked_tasks: vec![task_id.clone()] }
+        );
         assert!(get_spec_by_id(&conn, &spec_id).is_err());
         assert_eq!(task_spec_id(&conn, &task_id), None);
     }
@@ -1815,8 +1840,53 @@ mod tests {
         let conn = migrated_db();
         let spec = spec_with_status(&conn, SpecStatus::Draft);
 
-        assert!(delete_spec(&conn, &spec.id).unwrap().is_empty());
+        assert_eq!(delete_spec(&conn, &spec.id).unwrap(), DeletedSpec::default());
         assert!(get_spec_by_id(&conn, &spec.id).is_err());
+    }
+
+    /// Adds a chain row of `kind` (`spec_task` or `spec_pr`) to `spec_id`.
+    fn chain_row(conn: &Connection, id: &str, kind: &str, spec_id: &str) {
+        conn.execute(
+            "INSERT INTO tasks (id, title, description, repo_url, repository_id, spec_id, kind) \
+             VALUES (?1, 't', 'd', 'u', 'repo-1', ?2, ?3)",
+            [id, spec_id, kind],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_delete_spec_deletes_its_chain_tasks_but_not_while_they_run() {
+        let conn = migrated_db();
+        let (spec_id, linked) = approved_spec(&conn, "linked-1");
+        conn.execute("UPDATE specs SET stage = 'sent', status = 'generating' WHERE id = ?1", [&spec_id])
+            .unwrap();
+        chain_row(&conn, "t1", "spec_task", &spec_id);
+        chain_row(&conn, "card", "spec_pr", &spec_id);
+        conn.execute("UPDATE specs SET pr_task_id = 'card' WHERE id = ?1", [&spec_id]).unwrap();
+
+        match delete_spec(&conn, &spec_id) {
+            Err(AppError::Conflict(msg)) => assert_eq!(msg, CHAIN_RUNNING_DELETE),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert!(get_spec_by_id(&conn, &spec_id).is_ok());
+        assert_eq!(task_spec_id(&conn, "t1").as_deref(), Some(spec_id.as_str()));
+        assert_eq!(task_spec_id(&conn, &linked).as_deref(), Some(spec_id.as_str()));
+
+        conn.execute("UPDATE specs SET status = 'failed' WHERE id = ?1", [&spec_id]).unwrap();
+        let deleted = delete_spec(&conn, &spec_id).unwrap();
+
+        assert_eq!(sorted(deleted.deleted_tasks), vec!["card".to_string(), "t1".to_string()]);
+        assert_eq!(deleted.unlinked_tasks, vec![linked.clone()]);
+        assert!(get_spec_by_id(&conn, &spec_id).is_err());
+        let left: Vec<String> = conn
+            .prepare("SELECT id FROM tasks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, vec![linked.clone()]);
+        assert_eq!(task_spec_id(&conn, &linked), None);
     }
 
     fn sorted(mut ids: Vec<String>) -> Vec<String> {

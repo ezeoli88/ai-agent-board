@@ -6,6 +6,8 @@
 //! the next task's implement run, then the verification run on the spec PR
 //! card. The run-finished listener calls [`chain_run_finished`] after every
 //! task run, once its outcome is recorded, so the chain moves on or stops.
+//! A stopped chain is retried with [`resume_spec`] or given up with
+//! [`cancel_spec_chain`].
 //!
 //! Chain runs work in the repository's own checkout (never a worktree), with
 //! the spec's agent. Every git command goes through `services::checkout_git`;
@@ -20,6 +22,7 @@ use axum::{
     extract::{Path, State},
     Json,
 };
+use serde::Deserialize;
 use tracing::{debug, error, info, warn};
 
 use crate::agent::sdd_output::{project_commands, ProjectCommands};
@@ -140,11 +143,18 @@ pub(crate) async fn send_spec(
 
     // Sent: the chain holds the checkout, so from here nothing may fail (the
     // client would see an error for a running chain) and the driver must run.
-    let spec_id = id.clone();
-    let reloaded = state
-        .db
-        .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
-        .await;
+    let sent = stored_spec(
+        &state,
+        Spec {
+            stage: SpecStage::Sent,
+            status: SpecStatus::Generating,
+            branch_name: Some(plan.branch_name),
+            base_branch: Some(plan.base_branch),
+            base_commit: Some(plan.base_commit),
+            ..spec
+        },
+    )
+    .await;
 
     state.data_emitter.emit_change("spec", "updated", Some(&id));
     for task in &tasks {
@@ -153,18 +163,129 @@ pub(crate) async fn send_spec(
     let (driver, spec_id) = (state.clone(), id.clone());
     tokio::spawn(async move { advance_chain(&driver, &spec_id).await });
 
-    let sent = reloaded.unwrap_or_else(|e| {
-        warn!(spec_id = %id, error = %e, "Could not reload the sent spec; answering with the fields the send set");
-        Spec {
-            stage: SpecStage::Sent,
-            status: SpecStatus::Generating,
-            branch_name: Some(plan.branch_name),
-            base_branch: Some(plan.base_branch),
-            base_commit: Some(plan.base_commit),
-            ..spec
-        }
-    });
     Ok(Json(sent))
+}
+
+// ============================================================================
+// Retry and cancel
+// ============================================================================
+
+/// Body of `POST /api/specs/:id/resume`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ResumeBody {
+    /// The user's note for the task's next run.
+    #[serde(default)]
+    note: Option<String>,
+    /// Run the task on top of the uncommitted changes its last run left,
+    /// instead of requiring a clean checkout.
+    #[serde(default)]
+    keep_changes: bool,
+}
+
+/// POST /api/specs/:id/resume - Retries a stopped chain from its next step
+/// (body `{note?, keep_changes?}`, optional).
+///
+/// Refuses, changing nothing, unless all of these hold, in order:
+/// 1. the spec is sent and its chain stopped (`failed|cancelled`) (409);
+/// 2. no other spec's chain runs in the checkout (409 `CHAIN_RUNNING`), first
+///    checked so a running chain's files are not reported as the user's;
+/// 3. the chain has a step to run: once its PR card exists, the card carries
+///    on (409);
+/// 4. for the next task: it is not running (409), the repository has a local
+///    checkout (400), and the checkout is on the spec branch at the previous
+///    task's commit (or the base), with no uncommitted changes unless
+///    `keep_changes` (409 `WRONG_BRANCH` / `HEAD_MOVED` / `DIRTY_TREE`).
+///
+/// Only then is the chain claimed (`generating`, re-checking 1 and 2
+/// atomically) and the step run as [`advance_chain`] runs it: the task, with
+/// the note, or, once every task is done, the PR card and its verification.
+/// Returns the spec.
+pub(crate) async fn resume_spec(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ResumeBody>>,
+) -> Result<Json<Spec>, AppError> {
+    info!(id = %id, "POST /specs/:id/resume");
+
+    let ResumeBody { note, keep_changes } = body.map(|Json(body)| body).unwrap_or_default();
+    let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+
+    let chain = load_chain(&state, &id).await?;
+    spec_chain_service::ensure_stopped(&chain.spec)?;
+    let (repository_id, spec_id) = (chain.spec.repository_id.clone(), id.clone());
+    let step = state
+        .db
+        .call(move |conn| {
+            spec_chain_service::ensure_no_other_chain_running(conn, &repository_id, &spec_id)?;
+            spec_chain_service::next_step(conn, &spec_id)
+        })
+        .await?;
+
+    match step {
+        ChainStep::RunTask { task, expected_head } => {
+            if task.status == TaskStatus::Coding {
+                let label = task.spec_order.map_or_else(|| task.title.clone(), task_label);
+                return Err(AppError::Conflict(format!("Task {label} is already running.")));
+            }
+            let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
+            if keep_changes {
+                checkout_git::ensure_on_branch(repo, branch, Some(&expected_head)).await?;
+            } else {
+                checkout_git::ensure_clean_on_branch(repo, branch, Some(&expected_head)).await?;
+            }
+            claim_chain(&state, &id).await?;
+            start_task_run(&state, &chain, &task, &expected_head, note.as_deref()).await;
+        }
+        ChainStep::Verify => {
+            claim_chain(&state, &id).await?;
+            start_verification(&state, &chain).await;
+        }
+        ChainStep::Idle => {
+            return Err(AppError::Conflict(
+                "The spec's PR card exists: continue from the card.".to_string(),
+            ));
+        }
+    }
+
+    let resumed = Spec { status: SpecStatus::Generating, ..chain.spec };
+    Ok(Json(stored_spec(&state, resumed).await))
+}
+
+/// Claims a stopped chain (`generating`), announced.
+async fn claim_chain(state: &AppState, spec_id: &str) -> Result<(), AppError> {
+    let id = spec_id.to_string();
+    state
+        .db
+        .call(move |conn| spec_chain_service::claim_chain(conn, &id))
+        .await?;
+    state.data_emitter.emit_change("spec", "updated", Some(spec_id));
+    Ok(())
+}
+
+/// POST /api/specs/:id/cancel-chain - Gives up a stopped chain: its
+/// unfinished tasks are canceled and the spec closes as `cancelled`. Refused
+/// while the chain runs, and once the PR card exists (the card closes it), with
+/// 409. Only database rows change: no git command runs. Returns the spec.
+pub(crate) async fn cancel_spec_chain(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Spec>, AppError> {
+    info!(id = %id, "POST /specs/:id/cancel-chain");
+
+    let spec_id = id.clone();
+    let (canceled, spec) = state
+        .db
+        .call(move |conn| {
+            let canceled = spec_chain_service::cancel_chain(conn, &spec_id)?;
+            Ok((canceled, spec_service::get_spec_by_id(conn, &spec_id)?))
+        })
+        .await?;
+
+    for task_id in &canceled {
+        task_changed(&state, &id, task_id, TaskStatus::Canceled.as_str()).await;
+    }
+    state.data_emitter.emit_change("spec", "updated", Some(&id));
+    Ok(Json(spec))
 }
 
 // ============================================================================
@@ -272,8 +393,7 @@ pub(crate) async fn advance_chain(state: &AppState, spec_id: &str) {
 
 /// Marks `task` running from `expected_head` (with the user's `note`, on a
 /// retry) and starts its implement run in the checkout. The checkout must
-/// already be checked. A failure after the mark is recorded on the task and
-/// stops the chain.
+/// already be checked.
 pub(crate) async fn start_task_run(
     state: &AppState,
     chain: &Chain,
@@ -281,11 +401,25 @@ pub(crate) async fn start_task_run(
     expected_head: &str,
     note: Option<&str>,
 ) {
-    let Some(running) = begin_run(state, chain, task, expected_head, note).await else {
-        return;
-    };
-    match launch_task_run(state, chain, &running).await {
-        Ok(()) => info!(spec_id = %chain.spec.id, task_id = %running.id, "Spec task run started"),
+    if let Some(running) = begin_run(state, chain, task, expected_head, note).await {
+        start_marked_task(state, chain, &running).await;
+    }
+}
+
+/// Starts the implement run of `running`, which `begin_task_run` just marked
+/// running. A failure is recorded on the task and stops the chain.
+///
+/// The agent starts only if the task is still `coding` right before: a late
+/// run-finished notification of the task's previous run may have failed it
+/// meanwhile (see [`chain_run_finished`]), and then that outcome stands.
+pub(crate) async fn start_marked_task(state: &AppState, chain: &Chain, running: &Task) {
+    match launch_task_run(state, chain, running).await {
+        Ok(true) => info!(spec_id = %chain.spec.id, task_id = %running.id, "Spec task run started"),
+        Ok(false) => info!(
+            spec_id = %chain.spec.id,
+            task_id = %running.id,
+            "Spec task left coding before its agent started; not started"
+        ),
         Err(reason) => fail_task(state, &chain.spec.id, &running.id, &reason).await,
     }
 }
@@ -337,14 +471,33 @@ async fn begin_run(
 }
 
 /// Starts the implement run of `task` (already marked running) in the
-/// checkout. Returns why it could not start.
-async fn launch_task_run(state: &AppState, chain: &Chain, task: &Task) -> Result<(), String> {
+/// checkout, unless the task left `coding` meanwhile (`Ok(false)`). Returns
+/// why it could not start.
+async fn launch_task_run(state: &AppState, chain: &Chain, task: &Task) -> Result<bool, String> {
     let (repo, _) = chain.workspace()?;
     let prompt = implement_prompt(state, &chain.spec, task).await?;
     let options = runner_options(state, &chain.spec, &task.id, repo.to_path_buf(), prompt)
         .await
         .map_err(|e| reason_text(&e))?;
-    start_run(state, &task.id, options).await
+    if !is_coding(state, &task.id).await? {
+        return Ok(false);
+    }
+    start_run(state, &task.id, options).await?;
+    Ok(true)
+}
+
+/// Whether the task is still `coding` (`false` once deleted).
+async fn is_coding(state: &AppState, task_id: &str) -> Result<bool, String> {
+    let id = task_id.to_string();
+    match state
+        .db
+        .call(move |conn| task_service::get_task_by_id(conn, &id))
+        .await
+    {
+        Ok(task) => Ok(task.status == TaskStatus::Coding),
+        Err(AppError::NotFound(_)) => Ok(false),
+        Err(e) => Err(reason_text(&e)),
+    }
 }
 
 /// The prompt for `task`'s implement run: the brief, the spec, the tasks
@@ -549,6 +702,24 @@ async fn start_run(state: &AppState, task_id: &str, options: RunnerOptions) -> R
         .start_agent(AgentEntityContext::Task { task_id: task_id.to_string() }, options)
         .await
         .map_err(|e| format!("Could not start the agent: {}", reason_text(&e)))
+}
+
+/// The spec as stored, to answer a request that started its chain. The chain
+/// already runs, so a failed read must not fail the request: `fallback`, the
+/// spec as the request left it, answers instead.
+async fn stored_spec(state: &AppState, fallback: Spec) -> Spec {
+    let id = fallback.id.clone();
+    match state
+        .db
+        .call(move |conn| spec_service::get_spec_by_id(conn, &id))
+        .await
+    {
+        Ok(spec) => spec,
+        Err(e) => {
+            warn!(spec_id = %fallback.id, error = %e, "Could not reload the spec; answering with the fields the request set");
+            fallback
+        }
+    }
 }
 
 /// Records why a running spec task failed and stops the chain.

@@ -309,6 +309,19 @@ pub fn chain_tip(conn: &Connection, spec_id: &str) -> Result<Option<String>, App
         .or(spec.base_commit))
 }
 
+/// Why a chain that is not stopped can't be retried.
+const NOT_STOPPED: &str = "Only a stopped chain can be retried.";
+
+/// Only a sent spec whose chain stopped (`failed|cancelled`) can be retried.
+/// [`claim_chain`] checks it again, atomically.
+pub fn ensure_stopped(spec: &Spec) -> Result<(), AppError> {
+    let stopped = matches!(spec.status, SpecStatus::Failed | SpecStatus::Cancelled);
+    if spec.stage != SpecStage::Sent || !stopped {
+        return Err(AppError::Conflict(NOT_STOPPED.to_string()));
+    }
+    Ok(())
+}
+
 /// Retry: a stopped chain (`failed|cancelled`) runs again.
 pub fn claim_chain(conn: &Connection, spec_id: &str) -> Result<(), AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
@@ -322,9 +335,7 @@ pub fn claim_chain(conn: &Connection, spec_id: &str) -> Result<(), AppError> {
         )
         .map_err(db)?;
     if changed == 0 {
-        return Err(AppError::Conflict(
-            "Only a stopped chain can be retried.".to_string(),
-        ));
+        return Err(AppError::Conflict(NOT_STOPPED.to_string()));
     }
     tx.commit().map_err(db)?;
     Ok(())
@@ -573,8 +584,8 @@ pub fn record_pr_changes(
 // ---------------------------------------------------------- cancel and PR
 
 /// Gives up a stopped chain that has no PR card: leftover tasks are canceled
-/// and the spec is closed.
-pub fn cancel_chain(conn: &Connection, spec_id: &str) -> Result<(), AppError> {
+/// and the spec is closed. Returns the ids of the tasks it canceled.
+pub fn cancel_chain(conn: &Connection, spec_id: &str) -> Result<Vec<String>, AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
     let spec = spec_service::get_spec_by_id(&tx, spec_id)?;
     let has_card: i64 = tx
@@ -601,14 +612,21 @@ pub fn cancel_chain(conn: &Connection, spec_id: &str) -> Result<(), AppError> {
             "Only a stopped chain can be canceled.".to_string(),
         ));
     }
-    tx.execute(
-        "UPDATE tasks SET status = 'canceled', updated_at = ?2
-         WHERE spec_id = ?1 AND kind = 'spec_task' AND status != 'done'",
-        rusqlite::params![spec_id, now()],
-    )
-    .map_err(db)?;
+    let canceled: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "UPDATE tasks SET status = 'canceled', updated_at = ?2
+                 WHERE spec_id = ?1 AND kind = 'spec_task' AND status NOT IN ('done', 'canceled')
+                 RETURNING id",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(rusqlite::params![spec_id, now()], |row| row.get(0))
+            .map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)?
+    };
     tx.commit().map_err(db)?;
-    Ok(())
+    Ok(canceled)
 }
 
 /// The PR card ended: the spec closes `ready` when merged, else `cancelled`.
@@ -713,11 +731,14 @@ pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppErr
 
 // ----------------------------------------------------------------- delete
 
-/// Deletes the spec's chain rows (tasks and PR card); returns their ids.
+/// Deletes the spec's chain rows (tasks and PR card) and clears its PR card
+/// link; returns their ids. Only database rows change.
+///
+/// Part of a larger delete (`spec_service::delete_spec`): run it in the
+/// caller's transaction.
 pub fn delete_chain_tasks(conn: &Connection, spec_id: &str) -> Result<Vec<String>, AppError> {
-    let tx = conn.unchecked_transaction().map_err(db)?;
     let ids: Vec<String> = {
-        let mut stmt = tx
+        let mut stmt = conn
             .prepare(
                 "DELETE FROM tasks WHERE spec_id = ?1 AND kind IN ('spec_task', 'spec_pr')
                  RETURNING id",
@@ -726,12 +747,11 @@ pub fn delete_chain_tasks(conn: &Connection, spec_id: &str) -> Result<Vec<String
         let rows = stmt.query_map([spec_id], |row| row.get(0)).map_err(db)?;
         rows.collect::<Result<_, _>>().map_err(db)?
     };
-    tx.execute(
+    conn.execute(
         "UPDATE specs SET pr_task_id = NULL WHERE id = ?1 AND pr_task_id IS NOT NULL",
         [spec_id],
     )
     .map_err(db)?;
-    tx.commit().map_err(db)?;
     Ok(ids)
 }
 
@@ -1122,10 +1142,16 @@ mod tests {
         begin_send(&conn, &other.id, &plan()).unwrap();
         assert!(is_chain_running(claim_chain(&conn, &spec.id).unwrap_err()));
         stop_chain(&conn, &other.id, SpecStatus::Failed).unwrap();
+        assert!(ensure_stopped(&spec_of(&conn, &spec.id)).is_ok());
         claim_chain(&conn, &spec.id).unwrap();
         assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Generating);
         // Only a stopped chain is claimed.
+        assert!(matches!(ensure_stopped(&spec_of(&conn, &spec.id)), Err(AppError::Conflict(_))));
         assert!(matches!(claim_chain(&conn, &spec.id), Err(AppError::Conflict(_))));
+        // A spec that was never sent is not a stopped chain.
+        let mut unsent = ready_spec(&conn, "repo-2", 1);
+        unsent.status = SpecStatus::Failed;
+        assert!(matches!(ensure_stopped(&unsent), Err(AppError::Conflict(_))));
     }
 
     #[test]
@@ -1220,7 +1246,11 @@ mod tests {
         record_task_failed(&conn, &tasks[1].id, "boom").unwrap();
         stop_chain(&conn, &spec.id, SpecStatus::Failed).unwrap();
 
-        cancel_chain(&conn, &spec.id).unwrap();
+        let mut canceled = cancel_chain(&conn, &spec.id).unwrap();
+        canceled.sort();
+        let mut expected = vec![tasks[1].id.clone(), tasks[2].id.clone()];
+        expected.sort();
+        assert_eq!(canceled, expected);
         let listed = task_service::list_spec_tasks(&conn, &spec.id).unwrap();
         let statuses: Vec<_> = listed.iter().map(|t| t.status.clone()).collect();
         assert_eq!(statuses, vec![TaskStatus::Done, TaskStatus::Canceled, TaskStatus::Canceled]);

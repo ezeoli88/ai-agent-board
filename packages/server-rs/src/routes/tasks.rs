@@ -51,6 +51,10 @@ struct ListTasksQuery {
     repository_id: Option<String>,
     #[serde(default)]
     repo_url: Option<String>,
+    /// A spec's chain: its tasks in order, then its PR card. The other
+    /// filters are then ignored.
+    #[serde(default)]
+    spec_id: Option<String>,
 }
 
 /// Body for `POST /:id/request-changes`.
@@ -140,22 +144,23 @@ async fn create_task(
     Ok((StatusCode::CREATED, Json(task)))
 }
 
-/// GET /api/tasks - List all tasks, with optional filters.
+/// GET /api/tasks - List all tasks, with optional filters (`spec_id`: one
+/// spec's chain, in chain order).
 async fn list_tasks(
     State(state): State<AppState>,
     Query(query): Query<ListTasksQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let repo_url = query.repo_url.clone();
-    let repository_id = query.repository_id.clone();
+    let ListTasksQuery { repository_id, repo_url, spec_id } = query;
 
     let tasks = state
         .db
-        .call(move |conn| {
-            task_service::get_all_tasks(
+        .call(move |conn| match spec_id.as_deref() {
+            Some(spec_id) => task_service::list_spec_tasks(conn, spec_id),
+            None => task_service::get_all_tasks(
                 conn,
                 repo_url.as_deref(),
                 repository_id.as_deref(),
-            )
+            ),
         })
         .await?;
 
