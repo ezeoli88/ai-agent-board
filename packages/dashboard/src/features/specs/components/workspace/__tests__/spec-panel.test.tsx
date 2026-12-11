@@ -39,22 +39,29 @@ describe('SpecPanel', () => {
     expect(await screen.findByRole('button', { name: /start refining/i })).toBeInTheDocument()
   })
 
-  it.each(['generate', 'validate'] as const)(
-    'shows the confirmed brief and the next-phase note in %s',
-    async (stage) => {
-      renderPanel(
-        createMockSpec({
-          stage,
-          status: 'ready',
-          brief: '# Confirmed brief text',
-          brief_confirmed_at: '2026-12-11T10:00:00Z',
-        }),
-      )
+  it('shows the generate stage for a spec in generate', async () => {
+    renderPanel(
+      createMockSpec({ stage: 'generate', status: 'ready', brief: '# Brief', brief_confirmed_at: '2026-12-11T10:00:00Z' }),
+    )
 
-      expect(await screen.findByRole('heading', { name: 'Confirmed brief text' })).toBeInTheDocument()
-      expect(screen.getByText('Generate and Validate arrive in the next phase.')).toBeInTheDocument()
-    },
-  )
+    expect(await screen.findByText('Ready to generate')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Generate' })).toBeInTheDocument()
+  })
+
+  it('shows the validate stage for a spec in validate', async () => {
+    renderPanel(
+      createMockSpec({
+        stage: 'validate',
+        status: 'ready',
+        brief: '# Brief',
+        brief_confirmed_at: '2026-12-11T10:00:00Z',
+        draft_spec: '# Spec',
+      }),
+    )
+
+    expect(await screen.findByText('Spec document')).toBeInTheDocument()
+    expect(screen.getByText('Tasks (0)')).toBeInTheDocument()
+  })
 
   it('Edit brief reopens the brief', async () => {
     let reopened = false

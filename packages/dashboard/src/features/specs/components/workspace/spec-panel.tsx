@@ -13,10 +13,11 @@ import type { Spec } from '../../types'
 import { CancelSpecButton } from '../cancel-spec-button'
 import { DeleteSpecButton } from '../delete-spec-button'
 import { SpecStatusBadge } from '../spec-status-badge'
+import { GenerateStage } from './generate-stage'
 import { RefineStage } from './refine-stage'
 import { SentStage } from './sent-stage'
 import { SpecStepper } from './spec-stepper'
-import { StagePlaceholder } from './stage-placeholder'
+import { ValidateStage } from './validate-stage'
 
 interface SpecPanelProps {
   specId: string
@@ -110,8 +111,9 @@ function StageContent({ spec }: { spec: Spec }) {
     case 'refine':
       return <RefineStage spec={spec} />
     case 'generate':
+      return <GenerateStage spec={spec} />
     case 'validate':
-      return <StagePlaceholder spec={spec} />
+      return <ValidateStage spec={spec} />
     case 'sent':
     case 'closed':
       return <SentStage spec={spec} />
