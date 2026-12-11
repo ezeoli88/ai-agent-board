@@ -169,8 +169,9 @@ pub fn row_to_task(row: &Row) -> Result<Task, rusqlite::Error> {
         )
     })?;
 
+    let id: String = row.get(0)?;
     Ok(Task {
-        id: row.get(0)?,
+        id: id.clone(),
         title: row.get(1)?,
         description: row.get(2)?,
         repo_url: row.get(3)?,
@@ -198,10 +199,13 @@ pub fn row_to_task(row: &Row) -> Result<Task, rusqlite::Error> {
         base_commit: row.get(25)?,
         spec_id: row.get(26)?,
         agent_effort: row.get(27)?,
-        kind: row
-            .get::<_, Option<String>>(28)?
-            .and_then(|k| k.parse().ok())
-            .unwrap_or_default(),
+        kind: match row.get::<_, Option<String>>(28)? {
+            None => TaskKind::default(),
+            Some(raw) => raw.parse().unwrap_or_else(|_| {
+                warn!(task_id = %id, kind = %raw, "Unknown task kind; reading as standard");
+                TaskKind::default()
+            }),
+        },
         spec_order: row.get(29)?,
         touches: safe_parse_json_array(row.get(30)?),
         commit_sha: row.get(31)?,

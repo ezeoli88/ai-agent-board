@@ -336,14 +336,19 @@ pub struct UpdateTaskInput {
     /// Nullable: `Some(None)` means explicitly set to NULL.
     pub base_commit: Option<Option<String>>,
 
-    // Implement chain fields
+    // Implement chain fields: server-owned, never read from a client body.
+    #[serde(skip_deserializing)]
     pub kind: Option<TaskKind>,
     /// Nullable: `Some(None)` means explicitly set to NULL.
+    #[serde(skip_deserializing)]
     pub commit_sha: Option<Option<String>>,
+    #[serde(skip_deserializing)]
     pub extra_files: Option<Vec<String>>,
     /// Nullable: `Some(None)` means explicitly set to NULL.
+    #[serde(skip_deserializing)]
     pub verification: Option<Option<SpecPrVerification>>,
     /// Nullable: `Some(None)` means explicitly set to NULL.
+    #[serde(skip_deserializing)]
     pub run_note: Option<Option<String>>,
 }
 
@@ -370,6 +375,22 @@ mod tests {
             serde_json::from_str(r#"{"agent_model": "opus", "agent_effort": "high"}"#).unwrap();
         assert_eq!(set.agent_model, Some(Some("opus".to_string())));
         assert_eq!(set.agent_effort, Some(Some("high".to_string())));
+    }
+
+    #[test]
+    fn update_input_ignores_chain_fields_only_the_server_sets() {
+        let input: UpdateTaskInput = serde_json::from_str(
+            r#"{"title":"T","kind":"spec_pr","commit_sha":"abc","extra_files":["a"],
+                "verification":{"result":"done","tests":"pass","notes":"","dirty_files":[]},
+                "run_note":"n"}"#,
+        )
+        .unwrap();
+        assert_eq!(input.title.as_deref(), Some("T"));
+        assert_eq!(input.kind, None);
+        assert_eq!(input.commit_sha, None);
+        assert_eq!(input.extra_files, None);
+        assert_eq!(input.verification, None);
+        assert_eq!(input.run_note, None);
     }
 
     #[test]
