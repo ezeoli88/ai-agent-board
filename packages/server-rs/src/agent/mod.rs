@@ -5,6 +5,8 @@ pub mod cli_prompts;
 pub mod cli_runner;
 pub mod executor;
 pub mod parsers;
+pub mod sdd_output;
+pub mod sdd_prompts;
 pub mod tools;
 pub mod types;
 pub mod xml_parser;
