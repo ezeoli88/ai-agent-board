@@ -125,7 +125,7 @@ pub struct CreateSpecInput {
     pub agent_effort: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpdateSpecInput {
     pub title: Option<String>,
     /// The agent's draft: set only by server code (run results), never by a

@@ -1018,17 +1018,12 @@ fn ensure_can_answer(stage: &SpecStage, agent_running: bool) -> Result<(), AppEr
     }
 }
 
-/// Refuses a PATCH of a sent or closed spec that changes anything its tasks
-/// were made from: the spec text, the tasks, the brief or the agent. Only the
-/// title may change.
+/// Refuses a PATCH of a sent or closed spec that sets any field but the
+/// title: its tasks were made from the rest (the spec text, the tasks, the
+/// brief, the agent), so it is frozen, fields added later included.
 fn ensure_sent_spec_edit(input: &UpdateSpecInput) -> Result<(), AppError> {
-    let frozen = input.final_spec.is_some()
-        || input.generated_tasks.is_some()
-        || input.brief.is_some()
-        || input.agent_type.is_some()
-        || input.agent_model.is_some()
-        || input.agent_effort.is_some();
-    if frozen {
+    let title_only = UpdateSpecInput { title: input.title.clone(), ..Default::default() };
+    if *input != title_only {
         return Err(AppError::Conflict(
             "This spec was sent to Tasks: only its title can change.".to_string(),
         ));

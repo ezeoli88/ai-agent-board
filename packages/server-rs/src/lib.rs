@@ -2092,26 +2092,55 @@ mod router_tests {
         }
 
         /// A chain of `n` tasks whose T001 is committed and whose T002 run
-        /// failed: the spec `failed`, the checkout clean on the spec branch at
-        /// T001's commit. Returns the spec id, its tasks and T001's commit.
-        async fn failed_at_t002(state: &AppState, repo: &TestRepo, n: usize) -> (String, Vec<Task>, String) {
+        /// ended `ended` (`failed` or `canceled`), so the listener stopped the
+        /// spec (`failed` or `cancelled`). The checkout is clean on the spec
+        /// branch at T001's commit. Returns the spec id, its tasks and T001's
+        /// commit.
+        async fn stopped_at_t002(
+            state: &AppState,
+            repo: &TestRepo,
+            n: usize,
+            ended: TaskStatus,
+        ) -> (String, Vec<Task>, String) {
             let (id, tasks, _) = sent_chain(state, repo, n).await;
             routes::spec_chain::advance_chain(state, &id).await;
             let sha1 = commit_task(state, repo, &tasks[0]).await;
             run_finished(state, &tasks[0].id).await;
             assert_eq!(load_task(state, &tasks[1].id).await.status, TaskStatus::Coding);
-            // T002's run ends as its completion handler records a failure.
-            let t2 = tasks[1].id.clone();
-            let recorded = state
+            // T002's run ends as its completion handler records it.
+            let (t2, status) = (tasks[1].id.clone(), ended.as_str());
+            let changed = state
                 .db
-                .call(move |conn| spec_chain_service::record_task_failed(conn, &t2, "Tests failed."))
+                .call(move |conn| {
+                    Ok(conn.execute(
+                        "UPDATE tasks SET status = ?2 WHERE id = ?1 AND status = 'coding'",
+                        rusqlite::params![t2, status],
+                    )?)
+                })
                 .await
                 .unwrap();
-            assert!(recorded);
+            assert_eq!(changed, 1);
             state.agent_service.untrack_for_test(&tasks[1].id).await;
             run_finished(state, &tasks[1].id).await;
-            assert_eq!(load_spec(state, &id).await.status, SpecStatus::Failed);
+            let spec = load_spec(state, &id).await;
+            assert!(matches!(spec.status, SpecStatus::Failed | SpecStatus::Cancelled), "{}", spec.status);
             (id, tasks, sha1)
+        }
+
+        /// [`stopped_at_t002`] with T002 `failed`: the spec is `failed`.
+        async fn failed_at_t002(state: &AppState, repo: &TestRepo, n: usize) -> (String, Vec<Task>, String) {
+            stopped_at_t002(state, repo, n, TaskStatus::Failed).await
+        }
+
+        /// A one-task chain whose T001 is committed, stopped `failed` before
+        /// its verification (as a restart leaves it): the next step is
+        /// Verify. Returns the spec id and T001's commit.
+        async fn done_but_stopped(state: &AppState, repo: &TestRepo) -> (String, String) {
+            let (id, tasks, _) = sent_chain(state, repo, 1).await;
+            routes::spec_chain::advance_chain(state, &id).await;
+            let sha1 = commit_task(state, repo, &tasks[0]).await;
+            stop_failed(state, &id).await;
+            (id, sha1)
         }
 
         /// What a refused request must leave as it was.
@@ -2252,14 +2281,69 @@ mod router_tests {
         }
 
         #[tokio::test]
+        async fn resume_of_a_canceled_task_with_no_body_runs_it_again() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, sha1) = stopped_at_t002(&state, &repo, 2, TaskStatus::Canceled).await;
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Cancelled);
+
+            // No body and no content type at all.
+            let (status, body) =
+                call(&state, Method::POST, &format!("/api/specs/{id}/resume"), None).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "generating");
+            let t2 = load_task(&state, &tasks[1].id).await;
+            assert_eq!(t2.status, TaskStatus::Coding);
+            assert_eq!(t2.run_note, None);
+            assert_eq!(t2.base_commit.as_deref(), Some(sha1.as_str()));
+            let starts = captured(&state);
+            assert_eq!(starts.len(), 3);
+            assert_eq!(starts[2].entity_id, t2.id);
+        }
+
+        #[tokio::test]
+        async fn resume_at_the_verification_with_a_dirty_checkout_is_refused() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _) = done_but_stopped(&state, &repo).await;
+            repo.write("notes.txt", "the user's work\n");
+            let before = snapshot(&state, &repo, &id).await;
+
+            let (status, body) = post_resume(&state, &id, json!({})).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "DIRTY_TREE");
+            assert_eq!(body["details"], json!([{ "field": "files", "message": "notes.txt" }]));
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            // No PR card was created and no verification started.
+            assert_eq!(before.tasks.len(), 1);
+            assert_eq!(load_spec(&state, &id).await.pr_task_id, None);
+        }
+
+        #[tokio::test]
+        async fn resume_at_the_verification_off_the_spec_branch_is_refused() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _) = done_but_stopped(&state, &repo).await;
+            repo.git(&["switch", "-q", "main"]);
+            let before = snapshot(&state, &repo, &id).await;
+
+            let (status, body) = post_resume(&state, &id, json!({ "keep_changes": true })).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "WRONG_BRANCH");
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            assert_eq!(before.tasks.len(), 1);
+            assert_eq!(load_spec(&state, &id).await.pr_task_id, None);
+        }
+
+        #[tokio::test]
         async fn resume_with_every_task_done_creates_the_pr_card() {
             let repo = TestRepo::new();
             let state = chain_state(&repo).await;
-            let (id, tasks, _) = sent_chain(&state, &repo, 1).await;
-            routes::spec_chain::advance_chain(&state, &id).await;
-            commit_task(&state, &repo, &tasks[0]).await;
             // The server stopped after T001's commit, before the verification.
-            stop_failed(&state, &id).await;
+            let (id, _) = done_but_stopped(&state, &repo).await;
 
             let (status, body) = post_resume(&state, &id, json!({})).await;
 
@@ -2333,6 +2417,7 @@ mod router_tests {
             let before = snapshot(&state, &repo, &id).await;
             let (status, body) = post_resume(&state, &id, json!({})).await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["message"], "The spec's PR card exists: continue from the card.");
             assert_eq!(snapshot(&state, &repo, &id).await, before);
             assert_eq!(before.status, SpecStatus::Failed);
         }
@@ -2463,11 +2548,14 @@ mod router_tests {
                 .await;
                 let path = format!("/api/specs/{id}");
 
+                // Every field a body can set, other than the title.
                 for edit in [
                     json!({ "final_spec": "# Changed" }),
                     json!({ "agent_type": "codex" }),
                     json!({ "agent_model": null }),
                     json!({ "agent_effort": "high" }),
+                    json!({ "task_id": "task-9" }),
+                    json!({ "approved_at": "2026-12-11T00:00:00Z" }),
                     json!({ "title": "Renamed", "agent_type": null }),
                 ] {
                     let (code, body) = call(&state, Method::PATCH, &path, Some(edit.clone())).await;

@@ -191,10 +191,12 @@ pub(crate) struct ResumeBody {
 ///    checked so a running chain's files are not reported as the user's;
 /// 3. the chain has a step to run: once its PR card exists, the card carries
 ///    on (409);
-/// 4. for the next task: it is not running (409), the repository has a local
-///    checkout (400), and the checkout is on the spec branch at the previous
-///    task's commit (or the base), with no uncommitted changes unless
-///    `keep_changes` (409 `WRONG_BRANCH` / `HEAD_MOVED` / `DIRTY_TREE`).
+/// 4. the next task is not running (409);
+/// 5. the repository has a local checkout (400), on the spec branch at the
+///    step's head (the previous task's commit, or the base, for a task; the
+///    last task's commit for the verification), with no uncommitted changes
+///    unless `keep_changes` (409 `WRONG_BRANCH` / `HEAD_MOVED` /
+///    `DIRTY_TREE`).
 ///
 /// Only then is the chain claimed (`generating`, re-checking 1 and 2
 /// atomically) and the step run as [`advance_chain`] runs it: the task, with
@@ -213,11 +215,16 @@ pub(crate) async fn resume_spec(
     let chain = load_chain(&state, &id).await?;
     spec_chain_service::ensure_stopped(&chain.spec)?;
     let (repository_id, spec_id) = (chain.spec.repository_id.clone(), id.clone());
-    let step = state
+    let (step, tip) = state
         .db
         .call(move |conn| {
             spec_chain_service::ensure_no_other_chain_running(conn, &repository_id, &spec_id)?;
-            spec_chain_service::next_step(conn, &spec_id)
+            let step = spec_chain_service::next_step(conn, &spec_id)?;
+            let tip = match step {
+                ChainStep::Verify => spec_chain_service::chain_tip(conn, &spec_id)?,
+                _ => None,
+            };
+            Ok((step, tip))
         })
         .await?;
 
@@ -227,16 +234,12 @@ pub(crate) async fn resume_spec(
                 let label = task.spec_order.map_or_else(|| task.title.clone(), task_label);
                 return Err(AppError::Conflict(format!("Task {label} is already running.")));
             }
-            let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
-            if keep_changes {
-                checkout_git::ensure_on_branch(repo, branch, Some(&expected_head)).await?;
-            } else {
-                checkout_git::ensure_clean_on_branch(repo, branch, Some(&expected_head)).await?;
-            }
+            ensure_resumable_checkout(&chain, Some(&expected_head), keep_changes).await?;
             claim_chain(&state, &id).await?;
             start_task_run(&state, &chain, &task, &expected_head, note.as_deref()).await;
         }
         ChainStep::Verify => {
+            ensure_resumable_checkout(&chain, tip.as_deref(), keep_changes).await?;
             claim_chain(&state, &id).await?;
             start_verification(&state, &chain).await;
         }
@@ -249,6 +252,23 @@ pub(crate) async fn resume_spec(
 
     let resumed = Spec { status: SpecStatus::Generating, ..chain.spec };
     Ok(Json(stored_spec(&state, resumed).await))
+}
+
+/// Resume's check of the checkout, before it claims the chain: on the spec
+/// branch at `head` (the next task's expected head, or the chain's tip for the
+/// verification), with no uncommitted changes unless `keep_changes`. 400
+/// without a checkout, else the precondition's 409.
+async fn ensure_resumable_checkout(
+    chain: &Chain,
+    head: Option<&str>,
+    keep_changes: bool,
+) -> Result<(), AppError> {
+    let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
+    if keep_changes {
+        checkout_git::ensure_on_branch(repo, branch, head).await
+    } else {
+        checkout_git::ensure_clean_on_branch(repo, branch, head).await
+    }
 }
 
 /// Claims a stopped chain (`generating`), announced.
