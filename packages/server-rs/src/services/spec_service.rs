@@ -673,13 +673,18 @@ pub const AGENT_STILL_THINKING: &str =
     "The agent is still thinking. Wait for its question before answering.";
 
 /// A refine run starts from `draft` (never run) or retries after `failed` or
-/// `cancelled`. A `ready` spec is waiting for the user's answer or for the
+/// `cancelled`. A `ready` spec also starts when it never had a refine turn
+/// (no messages, no brief): specs created before the spec-driven flow. A
+/// `ready` spec that did have one waits for the user's answer or for the
 /// brief to be confirmed; a `generating` one already has a run.
-pub fn ensure_can_start_refine(status: &SpecStatus) -> Result<(), AppError> {
-    match status {
+pub fn ensure_can_start_refine(spec: &Spec) -> Result<(), AppError> {
+    let never_started = spec.refine_messages.is_empty()
+        && spec.brief.as_deref().map_or(true, |b| b.trim().is_empty());
+    match spec.status {
         SpecStatus::Draft | SpecStatus::Failed | SpecStatus::Cancelled => Ok(()),
-        other => Err(AppError::Validation(format!(
-            "Cannot refine spec with status: {other}. Valid statuses: draft, failed, cancelled"
+        SpecStatus::Ready if never_started => Ok(()),
+        ref other => Err(AppError::Validation(format!(
+            "Cannot refine spec with status: {other}. Valid statuses: draft, failed, cancelled, or ready before the first refine turn"
         ))),
     }
 }
@@ -697,7 +702,7 @@ pub struct StartedRefineTurn {
 /// between the check and the claim: requires stage `refine` and no run in
 /// progress, appends the user's `answer` if given (the feedback path), and
 /// sets the status `generating`. Without an answer (start / retry) the status
-/// must also be `draft`, `failed` or `cancelled`.
+/// must also pass [`ensure_can_start_refine`].
 ///
 /// Callers do the slow work (agent validation, attachment reads) first, then
 /// call this, then start the agent and put `previous_status` back if the
@@ -721,7 +726,7 @@ pub fn begin_refine_turn(
             return Err(AppError::Conflict(AGENT_STILL_THINKING.to_string()));
         }
         Some(_) => {}
-        None => ensure_can_start_refine(&spec.status)?,
+        None => ensure_can_start_refine(&spec)?,
     }
 
     let previous_status = spec.status.clone();
@@ -1714,16 +1719,63 @@ mod tests {
     }
 
     #[test]
-    fn ensure_can_start_refine_allows_start_and_retry_only() {
+    fn ensure_can_start_refine_allows_start_retry_and_never_started_ready() {
+        let conn = migrated_db();
         for status in [SpecStatus::Draft, SpecStatus::Failed, SpecStatus::Cancelled] {
-            assert!(ensure_can_start_refine(&status).is_ok(), "{status}");
+            let spec = spec_with_status(&conn, status.clone());
+            assert!(ensure_can_start_refine(&spec).is_ok(), "{status}");
         }
-        for status in [SpecStatus::Ready, SpecStatus::Generating] {
-            assert!(
-                matches!(ensure_can_start_refine(&status), Err(AppError::Validation(_))),
-                "{status}"
-            );
-        }
+        // Legacy: ready, no refine messages, no brief.
+        let legacy = spec_with_status(&conn, SpecStatus::Ready);
+        assert!(ensure_can_start_refine(&legacy).is_ok());
+        // Ready after the agent asked a question.
+        let asked = spec_with_status(&conn, SpecStatus::Ready);
+        let asked = append_refine_message(&conn, &asked.id, RefineRole::Agent, "Q1?").unwrap();
+        assert!(matches!(ensure_can_start_refine(&asked), Err(AppError::Validation(_))));
+        // Ready with a brief.
+        let briefed = spec_with_status(&conn, SpecStatus::Ready);
+        let briefed = update_spec(
+            &conn,
+            &briefed.id,
+            &UpdateSpecInput { brief: Some(Some("# Brief".into())), ..Default::default() },
+        )
+        .unwrap();
+        assert!(matches!(ensure_can_start_refine(&briefed), Err(AppError::Validation(_))));
+        // Generating.
+        let running = spec_with_status(&conn, SpecStatus::Generating);
+        assert!(matches!(ensure_can_start_refine(&running), Err(AppError::Validation(_))));
+    }
+
+    #[test]
+    fn begin_refine_turn_starts_a_legacy_ready_spec_without_messages() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Ready);
+        update_spec(
+            &conn,
+            &spec.id,
+            &UpdateSpecInput { draft_spec: Some(Some("# Draft".into())), ..Default::default() },
+        )
+        .unwrap();
+
+        let started = begin_refine_turn(&conn, &spec.id, None).unwrap();
+
+        assert_eq!(started.previous_status, SpecStatus::Ready);
+        assert_eq!(started.spec.status, SpecStatus::Generating);
+        assert!(started.spec.refine_messages.is_empty());
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().status, SpecStatus::Generating);
+    }
+
+    #[test]
+    fn begin_refine_turn_without_answer_rejects_ready_after_a_question() {
+        let conn = migrated_db();
+        let spec = spec_with_status(&conn, SpecStatus::Ready);
+        let before = append_refine_message(&conn, &spec.id, RefineRole::Agent, "Q1?").unwrap();
+
+        assert!(matches!(begin_refine_turn(&conn, &spec.id, None), Err(AppError::Validation(_))));
+
+        let after = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(after.status, SpecStatus::Ready);
+        assert_eq!(after.refine_messages, before.refine_messages);
     }
 
     #[test]
@@ -1808,8 +1860,9 @@ mod tests {
             assert_eq!(started.spec.status, SpecStatus::Generating);
             assert!(started.spec.refine_messages.is_empty());
         }
-        // A ready spec waits for the user's answer or confirmation.
+        // A ready spec that already had a turn waits for the user's answer.
         let ready = spec_with_status(&conn, SpecStatus::Ready);
+        append_refine_message(&conn, &ready.id, RefineRole::Agent, "Q1?").unwrap();
         assert!(matches!(begin_refine_turn(&conn, &ready.id, None), Err(AppError::Validation(_))));
         assert_eq!(get_spec_by_id(&conn, &ready.id).unwrap().status, SpecStatus::Ready);
     }

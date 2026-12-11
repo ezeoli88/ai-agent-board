@@ -372,7 +372,7 @@ async fn refine_spec(
     // Validate status (in stage refine `begin_refine_turn` checks it again,
     // atomically, after the slow lookups below).
     if spec.stage == SpecStage::Refine {
-        spec_service::ensure_can_start_refine(&spec.status)?;
+        spec_service::ensure_can_start_refine(&spec)?;
     } else if spec.status != SpecStatus::Draft
         && spec.status != SpecStatus::Generating
         && !(spec.status == SpecStatus::Ready && spec.task_id.is_none())
