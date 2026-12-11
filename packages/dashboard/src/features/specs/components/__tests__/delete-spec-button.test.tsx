@@ -1,17 +1,13 @@
 import { createMockSpec } from '@/test/fixtures'
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
 import { screen, waitFor, within } from '@/test/test-utils'
 import { renderWithProviders, renderWithRouterProviders, userEvent } from '@/test/test-utils'
 import { http, HttpResponse } from 'msw'
 import { toast } from 'sonner'
 import { server } from '@/test/msw-server'
 import { SPEC_STATUS_LABELS, type Spec, type SpecStatus } from '../../types'
-import { deriveSpecBoardStatus, type SpecWithBoardStatus } from '../../types/board'
-import { useSpecUIStore } from '../../stores/spec-ui-store'
-import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import { DeleteSpecButton } from '../delete-spec-button'
-import { SpecBoardCard } from '../spec-board-card'
-import { SpecDrawer } from '../spec-drawer'
+import { SpecPanel } from '../workspace/spec-panel'
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -140,9 +136,9 @@ describe('DeleteSpecButton', () => {
   })
 })
 
-describe('SpecDrawer — Delete control', () => {
+describe('SpecPanel — Delete control', () => {
   beforeAll(() => {
-    // jsdom does not implement scrollIntoView (used by SpecChat auto-scroll).
+    // jsdom does not implement scrollIntoView (used by the refine conversation).
     if (!Element.prototype.scrollIntoView) {
       Element.prototype.scrollIntoView = () => {}
     }
@@ -150,18 +146,21 @@ describe('SpecDrawer — Delete control', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    useSpecUIStore.setState({ drawerSpecId: 'spec-1' })
+    server.use(http.get('*/api/specs/:id/attachments', () => HttpResponse.json([])))
   })
 
-  afterEach(() => {
-    useSpecUIStore.setState({ drawerSpecId: null })
-  })
+  function renderPanel() {
+    return renderWithRouterProviders(<SpecPanel specId="spec-1" />, {
+      routePath: '/specs/$specId',
+      initialEntry: '/specs/spec-1',
+    })
+  }
 
   it.each<SpecStatus>(['draft', 'failed', 'cancelled', 'ready'])(
     'shows the control when the spec is %s and has no task',
     async (status) => {
       mockSpecApi(status)
-      renderWithRouterProviders(<SpecDrawer />)
+      renderPanel()
 
       expect(await screen.findByText(SPEC_STATUS_LABELS[status])).toBeInTheDocument()
       expect(screen.getByRole('button', { name: /delete/i })).toBeInTheDocument()
@@ -170,7 +169,7 @@ describe('SpecDrawer — Delete control', () => {
 
   it('hides the control while the agent is generating (Stop agent is shown instead)', async () => {
     mockSpecApi('generating')
-    renderWithRouterProviders(<SpecDrawer />)
+    renderPanel()
 
     expect(await screen.findByRole('button', { name: /stop agent/i })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /delete/i })).not.toBeInTheDocument()
@@ -178,87 +177,22 @@ describe('SpecDrawer — Delete control', () => {
 
   it('shows the control when a task was created from the spec (the task stays)', async () => {
     mockSpecApi('ready', 'task-1')
-    renderWithRouterProviders(<SpecDrawer />)
+    renderPanel()
 
     expect(await screen.findByText(SPEC_STATUS_LABELS.ready)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /delete/i })).toBeInTheDocument()
   })
 
-  it('closes the drawer after deleting the spec', async () => {
+  it('goes back to the spec list after deleting the spec', async () => {
     const api = mockSpecApi('draft')
     const user = userEvent.setup()
-    renderWithRouterProviders(<SpecDrawer />)
+    const { router } = renderPanel()
 
     const dialog = await openConfirmDialog(user)
     await user.click(within(dialog).getByRole('button', { name: /delete spec/i }))
 
-    await waitFor(() => expect(useSpecUIStore.getState().drawerSpecId).toBeNull())
+    await waitFor(() => expect(router.state.location.pathname).toBe('/specs'))
     expect(api.deleteCalls).toBe(1)
     expect(toast.success).toHaveBeenCalledWith('Spec deleted')
-  })
-})
-
-describe('SpecBoardCard — Delete control', () => {
-  function boardSpec(status: SpecStatus, taskId: string | null = null): SpecWithBoardStatus {
-    const spec = buildSpec(status, taskId)
-    return {
-      ...spec,
-      boardStatus: deriveSpecBoardStatus(spec),
-      resultState: taskId ? 'missing_task' : null,
-      linkedTask: undefined,
-      linkedTaskMissing: !!taskId,
-    }
-  }
-
-  beforeEach(() => {
-    vi.clearAllMocks()
-    useSpecUIStore.setState({ drawerSpecId: null })
-    useTaskUIStore.setState({ drawerTaskId: null })
-  })
-
-  it.each<[string, SpecStatus, string | null]>([
-    ['draft', 'draft', null],
-    ['failed', 'failed', null],
-    ['ready', 'ready', null],
-    ['result (task created from it)', 'ready', 'task-1'],
-  ])('shows the control on a %s card', (_label, status, taskId) => {
-    renderWithProviders(<SpecBoardCard spec={boardSpec(status, taskId)} />)
-
-    expect(screen.getByRole('button', { name: 'Delete spec' })).toBeInTheDocument()
-  })
-
-  it('hides the control while the agent is generating', () => {
-    renderWithProviders(<SpecBoardCard spec={boardSpec('generating')} />)
-
-    expect(screen.queryByRole('button', { name: 'Delete spec' })).not.toBeInTheDocument()
-  })
-
-  it('deletes after confirmation without opening the spec drawer', async () => {
-    const api = mockSpecApi('draft')
-    const user = userEvent.setup()
-    renderWithProviders(<SpecBoardCard spec={boardSpec('draft')} />)
-
-    await user.click(screen.getByRole('button', { name: 'Delete spec' }))
-    const dialog = await screen.findByRole('alertdialog')
-    await user.click(within(dialog).getByRole('button', { name: /delete spec/i }))
-
-    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Spec deleted'))
-    expect(api.deleteCalls).toBe(1)
-    expect(useSpecUIStore.getState().drawerSpecId).toBeNull()
-    expect(useTaskUIStore.getState().drawerTaskId).toBeNull()
-  })
-
-  it('keeps the card when the user cancels', async () => {
-    const api = mockSpecApi('draft')
-    const user = userEvent.setup()
-    renderWithProviders(<SpecBoardCard spec={boardSpec('draft')} />)
-
-    await user.click(screen.getByRole('button', { name: 'Delete spec' }))
-    const dialog = await screen.findByRole('alertdialog')
-    await user.click(within(dialog).getByRole('button', { name: /keep spec/i }))
-
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
-    expect(api.deleteCalls).toBe(0)
-    expect(useSpecUIStore.getState().drawerSpecId).toBeNull()
   })
 })

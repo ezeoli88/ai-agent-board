@@ -47,8 +47,8 @@ vi.mock('@/app/settings/page', () => ({
   default: () => <div data-testid="settings-page">Settings Page</div>,
 }))
 
-// The spec pages pull in the Markdown renderer, whose import alone can take
-// several seconds under a parallel test run.
+// Both spec pages render SpecsWorkspace, which pulls in the Markdown renderer,
+// whose import alone can take several seconds under a parallel test run.
 vi.mock('@/app/specs/page', () => ({
   default: () => <div data-testid="specs-page">Specs Page</div>,
 }))
@@ -171,6 +171,22 @@ describe('Router guards', () => {
       await waitFor(
         () => {
           expect(screen.getByTestId('repos-page')).toBeInTheDocument()
+        },
+        { timeout: 5000 },
+      )
+    })
+
+    it.each([
+      ['/specs', 'specs-page'],
+      ['/specs/s1', 'spec-detail-page'],
+    ])('routes %s to its specs page (sibling routes, same screen)', async (path, testId) => {
+      mockReposEndpoint([{ id: 'repo-1', name: 'test-repo' }])
+
+      await renderRouter(path)
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId(testId)).toBeInTheDocument()
         },
         { timeout: 5000 },
       )

@@ -9,18 +9,14 @@ interface SpecUIState {
   statusFilter: SpecStatus[]
   setStatusFilter: (statuses: SpecStatus[]) => void
 
-  // Drawer state (ephemeral, not persisted)
-  drawerSpecId: string | null
-  openDrawer: (specId: string) => void
-  closeDrawer: () => void
-
   // Create modal state (ephemeral, not persisted)
   isCreateModalOpen: boolean
   openCreateModal: () => void
   closeCreateModal: () => void
 }
 
-// Only persist filter preferences
+// Only persist filter preferences. The open spec lives in the URL
+// (/specs/$specId), not here.
 interface PersistedState {
   statusFilter: SpecStatus[]
 }
@@ -31,11 +27,6 @@ export const useSpecUIStore = create<SpecUIState>()(
       // Filter state
       statusFilter: [],
       setStatusFilter: (statuses) => set({ statusFilter: statuses }),
-
-      // Drawer state
-      drawerSpecId: null,
-      openDrawer: (specId) => set({ drawerSpecId: specId }),
-      closeDrawer: () => set({ drawerSpecId: null }),
 
       // Create modal state
       isCreateModalOpen: false,

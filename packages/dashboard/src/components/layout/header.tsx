@@ -1,6 +1,6 @@
 'use client'
 
-import { Link, useLocation, useNavigate } from '@tanstack/react-router'
+import { Link, useLocation } from '@tanstack/react-router'
 import { Plus, Layers, Settings } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ThemeToggle } from './theme-toggle'
@@ -9,7 +9,6 @@ import { useSpecUIStore } from '@/features/specs/stores/spec-ui-store'
 
 export function Header() {
   const { pathname } = useLocation()
-  const navigate = useNavigate()
   const openCreateTask = useTaskUIStore((state) => state.openCreateModal)
   const openCreateSpec = useSpecUIStore((state) => state.openCreateModal)
 
@@ -17,18 +16,9 @@ export function Header() {
   const inSpecs = pathname === '/specs' || pathname.startsWith('/specs/')
   const createLabel = inSpecs ? 'New Spec' : 'New Task'
 
-  const handleCreate = () => {
-    if (!inSpecs) {
-      openCreateTask()
-      return
-    }
-    // The New Spec dialog is mounted on the specs board only, so a spec's own
-    // page goes back to the board, where the dialog opens.
-    if (pathname !== '/specs') {
-      navigate({ to: '/specs' })
-    }
-    openCreateSpec()
-  }
+  // The specs workspace mounts the New Spec dialog on /specs and on
+  // /specs/$specId alike, so it opens in place.
+  const handleCreate = inSpecs ? openCreateSpec : openCreateTask
 
   return (
     <header className="sticky top-0 z-50 w-full border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">

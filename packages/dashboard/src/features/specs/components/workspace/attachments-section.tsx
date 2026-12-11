@@ -9,22 +9,11 @@ import {
   useUploadSpecAttachments,
   useDeleteSpecAttachment,
 } from '../../hooks/use-spec-attachments'
-import { MAX_ATTACHMENT_BYTES, ALLOWED_ATTACHMENT_EXTENSIONS } from '../../types'
+import { ATTACHMENT_ACCEPT, checkAttachmentFiles, formatFileSize } from '../../lib/attachment-files'
 
 interface AttachmentsSectionProps {
   specId: string
   disabled?: boolean
-}
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
-
-function extensionOf(filename: string): string {
-  const dot = filename.lastIndexOf('.')
-  return dot === -1 ? '' : filename.slice(dot).toLowerCase()
 }
 
 /** Reference files for the agent. Invalid files are rejected here, before any upload. */
@@ -37,19 +26,11 @@ export function AttachmentsSection({ specId, disabled = false }: AttachmentsSect
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files ?? [])
     e.target.value = '' // permite volver a elegir el mismo archivo
-    const valid: File[] = []
-    for (const file of picked) {
-      if (!(ALLOWED_ATTACHMENT_EXTENSIONS as readonly string[]).includes(extensionOf(file.name))) {
-        toast.error(`${file.name}: file type not allowed (${ALLOWED_ATTACHMENT_EXTENSIONS.join(', ')})`)
-      } else if (file.size > MAX_ATTACHMENT_BYTES) {
-        toast.error(`${file.name}: larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`)
-      } else {
-        valid.push(file)
-      }
-    }
-    if (valid.length === 0) return
+    const { accepted, rejected } = checkAttachmentFiles(picked)
+    for (const { message } of rejected) toast.error(message)
+    if (accepted.length === 0) return
     upload.mutate(
-      { id: specId, files: valid },
+      { id: specId, files: accepted },
       { onError: (err) => toast.error(err.message) },
     )
   }
@@ -67,7 +48,7 @@ export function AttachmentsSection({ specId, disabled = false }: AttachmentsSect
               <span className="min-w-0 flex-1 truncate" title={a.filename}>
                 {a.filename}
               </span>
-              <span className="text-xs text-muted-foreground">{formatSize(a.size_bytes)}</span>
+              <span className="text-xs text-muted-foreground">{formatFileSize(a.size_bytes)}</span>
               <Button
                 type="button"
                 variant="ghost"
@@ -105,7 +86,7 @@ export function AttachmentsSection({ specId, disabled = false }: AttachmentsSect
           className="sr-only"
           aria-label="Add files"
           tabIndex={-1}
-          accept={ALLOWED_ATTACHMENT_EXTENSIONS.join(',')}
+          accept={ATTACHMENT_ACCEPT}
           disabled={disabled || upload.isPending}
           onChange={handleChange}
         />

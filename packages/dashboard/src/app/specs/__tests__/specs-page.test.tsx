@@ -5,17 +5,25 @@ import { server } from '@/test/msw-server'
 import { createMockTask } from '@/test/fixtures'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import SpecsPage from '../page'
+import SpecDetailPage from '../[specId]/page'
 
-// The spec board, spec drawer and New Spec dialog have their own tests; stub
-// them so this file covers what the page itself mounts.
+// The specs workspace has its own tests; stub it so this file covers what the
+// pages themselves mount.
 vi.mock('@/features/specs', () => ({
-  SpecBoardView: () => <div data-testid="spec-board" />,
-  SpecDrawer: () => null,
-  CreateSpecDialog: () => null,
+  SpecsWorkspace: () => <div data-testid="specs-workspace" />,
 }))
 
 describe('SpecsPage', () => {
-  it('shows the task drawer that a Result card opens for its linked task', async () => {
+  it.each([
+    ['/specs', '/specs', SpecsPage],
+    ['/specs/$specId', '/specs/s1', SpecDetailPage],
+  ])('%s renders the specs workspace', async (routePath, initialEntry, Page) => {
+    renderWithRouterProviders(<Page />, { routePath, initialEntry })
+
+    expect(await screen.findByTestId('specs-workspace')).toBeInTheDocument()
+  })
+
+  it('shows the task drawer that "View task" opens for a sent spec', async () => {
     const task = createMockTask({
       id: 'task-1',
       status: 'draft',
@@ -29,7 +37,10 @@ describe('SpecsPage', () => {
     )
     useTaskUIStore.getState().openDrawer('task-1')
 
-    renderWithRouterProviders(<SpecsPage />, { routePath: '/specs', initialEntry: '/specs' })
+    renderWithRouterProviders(<SpecDetailPage />, {
+      routePath: '/specs/$specId',
+      initialEntry: '/specs/s1',
+    })
 
     expect(await screen.findByRole('dialog')).toBeInTheDocument()
     expect(await screen.findByText('Migrate the backend to Java')).toBeInTheDocument()

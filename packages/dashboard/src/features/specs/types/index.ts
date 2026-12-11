@@ -38,4 +38,3 @@ export const SPEC_STATUS_COLORS: Record<SpecStatus, string> = {
   cancelled: 'bg-gray-500/10 text-gray-400',
 }
 
-export * from './board'
