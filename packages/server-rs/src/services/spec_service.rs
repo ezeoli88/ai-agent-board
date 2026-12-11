@@ -477,6 +477,10 @@ pub async fn update_spec_status(
 /// Sets a spec's status (and draft, if given) unless it is `cancelled`, in
 /// one guarded UPDATE so a completion racing a user cancel cannot win.
 /// Returns whether a row was updated.
+///
+/// A new draft also clears the user's edit (`final_spec`): the run started
+/// from that edit (see `Spec::current_spec`), so its draft supersedes it, and
+/// the dashboard, which prefers `final_spec`, would otherwise keep hiding it.
 fn set_status_unless_cancelled(
     conn: &Connection,
     spec_id: &str,
@@ -485,7 +489,9 @@ fn set_status_unless_cancelled(
 ) -> Result<bool, AppError> {
     let changes = conn
         .execute(
-            "UPDATE specs SET status = ?1, draft_spec = COALESCE(?2, draft_spec), updated_at = datetime('now') \
+            "UPDATE specs SET status = ?1, draft_spec = COALESCE(?2, draft_spec), \
+             final_spec = CASE WHEN ?2 IS NULL THEN final_spec ELSE NULL END, \
+             updated_at = datetime('now') \
              WHERE id = ?3 AND status <> ?4",
             rusqlite::params![status.as_str(), draft_spec, spec_id, SpecStatus::Cancelled.as_str()],
         )
@@ -945,6 +951,42 @@ mod tests {
         let after = get_spec_by_id(&conn, &spec.id).unwrap();
         assert_eq!(after.status, SpecStatus::Ready);
         assert_eq!(after.draft_spec.as_deref(), Some("# Spec"));
+    }
+
+    /// A spec the user edited by hand, now being refined by the agent.
+    fn edited_spec_generating(conn: &Connection) -> Spec {
+        let spec = spec_with_status(conn, SpecStatus::Generating);
+        let update = UpdateSpecInput {
+            draft_spec: Some(Some("# Agent draft".to_string())),
+            final_spec: Some(Some("# Agent draft\n\nUser edit".to_string())),
+            ..Default::default()
+        };
+        update_spec(conn, &spec.id, &update).unwrap()
+    }
+
+    #[test]
+    fn test_completion_with_new_draft_replaces_the_user_edit() {
+        let conn = setup_db();
+        let spec = edited_spec_generating(&conn);
+
+        // The run started from the user's edit, so its draft supersedes it.
+        set_status_unless_cancelled(&conn, &spec.id, SpecStatus::Ready, Some("# Refined".into())).unwrap();
+
+        let after = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(after.draft_spec.as_deref(), Some("# Refined"));
+        assert_eq!(after.final_spec, None);
+    }
+
+    #[test]
+    fn test_completion_without_a_draft_keeps_the_user_edit() {
+        let conn = setup_db();
+        let spec = edited_spec_generating(&conn);
+
+        set_status_unless_cancelled(&conn, &spec.id, SpecStatus::Failed, None).unwrap();
+
+        let after = get_spec_by_id(&conn, &spec.id).unwrap();
+        assert_eq!(after.final_spec.as_deref(), Some("# Agent draft\n\nUser edit"));
+        assert_eq!(after.draft_spec.as_deref(), Some("# Agent draft"));
     }
 
     #[test]

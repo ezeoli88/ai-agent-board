@@ -27,7 +27,7 @@ use crate::agent::cli_prompts;
 use crate::agent::types::AgentType;
 use crate::agent::{APIRunnerOptions, CLIRunnerOptions, AgentEntityContext};
 use crate::error::AppError;
-use crate::models::spec::{CreateSpecInput, SpecStatus, UpdateSpecInput};
+use crate::models::spec::{CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
 use crate::services::agent_service::RunnerOptions;
 use crate::services::{repo_service, spec_service, task_service};
 use crate::utils::agent_validation;
@@ -288,23 +288,7 @@ async fn refine_spec(
         .unwrap_or("")
         .to_string();
 
-    // Build the prompt
-    let prompt = if let Some(ref current_spec) = spec.draft_spec {
-        // Has a previous draft — refine it
-        cli_prompts::build_spec_refine_prompt(
-            &spec.user_input,
-            current_spec,
-            repo_context.as_deref(),
-            Some(&cwd_str),
-        )
-    } else {
-        // First run — generate from scratch
-        cli_prompts::build_spec_prompt(
-            &spec.user_input,
-            repo_context.as_deref(),
-            Some(&cwd_str),
-        )
-    };
+    let prompt = refine_prompt(&spec, repo_context.as_deref(), &cwd_str);
 
     // Build runner options
     let runner_options = if agent_type.is_api_based() {
@@ -463,15 +447,7 @@ async fn send_feedback(
     let repo_context = build_repo_context(&repo);
     let cwd_str = workspace_path.to_str().unwrap_or("").to_string();
 
-    let current_spec = spec.draft_spec.as_deref().unwrap_or("");
-
-    let prompt = cli_prompts::build_spec_resume_prompt(
-        &spec.user_input,
-        current_spec,
-        &message,
-        repo_context.as_deref(),
-        Some(&cwd_str),
-    );
+    let prompt = resume_prompt(&spec, &message, repo_context.as_deref(), &cwd_str);
 
     let runner_options = if agent_type.is_api_based() {
         let api_key = state
@@ -876,6 +852,23 @@ async fn restore_status_after_failed_start(state: &AppState, id: &str, previous:
     }
 }
 
+/// The prompt for a refine run: improve the current spec, or write the first
+/// one when there is none yet.
+fn refine_prompt(spec: &Spec, repo_context: Option<&str>, cwd: &str) -> String {
+    match spec.current_spec() {
+        Some(current) => {
+            cli_prompts::build_spec_refine_prompt(&spec.user_input, current, repo_context, Some(cwd))
+        }
+        None => cli_prompts::build_spec_prompt(&spec.user_input, repo_context, Some(cwd)),
+    }
+}
+
+/// The prompt for a run relaunched with the user's feedback.
+fn resume_prompt(spec: &Spec, message: &str, repo_context: Option<&str>, cwd: &str) -> String {
+    let current = spec.current_spec().unwrap_or("");
+    cli_prompts::build_spec_resume_prompt(&spec.user_input, current, message, repo_context, Some(cwd))
+}
+
 /// Builds a repository context string from a Repository model.
 ///
 /// This mirrors the `build_repo_context` section in tasks.rs `resolve_workspace`.
@@ -910,3 +903,56 @@ fn build_repo_context(repo: &crate::models::repository::Repository) -> Option<St
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(draft: Option<&str>, edit: Option<&str>) -> Spec {
+        Spec {
+            id: "spec-1".into(),
+            repository_id: "repo-1".into(),
+            title: "Idea".into(),
+            user_input: "Idea".into(),
+            draft_spec: draft.map(String::from),
+            final_spec: edit.map(String::from),
+            agent_type: None,
+            agent_model: None,
+            agent_effort: None,
+            status: SpecStatus::Ready,
+            task_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            approved_at: None,
+        }
+    }
+
+    #[test]
+    fn refine_prompt_starts_from_the_users_edit() {
+        let prompt = refine_prompt(&spec(Some("OLD DRAFT"), Some("USER EDIT")), None, "/repo");
+        assert!(prompt.contains("USER EDIT"));
+        assert!(!prompt.contains("OLD DRAFT"));
+    }
+
+    #[test]
+    fn refine_prompt_uses_the_draft_when_there_is_no_edit() {
+        let prompt = refine_prompt(&spec(Some("OLD DRAFT"), None), None, "/repo");
+        assert!(prompt.contains("OLD DRAFT"));
+    }
+
+    #[test]
+    fn refine_prompt_writes_a_first_spec_when_there_is_none() {
+        let first = refine_prompt(&spec(None, None), None, "/repo");
+        let blank = refine_prompt(&spec(Some("   "), None), None, "/repo");
+        assert_eq!(blank, first);
+        assert!(!first.contains("Current Spec"));
+    }
+
+    #[test]
+    fn resume_prompt_starts_from_the_users_edit() {
+        let prompt = resume_prompt(&spec(Some("OLD DRAFT"), Some("USER EDIT")), "add tests", None, "/repo");
+        assert!(prompt.contains("USER EDIT"));
+        assert!(!prompt.contains("OLD DRAFT"));
+        assert!(prompt.contains("add tests"));
+    }
+}

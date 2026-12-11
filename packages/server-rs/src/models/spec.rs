@@ -65,6 +65,17 @@ pub struct Spec {
     pub approved_at: Option<String>,
 }
 
+impl Spec {
+    /// The spec as the dashboard shows it: the user's edit (`final_spec`) when
+    /// there is one, otherwise the agent's draft. The agent must work from this
+    /// same text, or it refines a version the user already changed. `None` when
+    /// that text is blank.
+    pub fn current_spec(&self) -> Option<&str> {
+        let text = self.final_spec.as_deref().or(self.draft_spec.as_deref())?;
+        (!text.trim().is_empty()).then_some(text)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSpecInput {
     pub repository_id: String,
