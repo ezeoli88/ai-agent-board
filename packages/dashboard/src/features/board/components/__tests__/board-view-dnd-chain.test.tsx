@@ -1,16 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act } from 'react'
-import { renderWithProviders, screen } from '@/test/test-utils'
+import { renderWithProviders } from '@/test/test-utils'
 import { createMockChainTask, createMockTask, resetTaskCounter } from '@/test/fixtures'
+import type { Task } from '@/features/tasks/types'
 import { BoardView } from '../board-view'
 import type { DragStartEvent, DragEndEvent } from '@dnd-kit/core'
 
 /**
- * The drag handler must ignore spec chain cards (the server starts them).
+ * The drag handler must ignore spec chain cards (the server starts them),
+ * while a standard draft dropped on In Progress still starts.
  *
  * Strategy: Mock @dnd-kit/core to capture the onDragStart and onDragEnd
  * callbacks passed to DndContext, then invoke them directly with test data
- * to verify the real handleDragEnd logic triggers startTask.mutate.
+ * to check whether the real handleDragEnd logic calls startTask.mutate.
  */
 
 // ---------------------------------------------------------------------------
@@ -57,14 +59,13 @@ vi.mock('@/features/tasks/hooks/use-start-task', () => ({
 }))
 
 const draftTask = createMockChainTask({ id: 'chain-draft', status: 'draft', title: 'Chain Draft' })
-const codingTask = createMockTask({ id: 'coding-1', status: 'coding', title: 'Coding Task' })
-void codingTask
+const standardDraft = createMockTask({ id: 'standard-draft', status: 'draft', title: 'Standard Draft' })
 
 vi.mock('../../hooks/use-board-tasks', () => ({
   useBoardTasks: () => ({
     columns: {
-      todo: [draftTask],
-      inProgress: [codingTask],
+      todo: [draftTask, standardDraft],
+      inProgress: [],
       inReview: [],
       done: [],
       failed: [],
@@ -75,11 +76,29 @@ vi.mock('../../hooks/use-board-tasks', () => ({
     error: null,
     totalTasks: 2,
     getColumnCount: (id: string) => {
-      const counts: Record<string, number> = { todo: 1, inProgress: 1 }
+      const counts: Record<string, number> = { todo: 2 }
       return counts[id] ?? 0
     },
   }),
 }))
+
+/** Drags `task` and drops it on the In Progress column. */
+function dropOnInProgress(task: Task) {
+  const active = { id: task.id, data: { current: { task } }, rect: { current: { initial: null, translated: null } } }
+
+  act(() => {
+    capturedOnDragStart!({ active } as unknown as DragStartEvent)
+  })
+  act(() => {
+    capturedOnDragEnd!({
+      active,
+      over: { id: 'inProgress', data: { current: undefined }, disabled: false, rect: null },
+      collisions: null,
+      delta: { x: 0, y: 0 },
+      activatorEvent: null,
+    } as unknown as DragEndEvent)
+  })
+}
 
 vi.mock('../board-header', () => ({
   BoardHeader: () => <div data-testid="board-header">Header</div>,
@@ -118,22 +137,19 @@ describe('BoardView drag handler and spec chain cards', () => {
     vi.clearAllMocks()
   })
 
+  it('starts a standard draft dropped on inProgress', () => {
+    renderWithProviders(<BoardView />)
+
+    dropOnInProgress(standardDraft)
+
+    expect(mockStartMutate).toHaveBeenCalledTimes(1)
+    expect(mockStartMutate).toHaveBeenCalledWith('standard-draft')
+  })
+
   it('does NOT start a draft spec task dropped on inProgress', () => {
     renderWithProviders(<BoardView />)
-    const active = { id: 'chain-draft', data: { current: { task: draftTask } }, rect: { current: { initial: null, translated: null } } }
 
-    act(() => {
-      capturedOnDragStart!({ active } as unknown as DragStartEvent)
-    })
-    act(() => {
-      capturedOnDragEnd!({
-        active,
-        over: { id: 'inProgress', data: { current: undefined }, disabled: false, rect: null },
-        collisions: null,
-        delta: { x: 0, y: 0 },
-        activatorEvent: null,
-      } as unknown as DragEndEvent)
-    })
+    dropOnInProgress(draftTask)
 
     expect(mockStartMutate).not.toHaveBeenCalled()
   })

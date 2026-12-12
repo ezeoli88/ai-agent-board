@@ -57,6 +57,13 @@ export function ChainProgress({ spec }: ChainProgressProps) {
   const stoppedTask =
     chain.find((t) => t.status === 'failed') ?? chain.find((t) => t.status !== 'done') ?? chain[chain.length - 1]
   const stoppedLabel = chainTaskLabel(stoppedTask.spec_order)
+  // Every task committed but the PR card was never made: the final checks failed to start, not a task.
+  const stoppedHeading =
+    spec.status === 'failed'
+      ? done === chain.length && !prTask
+        ? 'Final checks could not start'
+        : `Task ${stoppedLabel} failed`
+      : `Stopped at ${stoppedLabel}`
 
   const confirmCancel = () => {
     cancelChain.mutate(spec.id, {
@@ -94,9 +101,7 @@ export function ChainProgress({ spec }: ChainProgressProps) {
 
       {stopped && (
         <div role="alert" className="space-y-3 rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">
-          <p className="font-medium">
-            {spec.status === 'failed' ? `Task ${stoppedLabel} failed` : `Stopped at ${stoppedLabel}`}
-          </p>
+          <p className="font-medium">{stoppedHeading}</p>
           {stoppedTask.error && <p className="break-words text-muted-foreground">{stoppedTask.error}</p>}
           <div className="flex flex-wrap gap-2">
             <Button type="button" size="sm" onClick={() => setRetryOpen(true)}>

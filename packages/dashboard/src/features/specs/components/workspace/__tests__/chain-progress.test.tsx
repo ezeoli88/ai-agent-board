@@ -77,6 +77,16 @@ describe('SentStage chain view', () => {
     await waitFor(() => expect(body).toEqual({ note: 'use the helper', keep_changes: true }))
   })
 
+  it('failed with every task done and no PR card: says the final checks could not start', async () => {
+    mockTasks([t1(), t2({ status: 'done', commit_sha: '1234567abcdef' })])
+    renderWithProviders(<SentStage spec={chainSpec({ status: 'failed' })} />)
+
+    expect(await screen.findByText('Final checks could not start')).toBeInTheDocument()
+    expect(screen.queryByText(/Task T00\d failed/)).not.toBeInTheDocument()
+    expect(screen.getByText('2 of 2 tasks done')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+  })
+
   it('retry with a dirty checkout shows the file box; other refusals toast', async () => {
     mockTasks([t1(), t2({ status: 'failed' })])
     let code = 'DIRTY_TREE'
