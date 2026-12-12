@@ -23,9 +23,12 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
+#[cfg(windows)]
+use crate::agent::cli_runner::kill_process_tree;
 use crate::error::AppError;
 
 /// The checkout is on another branch, or on a detached HEAD.
@@ -51,6 +54,10 @@ const COMMIT_GUARD: &str = r#"test "$(git symbolic-ref -q HEAD)" = "$AGENT_BOARD
 const GUARD_REF: &str = "AGENT_BOARD_COMMIT_REF";
 /// The commit [`COMMIT_GUARD`] requires `HEAD` to be at.
 const GUARD_PARENT: &str = "AGENT_BOARD_COMMIT_PARENT";
+
+/// How long a push may take: long enough to answer a credential manager's
+/// window, but a prompt nobody sees must not hold the PR card forever.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Same per-file content limit as `agent_service::get_changed_file_list`.
 const MAX_CONTENT_SIZE: usize = 500_000;
@@ -517,11 +524,47 @@ pub(crate) async fn origin_url(repo: &Path) -> Result<Option<String>, AppError> 
 }
 
 /// Pushes `refs/heads/<name>` to the same ref on `origin` (never forced).
-/// Git never prompts for credentials (`GIT_TERMINAL_PROMPT=0`).
+/// Git never prompts for credentials on the terminal (`GIT_TERMINAL_PROMPT=0`);
+/// what may still wait for an answer (a credential manager, SSH) has
+/// [`PUSH_TIMEOUT`] to get it, then the push is stopped and fails. Pushing
+/// again is safe: it is the same ref.
 pub(crate) async fn push_branch(repo: &Path, name: &str) -> Result<(), AppError> {
+    push_branch_within(repo, name, PUSH_TIMEOUT).await
+}
+
+/// [`push_branch`] with its time limit, for tests.
+async fn push_branch_within(repo: &Path, name: &str, limit: Duration) -> Result<(), AppError> {
     let refspec = format!("refs/heads/{name}:refs/heads/{name}");
-    run_git_ok(repo, &["push", "origin", &refspec], "Push failed").await?;
-    Ok(())
+    let child = tokio::process::Command::from(git_command(repo, &["push", "origin", &refspec]))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| run_error("push", e))?;
+    #[cfg(windows)]
+    let pid = child.id();
+
+    // Pinned here, so the child outlives the timeout: it is dropped (and
+    // killed, if it still runs) only when this function returns.
+    let mut pushing = std::pin::pin!(child.wait_with_output());
+    let Ok(finished) = tokio::time::timeout(limit, &mut pushing).await else {
+        // Windows: git's children (its helpers, hooks, SSH) outlive it unless
+        // the whole tree is killed, which needs git still running.
+        #[cfg(windows)]
+        if let Some(pid) = pid {
+            let _ = tokio::task::spawn_blocking(move || kill_process_tree(pid)).await;
+        }
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "Push timed out after {} minutes. Check that git can reach origin without asking for credentials, then try again.",
+            PUSH_TIMEOUT.as_secs() / 60
+        )));
+    };
+    let output: GitOutput = finished.map_err(|e| run_error("push", e))?.into();
+    if output.ok() {
+        Ok(())
+    } else {
+        Err(output.failure("Push failed"))
+    }
 }
 
 /// Checks that the checkout is on `branch`, at `expected_head` when given, and
@@ -1369,6 +1412,40 @@ mod tests {
             remote_ref,
             format!("{sha}\trefs/heads/spec/push-test-1234abcd")
         );
+    }
+
+    #[tokio::test]
+    async fn a_push_that_hangs_is_stopped_and_reported() {
+        let remote = TestRepo::new_bare();
+        let (repo, _) = repo_on_spec_branch();
+        repo.git(&["remote", "add", "origin", remote.path().to_str().unwrap()]);
+        // Stands for a credential prompt nobody answers. It says it is alive
+        // every second, for at most 30.
+        repo.hook(
+            "pre-push",
+            "i=0\nwhile [ $i -lt 30 ]; do echo tick >> .git/ticks; sleep 1; i=$((i+1)); done\n",
+        );
+
+        let started = std::time::Instant::now();
+        let err = push_branch_within(repo.path(), SPEC, Duration::from_secs(3))
+            .await
+            .unwrap_err();
+
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+        assert!(matches!(err, AppError::Internal(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "Internal error: Push timed out after 5 minutes. Check that git can reach origin without asking for credentials, then try again."
+        );
+        assert_eq!(repo.git(&["ls-remote", "origin"]), "", "nothing was pushed");
+        // On Windows git's children are stopped with it.
+        #[cfg(windows)]
+        {
+            let ticks = || std::fs::read_to_string(repo.path().join(".git/ticks")).unwrap_or_default();
+            let at_timeout = ticks();
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            assert_eq!(ticks(), at_timeout, "the push's hook still runs");
+        }
     }
 
     // --- ensure_clean_on_branch / ensure_on_branch -------------------------

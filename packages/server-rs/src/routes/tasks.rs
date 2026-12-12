@@ -1235,6 +1235,24 @@ async fn open_pr(
     }
 }
 
+/// How long a spec's PR waits for its provider: the HTTP clients have no time
+/// limit of their own, and the card is held until the request ends.
+const PR_PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The result of `opening` a PR, or an error once `limit` has passed. The
+/// provider may still have created the PR by then.
+async fn answered_within<T>(
+    limit: Duration,
+    opening: impl std::future::Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    tokio::time::timeout(limit, opening).await.unwrap_or_else(|_| {
+        Err(AppError::Internal(anyhow::anyhow!(
+            "The PR provider did not answer within {} seconds. Check whether the PR was created before trying again.",
+            PR_PROVIDER_TIMEOUT.as_secs()
+        )))
+    })
+}
+
 /// Approve on the spec PR card (awaiting review, see [`guard_spec_task`]):
 /// pushes the spec branch by name and opens its PR into the spec's base
 /// branch. The checkout is never merged into, committed to or reconfigured.
@@ -1243,10 +1261,12 @@ async fn open_pr(
 /// (`CHAIN_RUNNING`, no checkout, `WRONG_BRANCH` / `HEAD_MOVED` /
 /// `DIRTY_TREE`) or the card can't be claimed (409). Then the card is
 /// `approved` and, in order: `origin` must be a GitHub or GitLab repository
-/// whose token is set; the branch is pushed; the PR is opened. Success: the
-/// card is `pr_created` with the PR's url and number. Any failure: the card
-/// returns to `awaiting_review` with the error (nothing was pushed when the
-/// provider or token is wrong).
+/// whose token is set; the branch is pushed; the PR is opened. Neither the
+/// push (`checkout_git::push_branch`) nor the provider
+/// ([`PR_PROVIDER_TIMEOUT`]) can hold the card forever. Success: the card is
+/// `pr_created` with the PR's url and number. Any failure: the card returns to
+/// `awaiting_review` with the error (nothing was pushed when the provider or
+/// token is wrong).
 pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<serde_json::Value>, AppError> {
     let id = card.id.clone();
     let spec_id = card
@@ -1286,7 +1306,9 @@ pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<
             .emit_log(&id, "info", &format!("Pushing {branch} to origin"), None)
             .await;
         checkout_git::push_branch(repo, branch).await?;
-        open_pr(state, &id, &target, branch, &base, &card.title, &spec_pr_body(&card, &tasks)).await
+        let body = spec_pr_body(&card, &tasks);
+        let opening = open_pr(state, &id, &target, branch, &base, &card.title, &body);
+        answered_within(PR_PROVIDER_TIMEOUT, opening).await
     }
     .await;
 
@@ -2810,5 +2832,31 @@ mod tests {
 
         card.verification = None;
         assert!(spec_pr_body(&card, &tasks).contains("No verification was recorded."));
+    }
+
+    #[tokio::test]
+    async fn a_pr_provider_that_does_not_answer_is_given_up() {
+        let silent = std::future::pending::<Result<(String, i64), AppError>>();
+        let given_up = answered_within(Duration::from_millis(20), silent);
+
+        let err = tokio::time::timeout(Duration::from_secs(5), given_up)
+            .await
+            .expect("still waiting for the provider")
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Internal error: The PR provider did not answer within 60 seconds. Check whether the PR was created before trying again."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pr_providers_answer_is_returned_as_it_is() {
+        let opened = answered_within(Duration::from_secs(5), async { Ok(("https://x/1".to_string(), 1)) }).await;
+        assert_eq!(opened.unwrap(), ("https://x/1".to_string(), 1));
+
+        let refused: Result<(), _> =
+            answered_within(Duration::from_secs(5), async { Err(AppError::Validation("No.".into())) }).await;
+        assert!(matches!(refused, Err(AppError::Validation(m)) if m == "No."));
     }
 }
