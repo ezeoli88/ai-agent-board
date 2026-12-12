@@ -12,6 +12,7 @@
 //! - `commit -a -e -m <message>` with the Agent Board identity and
 //!   [`COMMIT_GUARD`] as the editor, both passed per command. The guard itself
 //!   runs only `symbolic-ref -q HEAD` and `rev-parse -q --verify HEAD`
+//! - `cat-file commit <sha>`
 //! - `diff`, `show`
 //! - `remote get-url origin`
 //! - `push origin refs/heads/<branch>:refs/heads/<branch>`
@@ -41,6 +42,8 @@ pub(crate) const DIRTY_TREE: &str = "DIRTY_TREE";
 /// Commit identity, passed with `-c` on each commit (never written to config).
 const IDENTITY_NAME: &str = "user.name=Agent Board";
 const IDENTITY_EMAIL: &str = "user.email=agent@agent-board.local";
+/// The committer git stores for that identity.
+const COMMITTER: &str = "Agent Board <agent@agent-board.local>";
 
 /// The "editor" of the server's commits: it edits nothing and fails unless
 /// `HEAD` is still [`GUARD_REF`] at [`GUARD_PARENT`]. Git runs it through the
@@ -371,6 +374,46 @@ pub(crate) async fn commit_all(
     Ok(tip)
 }
 
+/// The commit the server made on `branch` for a run that started at
+/// `expected_head`, when the checkout is at it: a crash or a failed database
+/// write right after [`commit_all`] leaves one that no row names. `message` is
+/// the one the server would have used. `None` for anything else, such as a
+/// commit of the user's or more than one commit. Only reads.
+pub(crate) async fn unrecorded_commit(
+    repo: &Path,
+    branch: &str,
+    expected_head: &str,
+    message: &str,
+) -> Result<Option<String>, AppError> {
+    if current_branch(repo).await?.as_deref() != Some(branch) {
+        return Ok(None);
+    }
+    let head = head_sha(repo).await?;
+    if head == expected_head {
+        return Ok(None);
+    }
+    // The commit as it is stored: no config of the user's changes this output.
+    let raw = run_git_ok(repo, &["cat-file", "commit", &head], "Could not read the last commit").await?;
+    Ok(is_server_commit(&raw.stdout, expected_head, message).then_some(head))
+}
+
+/// Whether the stored commit `raw` is the server's for `message` on `parent`:
+/// its only parent, Agent Board as its committer, and the same first line
+/// (git trims the end of each line).
+fn is_server_commit(raw: &[u8], parent: &str, message: &str) -> bool {
+    let raw = String::from_utf8_lossy(raw);
+    // A header's own extra lines (a signature) start with a space, so they are
+    // never read as another header, nor as the blank line that ends them.
+    let Some((headers, body)) = raw.split_once("\n\n") else {
+        return false;
+    };
+    let values = |name: &'static str| headers.lines().filter_map(move |line| line.strip_prefix(name));
+    let first_line = |text: &str| text.lines().next().unwrap_or_default().trim_end().to_string();
+    values("parent ").eq([parent])
+        && values("committer ").any(|c| c.strip_prefix(COMMITTER).is_some_and(|when| when.starts_with(' ')))
+        && first_line(body) == first_line(message)
+}
+
 /// Paths changed between two commits (a rename lists both paths).
 pub(crate) async fn changed_files(
     repo: &Path,
@@ -628,7 +671,8 @@ pub(crate) async fn ensure_on_branch(
 // Parsing and argument helpers
 // ---------------------------------------------------------------------------
 
-fn short_sha(sha: &str) -> &str {
+/// The first 7 characters of a sha, as the user reads it.
+pub(crate) fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
@@ -1242,6 +1286,75 @@ mod tests {
 
         assert_eq!(message_of(&repo, &sha), message);
         assert_eq!(repo.git(&["show", "--format=", "--name-only", &sha]), "work.txt");
+    }
+
+    // --- unrecorded_commit -------------------------------------------------
+
+    #[tokio::test]
+    async fn unrecorded_commit_finds_the_servers_commit_whatever_the_users_config() {
+        let (repo, base) = repo_on_spec_branch();
+        // Settings that change what git stores about a commit or shows of it.
+        repo.append_config(
+            "[log]\n\tshowSignature = true\n[format]\n\tpretty = oneline\n[color]\n\tui = always\n[i18n]\n\tcommitEncoding = ISO-8859-1\n\tlogOutputEncoding = ISO-8859-1\n",
+        );
+        let sha = commit_all(repo.path(), SPEC, &base, "T001 · Add login\n\nMore about it.")
+            .await
+            .unwrap();
+
+        // Only the first line of the message counts.
+        for message in ["T001 · Add login", "T001 · Add login  \nOther details"] {
+            assert_eq!(
+                unrecorded_commit(repo.path(), SPEC, &base, message).await.unwrap(),
+                Some(sha.clone()),
+                "{message:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unrecorded_commit_is_none_for_anything_else() {
+        let (repo, base) = repo_on_spec_branch();
+        let message = "T001 · Add login";
+        let find = |branch: &'static str, head: String, message: &'static str| {
+            let path = repo.path().to_path_buf();
+            async move { unrecorded_commit(&path, branch, &head, message).await.unwrap() }
+        };
+        assert_eq!(find(SPEC, base.clone(), message).await, None, "nothing was committed");
+
+        let sha = commit_all(repo.path(), SPEC, &base, message).await.unwrap();
+        assert_eq!(find("other", base.clone(), message).await, None, "another branch");
+        assert_eq!(find(SPEC, base.clone(), "T002 · Add login").await, None, "another task");
+        assert_eq!(find(SPEC, sha.clone(), message).await, None, "recorded already");
+        assert_eq!(find(SPEC, "0".repeat(40), message).await, None, "another parent");
+
+        let by_user = repo.commit(message);
+        assert_eq!(find(SPEC, sha, message).await, None, "committed by the user");
+        assert_eq!(find(SPEC, base.clone(), message).await, None, "two commits on top");
+
+        repo.git(&["switch", "-q", "--detach", &by_user]);
+        assert_eq!(find(SPEC, base, message).await, None, "detached HEAD");
+    }
+
+    #[test]
+    fn is_server_commit_reads_the_raw_commit() {
+        const AGENT: &str = "Agent Board <agent@agent-board.local> 1765500000 -0300";
+        let commit = |parents: &str, committer: &str, extra: &str, message: &str| {
+            format!("tree aaa\n{parents}author Someone <s@example.com> 1 +0000\ncommitter {committer}\n{extra}\n{message}")
+        };
+        let ours = |raw: String| is_server_commit(raw.as_bytes(), "p1", "T001 · Add login");
+
+        assert!(ours(commit("parent p1\n", AGENT, "", "T001 · Add login\n")));
+        // A signed commit: its header goes on in lines that start with a space.
+        let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n parent p2\n -----END PGP SIGNATURE-----\n";
+        assert!(ours(commit("parent p1\n", AGENT, signature, "T001 · Add login\n")));
+
+        assert!(!ours(commit("parent p1\nparent p2\n", AGENT, "", "T001 · Add login\n")), "a merge");
+        assert!(!ours(commit("", AGENT, "", "T001 · Add login\n")), "a root commit");
+        let user = "Agent Board <me@example.com> 1 +0000";
+        assert!(!ours(commit("parent p1\n", user, "", "T001 · Add login\n")), "another email");
+        assert!(!ours(commit("parent p1\n", AGENT, "", "T001 · Add login page\n")));
+        assert!(!ours(commit("parent p1\n", AGENT, "", "\nT001 · Add login\n")));
+        assert!(!is_server_commit(b"", "p1", ""));
     }
 
     // --- changed_files / changes_data -------------------------------------

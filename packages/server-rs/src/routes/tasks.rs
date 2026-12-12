@@ -1257,6 +1257,11 @@ async fn answered_within<T>(
 /// pushes the spec branch by name and opens its PR into the spec's base
 /// branch. The checkout is never merged into, committed to or reconfigured.
 ///
+/// Refuses once (409) when the server stopped right after committing the
+/// card's last change request: that commit is only now recorded on the card
+/// ([`spec_chain::recover_pr_commit`]), and creating the PR would publish
+/// changes the user has not seen.
+///
 /// Refuses, changing nothing, when [`spec_chain::ensure_pr_checkout`] does
 /// (`CHAIN_RUNNING`, no checkout, `WRONG_BRANCH` / `HEAD_MOVED` /
 /// `DIRTY_TREE`) or the card can't be claimed (409). Then the card is
@@ -1274,6 +1279,12 @@ pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<
         .clone()
         .ok_or_else(|| AppError::Conflict("The PR card has no spec.".to_string()))?;
     let chain = spec_chain::load_chain(state, &spec_id).await?;
+    if let Some(sha) = spec_chain::recover_pr_commit(state, &chain, &id).await? {
+        return Err(AppError::Conflict(format!(
+            "A change request was committed just before the server stopped ({}). It is recorded on the card now: review it, then create the PR again.",
+            checkout_git::short_sha(&sha)
+        )));
+    }
     spec_chain::ensure_pr_checkout(state, &chain).await?;
     let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
     let base = chain

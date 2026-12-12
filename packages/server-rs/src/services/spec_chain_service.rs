@@ -448,6 +448,29 @@ pub fn record_task_committed(
     Ok(changed > 0)
 }
 
+/// `failed` → `done` for a task whose run was committed but not recorded (the
+/// server stopped in between), while its spec is sent and its chain stopped.
+/// `false`, changing nothing, otherwise.
+pub fn record_recovered_task(
+    conn: &Connection,
+    task_id: &str,
+    commit_sha: &str,
+    changes_data: &str,
+    extra_files: &[String],
+) -> Result<bool, AppError> {
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET status = 'done', commit_sha = ?2, changes_data = ?3,
+                              extra_files = ?4, error = NULL, updated_at = ?5
+             WHERE id = ?1 AND kind = 'spec_task' AND status = 'failed'
+               AND EXISTS (SELECT 1 FROM specs s WHERE s.id = tasks.spec_id
+                           AND s.stage = 'sent' AND s.status IN ('failed', 'cancelled'))",
+            rusqlite::params![task_id, commit_sha, changes_data, json(&extra_files)?, now()],
+        )
+        .map_err(db)?;
+    Ok(changed > 0)
+}
+
 /// `coding` → `failed`. `false` when the task was no longer `coding`.
 pub fn record_task_failed(conn: &Connection, task_id: &str, error: &str) -> Result<bool, AppError> {
     let changed = conn
@@ -648,6 +671,25 @@ pub fn record_pr_changes(
     release_spec(&tx, task_spec_id(&task)?)?;
     tx.commit().map_err(db)?;
     Ok(())
+}
+
+/// Stores on a PR card awaiting review the commit of its last change request,
+/// which was made but not recorded (the server stopped in between), and clears
+/// the error the restart left. `false`, changing nothing, for any other card.
+pub fn record_recovered_pr_changes(
+    conn: &Connection,
+    task_id: &str,
+    commit_sha: &str,
+    changes_data: &str,
+) -> Result<bool, AppError> {
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET commit_sha = ?2, changes_data = ?3, error = NULL, updated_at = ?4
+             WHERE id = ?1 AND kind = 'spec_pr' AND status = 'awaiting_review'",
+            rusqlite::params![task_id, commit_sha, changes_data, now()],
+        )
+        .map_err(db)?;
+    Ok(changed > 0)
 }
 
 /// Create PR on the PR card: `awaiting_review` → `approved` (error cleared),
@@ -1297,6 +1339,69 @@ mod tests {
         // Done is final: a late failure does not overwrite it.
         assert!(!record_task_failed(&conn, &tasks[0].id, "late").unwrap());
         assert_eq!(task_of(&conn, &tasks[0].id).status, TaskStatus::Done);
+    }
+
+    #[test]
+    fn record_recovered_task_needs_a_failed_task_of_a_stopped_chain() {
+        let conn = migrated_db();
+        let (spec, tasks) = sent_spec(&conn, "repo-1", 2);
+        let id = tasks[0].id.as_str();
+        let extra = ["b.txt".to_string()];
+        let recover = || record_recovered_task(&conn, id, "sha1", "{\"files\":[]}", &extra).unwrap();
+
+        // Running, or failed while the chain still runs: nothing.
+        begin_task_run(&conn, id, "base000", Some("note")).unwrap();
+        assert!(!recover());
+        assert!(record_task_failed(&conn, id, RESTART_NOTE).unwrap());
+        assert!(!recover());
+        assert_eq!(task_of(&conn, id).commit_sha, None);
+
+        stop_chain(&conn, &spec.id, SpecStatus::Failed).unwrap();
+        assert!(recover());
+        let task = task_of(&conn, id);
+        assert_eq!((task.status, task.error), (TaskStatus::Done, None));
+        assert_eq!(task.commit_sha.as_deref(), Some("sha1"));
+        assert_eq!(task.changes_data.as_deref(), Some("{\"files\":[]}"));
+        assert_eq!(task.extra_files, vec!["b.txt"]);
+        assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Failed, "the chain stays stopped");
+        assert!(!recover(), "recorded once");
+
+        // A canceled run was never committed; a draft never ran.
+        let other = tasks[1].id.as_str();
+        assert!(!record_recovered_task(&conn, other, "sha2", "{}", &[]).unwrap());
+        conn.execute("UPDATE tasks SET status = 'canceled' WHERE id = ?1", [other]).unwrap();
+        assert!(!record_recovered_task(&conn, other, "sha2", "{}", &[]).unwrap());
+        // Nor once the spec is closed.
+        conn.execute("UPDATE tasks SET status = 'failed' WHERE id = ?1", [other]).unwrap();
+        cancel_chain(&conn, &spec.id).unwrap();
+        conn.execute("UPDATE tasks SET status = 'failed' WHERE id = ?1", [other]).unwrap();
+        assert!(!record_recovered_task(&conn, other, "sha2", "{}", &[]).unwrap());
+        assert_eq!(task_of(&conn, other).commit_sha, None);
+    }
+
+    #[test]
+    fn record_recovered_pr_changes_needs_a_card_awaiting_review() {
+        let conn = migrated_db();
+        let (spec, card) = verified_card(&conn);
+        begin_pr_changes(&conn, &card.id, "Rename it").unwrap();
+        assert!(!record_recovered_pr_changes(&conn, &card.id, "sha9", "{\"files\":[]}").unwrap());
+
+        reset_interrupted_chains(&conn).unwrap();
+        assert_eq!(task_of(&conn, &card.id).error.as_deref(), Some(RESTART_NOTE));
+        assert!(record_recovered_pr_changes(&conn, &card.id, "sha9", "{\"files\":[]}").unwrap());
+
+        let after = task_of(&conn, &card.id);
+        assert_eq!((after.status, after.error), (TaskStatus::AwaitingReview, None));
+        assert_eq!(after.commit_sha.as_deref(), Some("sha9"));
+        assert_eq!(after.changes_data.as_deref(), Some("{\"files\":[]}"));
+        assert_eq!(pr_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha9"));
+
+        begin_pr_creation(&conn, &card.id).unwrap();
+        assert!(!record_recovered_pr_changes(&conn, &card.id, "sha10", "{}").unwrap());
+        // Never another kind of task.
+        let task = task_service::list_spec_tasks(&conn, &spec.id).unwrap().remove(0);
+        conn.execute("UPDATE tasks SET status = 'awaiting_review' WHERE id = ?1", [&task.id]).unwrap();
+        assert!(!record_recovered_pr_changes(&conn, &task.id, "sha10", "{}").unwrap());
     }
 
     #[test]

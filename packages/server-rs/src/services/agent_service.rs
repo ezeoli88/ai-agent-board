@@ -752,10 +752,10 @@ async fn handle_chain_completion(
 }
 
 /// A committed spec task run.
-struct TaskCommit {
-    sha: String,
-    changes_data: String,
-    extra_files: Vec<String>,
+pub(crate) struct TaskCommit {
+    pub(crate) sha: String,
+    pub(crate) changes_data: String,
+    pub(crate) extra_files: Vec<String>,
 }
 
 /// Records a spec task run as `done` (committed) or `failed`. Returns whether
@@ -855,21 +855,26 @@ async fn commit_spec_task(
     let from = run.task.base_commit.as_deref().ok_or("The task has no base commit.")?;
     let message = task_commit_message(run.task.spec_order, &run.task.title);
     let sha = commit_on_branch(ctx, Some(from), &message, &run.task.id, sse).await?;
+    Ok(task_commit(&ctx.repo, &run.task, from, sha).await)
+}
 
-    // The commit is made: from here on, a git error only loses detail.
-    let changes_data = changes_between(&ctx.repo, from, &sha).await;
-    let extra_files = match checkout_git::changed_files(&ctx.repo, from, &sha).await {
-        Ok(changed) => spec_chain_service::extra_files(&changed, &run.task.touches),
+/// What is recorded of `task`'s commit `sha`, made on `from`: its changes and
+/// the files outside the task's touches. The commit is made, so a git error
+/// here only loses detail.
+pub(crate) async fn task_commit(repo: &Path, task: &Task, from: &str, sha: String) -> TaskCommit {
+    let changes_data = changes_between(repo, from, &sha).await;
+    let extra_files = match checkout_git::changed_files(repo, from, &sha).await {
+        Ok(changed) => spec_chain_service::extra_files(&changed, &task.touches),
         Err(e) => {
-            warn!(task_id = %run.task.id, error = %e, "Could not list the files the commit changed");
+            warn!(task_id = %task.id, error = %e, "Could not list the files the commit changed");
             Vec::new()
         }
     };
-    Ok(TaskCommit {
+    TaskCommit {
         sha,
         changes_data,
         extra_files,
-    })
+    }
 }
 
 /// Records the PR card's verification run and returns the card to review.
@@ -1089,7 +1094,7 @@ fn append_note(notes: &mut String, note: &str) {
 
 /// The `changes_data` between two commits, or no changes when git can't
 /// compute it.
-async fn changes_between(repo: &Path, from: &str, to: &str) -> String {
+pub(crate) async fn changes_between(repo: &Path, from: &str, to: &str) -> String {
     checkout_git::changes_data(repo, from, to).await.unwrap_or_else(|e| {
         warn!(from, to, error = %e, "Could not compute the changes between two commits");
         NO_CHANGES.to_string()
@@ -1107,13 +1112,13 @@ fn error_text(e: &AppError) -> String {
 
 /// A spec task's commit message: `T001 · <title>`, numbered by the task's
 /// place in the chain.
-fn task_commit_message(spec_order: Option<i64>, title: &str) -> String {
+pub(crate) fn task_commit_message(spec_order: Option<i64>, title: &str) -> String {
     format!("T{:03} · {}", spec_order.unwrap_or_default(), title.trim())
 }
 
 /// A change request's commit message: `Review changes: <first line of the
 /// request, trimmed, at most 72 characters>`.
-fn changes_commit_message(request: Option<&str>) -> String {
+pub(crate) fn changes_commit_message(request: Option<&str>) -> String {
     let first_line = request.unwrap_or_default().trim().lines().next().unwrap_or_default();
     let summary: String = first_line.trim().chars().take(72).collect();
     let summary = summary.trim_end();

@@ -1404,7 +1404,7 @@ mod router_tests {
         use super::*;
         use crate::models::task::{Task, TaskKind, TaskStatus};
         use crate::services::agent_service::CapturedStart;
-        use crate::services::checkout_git::test_support::TestRepo;
+        use crate::services::checkout_git::{self, test_support::TestRepo};
         use crate::services::spec_chain_service::{self, SendPlan};
         use crate::services::task_service;
 
@@ -2385,6 +2385,185 @@ mod router_tests {
             assert!(starts[1].prompt.contains("You are the verification agent"));
         }
 
+        // ----------------------------- a commit the server did not record
+
+        /// What the server commits for a chain run, on the spec branch at
+        /// `head`: everything in the checkout, as Agent Board. Returns the sha.
+        async fn server_commit(repo: &TestRepo, head: &str, message: &str) -> String {
+            checkout_git::commit_all(repo.path(), &current_branch(repo), head, message)
+                .await
+                .unwrap()
+        }
+
+        fn logs(history: &[SSEEvent]) -> Vec<String> {
+            events(history, SSEEventType::Log, "message")
+        }
+
+        fn recovered(sha: &str) -> String {
+            format!("Recovered commit {}, made just before the server stopped.", &sha[..7])
+        }
+
+        /// [`failed_at_t002`], where T002's work was committed before the
+        /// server stopped, so a restart failed it. Returns the spec id, its
+        /// tasks and T002's unrecorded commit.
+        async fn stopped_after_t002s_commit(
+            state: &AppState,
+            repo: &TestRepo,
+            n: usize,
+        ) -> (String, Vec<Task>, String) {
+            let (id, tasks, sha1) = failed_at_t002(state, repo, n).await;
+            let t2 = tasks[1].id.clone();
+            state
+                .db
+                .call(move |conn| {
+                    conn.execute(
+                        "UPDATE tasks SET error = ?2 WHERE id = ?1",
+                        [t2.as_str(), spec_chain_service::RESTART_NOTE],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            repo.write("src/t2.rs", "done\n");
+            repo.write("extra.txt", "not in the task's touches\n");
+            let sha2 = server_commit(repo, &sha1, "T002 · Task 2").await;
+            (id, tasks, sha2)
+        }
+
+        #[tokio::test]
+        async fn resume_records_an_unrecorded_commit_and_runs_the_next_task() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, sha2) = stopped_after_t002s_commit(&state, &repo, 3).await;
+            let starts = captured(&state).len();
+            let mut changes = state.data_emitter.subscribe();
+
+            let (status, body) = post_resume(&state, &id, json!({ "note": "Try the other mailer" })).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "generating");
+            let t2 = load_task(&state, &tasks[1].id).await;
+            assert_eq!((t2.status, t2.error), (TaskStatus::Done, None));
+            assert_eq!(t2.commit_sha.as_deref(), Some(sha2.as_str()));
+            assert_eq!(t2.extra_files, vec!["extra.txt"]);
+            let stored: serde_json::Value = serde_json::from_str(t2.changes_data.as_deref().unwrap()).unwrap();
+            let paths: Vec<&str> = stored["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+            assert_eq!(paths, vec!["extra.txt", "src/t2.rs"], "only T002's own changes");
+            assert!(logs(&state.sse_emitter.get_history(&t2.id).await).contains(&recovered(&sha2)));
+            assert_eq!(statuses(&state, &t2.id).await.last().map(String::as_str), Some("done"));
+            let seen = drain(&mut changes);
+            assert!(seen.contains(&("task".into(), "updated".into(), t2.id.clone())), "{seen:?}");
+
+            // T003 runs from the recovered commit. The note was for T002.
+            let t3 = load_task(&state, &tasks[2].id).await;
+            assert_eq!(t3.status, TaskStatus::Coding);
+            assert_eq!(t3.base_commit.as_deref(), Some(sha2.as_str()));
+            assert_eq!(t3.run_note, None);
+            let all = captured(&state);
+            assert_eq!(all.len(), starts + 1);
+            assert_eq!(all[starts].entity_id, t3.id);
+            assert!(all[starts].prompt.contains(&sha2[..7]), "T002 is listed as done");
+            assert!(!all[starts].prompt.contains("Try the other mailer"));
+            assert_eq!(head(&repo), sha2);
+        }
+
+        #[tokio::test]
+        async fn resume_after_the_last_tasks_unrecorded_commit_starts_the_verification() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, sha2) = stopped_after_t002s_commit(&state, &repo, 2).await;
+
+            let (status, body) = post_resume(&state, &id, json!({})).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let t2 = load_task(&state, &tasks[1].id).await;
+            assert_eq!((t2.status, t2.commit_sha.as_deref()), (TaskStatus::Done, Some(sha2.as_str())));
+            let card = chain_tasks(&state, &id).await.pop().unwrap();
+            assert_eq!((card.kind, card.status), (TaskKind::SpecPr, TaskStatus::Coding));
+            let start = captured(&state).pop().unwrap();
+            assert_eq!(start.entity_id, card.id);
+            assert!(start.prompt.contains("You are the verification agent"));
+        }
+
+        #[tokio::test]
+        async fn a_recovered_commit_stays_recorded_when_the_resume_is_refused() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, sha2) = stopped_after_t002s_commit(&state, &repo, 3).await;
+            repo.write("mine.txt", "the user's work\n");
+            let starts = captured(&state).len();
+
+            let (status, body) = post_resume(&state, &id, json!({})).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "DIRTY_TREE");
+            let t2 = load_task(&state, &tasks[1].id).await;
+            assert_eq!((t2.status, t2.commit_sha.as_deref()), (TaskStatus::Done, Some(sha2.as_str())));
+            assert_eq!(load_task(&state, &tasks[2].id).await.status, TaskStatus::Draft);
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Failed);
+            assert_eq!(captured(&state).len(), starts);
+
+            // The next resume goes on from there.
+            std::fs::remove_file(repo.path().join("mine.txt")).unwrap();
+            let (status, body) = post_resume(&state, &id, json!({ "note": "Go on" })).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let t3 = load_task(&state, &tasks[2].id).await;
+            assert_eq!((t3.status, t3.run_note.as_deref()), (TaskStatus::Coding, Some("Go on")));
+            assert_eq!(t3.base_commit.as_deref(), Some(sha2.as_str()));
+        }
+
+        #[tokio::test]
+        async fn resume_never_records_a_commit_the_server_did_not_make_for_the_task() {
+            for case in ["by the user", "another message", "a user commit on top", "twice"] {
+                let repo = TestRepo::new();
+                let state = chain_state(&repo).await;
+                let (id, tasks, sha1) = failed_at_t002(&state, &repo, 3).await;
+                repo.write("src/t2.rs", "done\n");
+                match case {
+                    "by the user" => {
+                        repo.commit("T002 · Task 2");
+                    }
+                    "another message" => {
+                        server_commit(&repo, &sha1, "T003 · Task 3").await;
+                    }
+                    "a user commit on top" => {
+                        server_commit(&repo, &sha1, "T002 · Task 2").await;
+                        repo.commit("Mine");
+                    }
+                    _ => {
+                        let first = server_commit(&repo, &sha1, "T002 · Task 2").await;
+                        server_commit(&repo, &first, "T002 · Task 2").await;
+                    }
+                }
+                let before = snapshot(&state, &repo, &id).await;
+
+                let (status, body) = post_resume(&state, &id, json!({})).await;
+
+                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+                assert_eq!(body["code"], "HEAD_MOVED", "{case}");
+                assert_eq!(snapshot(&state, &repo, &id).await, before, "{case}");
+                let t2 = load_task(&state, &tasks[1].id).await;
+                assert_eq!((t2.status, t2.commit_sha), (TaskStatus::Failed, None), "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn resume_never_recovers_a_canceled_task() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, sha1) = stopped_at_t002(&state, &repo, 3, TaskStatus::Canceled).await;
+            repo.write("src/t2.rs", "done\n");
+            server_commit(&repo, &sha1, "T002 · Task 2").await;
+            let before = snapshot(&state, &repo, &id).await;
+
+            let (status, body) = post_resume(&state, &id, json!({})).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "HEAD_MOVED");
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            assert_eq!(load_task(&state, &tasks[1].id).await.commit_sha, None);
+        }
+
         #[tokio::test]
         async fn resume_while_another_chain_runs_in_the_checkout_is_refused() {
             let repo = TestRepo::new();
@@ -3094,6 +3273,100 @@ mod router_tests {
             let message = body["message"].as_str().unwrap();
             assert!(message.contains(&first[..7]) && message.contains(&by_hand[..7]), "{message}");
             assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::AwaitingReview);
+        }
+
+        /// A reviewing card whose change request `request` was committed just
+        /// before the server stopped, then restarted. Returns the spec id, the
+        /// card and that unrecorded commit.
+        async fn card_with_an_unrecorded_change(
+            state: &AppState,
+            repo: &TestRepo,
+            request: &str,
+        ) -> (String, Task, String) {
+            let (id, _, card, tip) = reviewing_card(state, repo).await;
+            let (card_id, note) = (card.id.clone(), request.to_string());
+            state
+                .db
+                .call(move |conn| spec_chain_service::begin_pr_changes(conn, &card_id, &note))
+                .await
+                .unwrap();
+            repo.write("src/t1.rs", "renamed\n");
+            let sha = server_commit(repo, &tip, &format!("Review changes: {request}")).await;
+            reset_interrupted_runs(&state.db).await;
+            let card = load_task(state, &card.id).await;
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            assert_eq!(card.error.as_deref(), Some(spec_chain_service::RESTART_NOTE));
+            assert_eq!(card.commit_sha, None);
+            (id, card, sha)
+        }
+
+        /// The card has the recovered commit, its changes and no stale error.
+        async fn assert_card_recovered(state: &AppState, card_id: &str, sha: &str) {
+            let card = load_task(state, card_id).await;
+            assert_eq!((card.commit_sha.as_deref(), card.error), (Some(sha), None));
+            let stored: serde_json::Value = serde_json::from_str(card.changes_data.as_deref().unwrap()).unwrap();
+            assert_eq!(stored["files"][0]["path"], "src/t1.rs");
+            assert_eq!(stored["files"][0]["oldContent"], "", "diffed from the spec's base");
+            assert_eq!(stored["files"][0]["newContent"], "renamed\n");
+            assert!(logs(&state.sse_emitter.get_history(card_id).await).contains(&recovered(sha)));
+        }
+
+        #[tokio::test]
+        async fn a_change_request_goes_on_from_an_unrecorded_change() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, card, sha) = card_with_an_unrecorded_change(&state, &repo, "Rename it").await;
+            let starts = captured(&state).len();
+
+            let (status, body) = post_task(&state, &card.id, "feedback", Some(json!({ "message": "Second" }))).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_card_recovered(&state, &card.id, &sha).await;
+            let running = load_task(&state, &card.id).await;
+            assert_eq!((running.status, running.run_note.as_deref()), (TaskStatus::Coding, Some("Second")));
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Generating);
+            let all = captured(&state);
+            assert_eq!(all.len(), starts + 1);
+            assert_eq!(all[starts].entity_id, card.id);
+            // The run starts, and its commit will be checked, at the new tip.
+            let tip = state.db.call(move |conn| spec_chain_service::pr_tip(conn, &id)).await.unwrap();
+            assert_eq!((tip.as_deref(), head(&repo)), (Some(sha.as_str()), sha.clone()));
+        }
+
+        #[tokio::test]
+        async fn create_pr_stops_once_to_have_an_unrecorded_change_reviewed() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, card, sha) = card_with_an_unrecorded_change(&state, &repo, "Rename it").await;
+            let origin = TestRepo::new_bare();
+            repo.git(&["remote", "add", "origin", origin.path().to_str().unwrap()]);
+            // Uncommitted work does not hide it: the user must know first.
+            repo.write("mine.txt", "the user's work\n");
+
+            let (status, body) = post_task(&state, &card.id, "approve", None).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(
+                body["message"],
+                format!(
+                    "A change request was committed just before the server stopped ({}). It is recorded on the card now: review it, then create the PR again.",
+                    &sha[..7]
+                )
+            );
+            assert_card_recovered(&state, &card.id, &sha).await;
+            assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::AwaitingReview);
+            assert!(!statuses(&state, &card.id).await.contains(&"approved".to_string()));
+            assert_eq!(repo.git(&["ls-remote", "origin"]), "", "nothing was pushed");
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Ready);
+
+            // Asked again, the precheck passes and the card is claimed. This
+            // origin then has no provider to create the PR on.
+            std::fs::remove_file(repo.path().join("mine.txt")).unwrap();
+            let (status, body) = post_task(&state, &card.id, "approve", None).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            let error = load_task(&state, &card.id).await.error.unwrap_or_default();
+            assert!(error.contains("Cannot parse GitHub owner/repo from URL"), "{error}");
+            assert!(statuses(&state, &card.id).await.contains(&"approved".to_string()));
         }
 
         #[tokio::test]
