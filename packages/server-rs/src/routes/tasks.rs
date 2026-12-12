@@ -1285,7 +1285,7 @@ pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<
             checkout_git::short_sha(&sha)
         )));
     }
-    spec_chain::ensure_pr_checkout(state, &chain).await?;
+    spec_chain::ensure_pr_checkout(state, &chain, None).await?;
     let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
     let base = chain
         .spec

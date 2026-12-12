@@ -599,11 +599,15 @@ pub fn record_verification(
     Ok(())
 }
 
-/// The user asks for changes on the PR card: card and spec run again.
+/// The user asks for changes on the PR card: card and spec run again. With
+/// `recovered`, the commit of the previous request and the branch's changes,
+/// which were never recorded (the server stopped in between), the card gets
+/// them in the same step, so a refused request records nothing.
 pub fn begin_pr_changes(
     conn: &Connection,
     task_id: &str,
     request: &str,
+    recovered: Option<(&str, &str)>,
 ) -> Result<Task, AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
     let task = task_service::get_task_by_id(&tx, task_id)?;
@@ -623,9 +627,17 @@ pub fn begin_pr_changes(
     }
     let changed = tx
         .execute(
-            "UPDATE tasks SET status = 'coding', run_note = ?2, error = NULL, updated_at = ?3
+            "UPDATE tasks SET status = 'coding', run_note = ?2, error = NULL, updated_at = ?3,
+                              commit_sha = COALESCE(?4, commit_sha),
+                              changes_data = COALESCE(?5, changes_data)
              WHERE id = ?1 AND status = 'awaiting_review'",
-            rusqlite::params![task_id, request, now()],
+            rusqlite::params![
+                task_id,
+                request,
+                now(),
+                recovered.map(|(commit_sha, _)| commit_sha),
+                recovered.map(|(_, changes_data)| changes_data)
+            ],
         )
         .map_err(db)?;
     if changed == 0 {
@@ -1380,10 +1392,31 @@ mod tests {
     }
 
     #[test]
+    fn begin_pr_changes_records_a_recovered_commit_only_when_it_claims_the_card() {
+        let recovered = Some(("sha9", "{\"files\":[1]}"));
+        // Refused: the spec is not ready.
+        let conn = migrated_db();
+        let (spec, card) = verified_card(&conn);
+        let before = task_of(&conn, &card.id);
+        conn.execute("UPDATE specs SET status = 'failed' WHERE id = ?1", [&spec.id]).unwrap();
+        assert!(begin_pr_changes(&conn, &card.id, "rename it", recovered).is_err());
+        let after = task_of(&conn, &card.id);
+        assert_eq!((after.status, &after.commit_sha), (TaskStatus::AwaitingReview, &before.commit_sha));
+        assert_eq!(after.changes_data, before.changes_data);
+
+        // Claimed: the card has the commit it goes on from.
+        conn.execute("UPDATE specs SET status = 'ready' WHERE id = ?1", [&spec.id]).unwrap();
+        let running = begin_pr_changes(&conn, &card.id, "rename it", recovered).unwrap();
+        assert_eq!((running.status, running.commit_sha.as_deref()), (TaskStatus::Coding, Some("sha9")));
+        assert_eq!(running.changes_data.as_deref(), Some("{\"files\":[1]}"));
+        assert_eq!(pr_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha9"));
+    }
+
+    #[test]
     fn record_recovered_pr_changes_needs_a_card_awaiting_review() {
         let conn = migrated_db();
         let (spec, card) = verified_card(&conn);
-        begin_pr_changes(&conn, &card.id, "Rename it").unwrap();
+        begin_pr_changes(&conn, &card.id, "Rename it", None).unwrap();
         assert!(!record_recovered_pr_changes(&conn, &card.id, "sha9", "{\"files\":[]}").unwrap());
 
         reset_interrupted_chains(&conn).unwrap();
@@ -1492,11 +1525,11 @@ mod tests {
         let conn = migrated_db();
         let (spec, card) = verified_card(&conn);
 
-        let running = begin_pr_changes(&conn, &card.id, "rename it").unwrap();
+        let running = begin_pr_changes(&conn, &card.id, "rename it", None).unwrap();
         assert_eq!(running.status, TaskStatus::Coding);
         assert_eq!(running.run_note.as_deref(), Some("rename it"));
         assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Generating);
-        assert!(begin_pr_changes(&conn, &card.id, "again").is_err());
+        assert!(begin_pr_changes(&conn, &card.id, "again", None).is_err());
 
         record_pr_changes(&conn, &card.id, Err("agent failed".into())).unwrap();
         let failed = task_of(&conn, &card.id);
@@ -1504,7 +1537,7 @@ mod tests {
         assert_eq!(failed.error.as_deref(), Some("agent failed"));
         assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Ready);
 
-        begin_pr_changes(&conn, &card.id, "retry").unwrap();
+        begin_pr_changes(&conn, &card.id, "retry", None).unwrap();
         record_pr_changes(&conn, &card.id, Ok(("sha9".into(), "new diff".into()))).unwrap();
         let ok = task_of(&conn, &card.id);
         assert_eq!(ok.status, TaskStatus::AwaitingReview);
@@ -1520,7 +1553,7 @@ mod tests {
         let (_, card) = verified_card(&conn);
         let other = ready_spec(&conn, "repo-1", 1);
         begin_send(&conn, &other.id, &plan()).unwrap();
-        assert!(is_chain_running(begin_pr_changes(&conn, &card.id, "x").unwrap_err()));
+        assert!(is_chain_running(begin_pr_changes(&conn, &card.id, "x", None).unwrap_err()));
         assert_eq!(task_of(&conn, &card.id).status, TaskStatus::AwaitingReview);
     }
 
@@ -1576,11 +1609,11 @@ mod tests {
         let (spec, card) = verified_card(&conn);
         assert_eq!(pr_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha1"));
 
-        begin_pr_changes(&conn, &card.id, "rename it").unwrap();
+        begin_pr_changes(&conn, &card.id, "rename it", None).unwrap();
         record_pr_changes(&conn, &card.id, Ok(("sha9".into(), "d".into()))).unwrap();
         assert_eq!(pr_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha9"));
         // A failed change request keeps the last commit.
-        begin_pr_changes(&conn, &card.id, "again").unwrap();
+        begin_pr_changes(&conn, &card.id, "again", None).unwrap();
         record_pr_changes(&conn, &card.id, Err("boom".into())).unwrap();
         assert_eq!(pr_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha9"));
 
@@ -1678,7 +1711,7 @@ mod tests {
         // Never while a run holds the card.
         let conn = migrated_db();
         let (spec, card) = verified_card(&conn);
-        begin_pr_changes(&conn, &card.id, "rename it").unwrap();
+        begin_pr_changes(&conn, &card.id, "rename it", None).unwrap();
         for merged in [true, false] {
             assert!(matches!(record_pr_outcome(&conn, &card.id, merged), Err(AppError::Conflict(_))));
         }
@@ -1722,7 +1755,7 @@ mod tests {
             "d",
         )
         .unwrap();
-        begin_pr_changes(&conn, &card_c.id, "change").unwrap();
+        begin_pr_changes(&conn, &card_c.id, "change", None).unwrap();
 
         // 4. A spec still in refine+generating is left to reset_interrupted_specs.
         let refining = spec_service::create_spec(

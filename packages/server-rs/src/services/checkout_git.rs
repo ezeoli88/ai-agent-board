@@ -9,9 +9,10 @@
 //! - `show-ref --verify --quiet`
 //! - `switch -c <branch> <sha>`
 //! - `add -A` (only when committing a task run)
-//! - `commit -a -e -m <message>` with the Agent Board identity and
-//!   [`COMMIT_GUARD`] as the editor, both passed per command. The guard itself
-//!   runs only `symbolic-ref -q HEAD` and `rev-parse -q --verify HEAD`
+//! - `commit -a --allow-empty --no-status --cleanup=whitespace -e -m <message>`,
+//!   with the author, the committer and [`COMMIT_GUARD`] as the editor set in
+//!   its environment. The guard itself runs only `symbolic-ref -q HEAD` and
+//!   `rev-parse -q --verify HEAD`
 //! - `cat-file commit <sha>`
 //! - `diff`, `show`
 //! - `remote get-url origin`
@@ -39,11 +40,14 @@ pub(crate) const HEAD_MOVED: &str = "HEAD_MOVED";
 /// The checkout has uncommitted changes.
 pub(crate) const DIRTY_TREE: &str = "DIRTY_TREE";
 
-/// Commit identity, passed with `-c` on each commit (never written to config).
-const IDENTITY_NAME: &str = "user.name=Agent Board";
-const IDENTITY_EMAIL: &str = "user.email=agent@agent-board.local";
-/// The committer git stores for that identity.
-const COMMITTER: &str = "Agent Board <agent@agent-board.local>";
+/// Who the server's commits are by: their author and committer name.
+const COMMIT_NAME: &str = "Agent Board";
+const AUTHOR_EMAIL: &str = "agent@agent-board.local";
+/// Only the server commits with this email, which is how its commits are told
+/// from others ([`unrecorded_commit`]). The author's would not do: standard
+/// tasks write it to a repository's config, so the user's and the agent's own
+/// commits can have it.
+const COMMITTER_EMAIL: &str = "chain@agent-board.local";
 
 /// The "editor" of the server's commits: it edits nothing and fails unless
 /// `HEAD` is still [`GUARD_REF`] at [`GUARD_PARENT`]. Git runs it through the
@@ -78,8 +82,10 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_NAMESPACE",
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
     "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
 ];
 
 // ---------------------------------------------------------------------------
@@ -311,11 +317,17 @@ pub(crate) async fn create_branch(repo: &Path, name: &str, base_sha: &str) -> Re
 ///   That is refused as [`ensure_on_branch`] says it;
 /// - what moves `HEAD` after the guard (during a `commit-msg` hook or the
 ///   signing) can't be stopped: the commit is then refused as the branch's,
-///   naming where it landed.
+///   with how to keep it ([`not_at_the_commit`]);
+/// - the lock is free once the commit is made, so the user can commit on top
+///   of it before this returns (during a `post-commit` hook). That is refused
+///   too: the user's commit is never returned as the server's.
 ///
-/// A refused or failed commit leaves every change in the checkout (staged).
-/// The message is kept as given (but for surplus blank space), whatever the
-/// user's `commit.*` settings.
+/// It has no time limit: hooks and signing that never end hold `index.lock`
+/// until the user stops them.
+///
+/// A commit git gave up leaves every change in the checkout (staged). The
+/// message is kept as given (but for surplus blank space), and the author and
+/// committer are the server's, whatever the user's config.
 pub(crate) async fn commit_all(
     repo: &Path,
     branch: &str,
@@ -328,10 +340,6 @@ pub(crate) async fn commit_all(
     let mut commit = git_command(
         repo,
         &[
-            "-c",
-            IDENTITY_NAME,
-            "-c",
-            IDENTITY_EMAIL,
             "commit",
             "-a",
             "--allow-empty",
@@ -343,6 +351,11 @@ pub(crate) async fn commit_all(
         ],
     );
     commit
+        // These win over every `user.*`, `author.*` and `committer.*` setting.
+        .env("GIT_AUTHOR_NAME", COMMIT_NAME)
+        .env("GIT_AUTHOR_EMAIL", AUTHOR_EMAIL)
+        .env("GIT_COMMITTER_NAME", COMMIT_NAME)
+        .env("GIT_COMMITTER_EMAIL", COMMITTER_EMAIL)
         .env("GIT_EDITOR", COMMIT_GUARD)
         .env(GUARD_REF, &full_ref)
         .env(GUARD_PARENT, expected_head);
@@ -351,27 +364,82 @@ pub(crate) async fn commit_all(
         .await
         .map_err(|e| run_error("commit", e))?
         .into();
+
+    // The branch's own tip, never HEAD: the lock is free again, and the user
+    // may already be on another branch. It is read even when git failed: git
+    // moves the branch before it writes the index, which can still fail.
+    let tip = commit_sha(repo, &full_ref, "Could not read the new commit").await?;
+    if server_commit_message(repo, &tip, expected_head).await?.is_some() {
+        return Ok(tip);
+    }
     if !output.ok() {
         // The guard's refusal, rather than git's "problem with the editor".
         ensure_on_branch(repo, branch, Some(expected_head)).await?;
         return Err(output.failure("Commit failed"));
     }
+    Err(not_at_the_commit(repo, branch, expected_head, &tip, &output).await?)
+}
 
-    // The branch's own tip, never HEAD: the lock is free again, and the user
-    // may already be on another branch.
-    let tip = commit_sha(repo, &full_ref, "Could not read the new commit").await?;
-    if tip == expected_head {
-        let found = current_branch(repo).await?;
-        let found = found.as_deref().unwrap_or("detached HEAD");
-        return Err(AppError::Precondition {
-            code: WRONG_BRANCH,
+/// Why [`commit_all`] can't return the commit git made (its `output`): `branch`
+/// is at `tip`, not at that commit. Says how to keep the commit, and works for
+/// a task's Retry and for another request on the PR card: both start from
+/// [`unrecorded_commit`].
+async fn not_at_the_commit(
+    repo: &Path,
+    branch: &str,
+    expected_head: &str,
+    tip: &str,
+    output: &GitOutput,
+) -> Result<AppError, AppError> {
+    let made = match printed_commit(&output.stdout) {
+        Some(sha) => commit_sha(repo, &sha, "Could not read the new commit").await?,
+        None => head_sha(repo).await?,
+    };
+    let known = server_commit_message(repo, &made, expected_head).await?.is_some();
+    let short = short_sha(&made);
+    let commit = if known { format!("Commit {short}") } else { "The commit".to_string() };
+
+    if tip != expected_head {
+        return Ok(AppError::Precondition {
+            code: HEAD_MOVED,
             message: format!(
-                "The checkout moved to {found} during the commit, which landed there. Switch to {branch} first."
+                "{commit} was made, but another commit was made on {branch} right after it ({}). Move that one to a branch of its own, so that {branch} is back at the first one, then retry: the first one is kept.",
+                short_sha(tip)
             ),
             files: vec![],
         });
     }
-    Ok(tip)
+    // The user may have switched again since: only a checkout that is at the
+    // commit tells where it is.
+    let place = if known && head_sha(repo).await? == made {
+        let found = current_branch(repo).await?;
+        let found = found.as_deref().unwrap_or("a detached HEAD");
+        format!("is on {found}, not on {branch}")
+    } else {
+        format!("is not on {branch}")
+    };
+    let keep = if known {
+        format!(" To keep the commit instead, run `git merge --ff-only {short}` on {branch} before retrying.")
+    } else {
+        String::new()
+    };
+    Ok(AppError::Precondition {
+        code: WRONG_BRANCH,
+        message: format!(
+            "{commit} {place}: the checkout changed while it was being made. Retrying on {branch} does the work again.{keep}"
+        ),
+        files: vec![],
+    })
+}
+
+/// The commit `git commit` says it made: `[<branch> <short sha>] <subject>` is
+/// the first line of its output (hooks write to stderr). A branch name has no
+/// spaces.
+fn printed_commit(stdout: &[u8]) -> Option<String> {
+    let stdout = String::from_utf8_lossy(stdout);
+    let (place, _) = stdout.lines().next()?.split_once("] ")?;
+    let sha = place.rsplit(' ').next()?;
+    (!sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sha.to_string())
 }
 
 /// The commit the server made on `branch` for a run that started at
@@ -392,26 +460,37 @@ pub(crate) async fn unrecorded_commit(
     if head == expected_head {
         return Ok(None);
     }
-    // The commit as it is stored: no config of the user's changes this output.
-    let raw = run_git_ok(repo, &["cat-file", "commit", &head], "Could not read the last commit").await?;
-    Ok(is_server_commit(&raw.stdout, expected_head, message).then_some(head))
+    let found = server_commit_message(repo, &head, expected_head).await?;
+    // A hook may have added to the line, such as a ticket's number.
+    let same = found.is_some_and(|found| first_line(&found).contains(first_line(message)));
+    Ok(same.then_some(head))
 }
 
-/// Whether the stored commit `raw` is the server's for `message` on `parent`:
-/// its only parent, Agent Board as its committer, and the same first line
-/// (git trims the end of each line).
-fn is_server_commit(raw: &[u8], parent: &str, message: &str) -> bool {
+/// The message of the commit `sha` when the server made it on `parent`, `None`
+/// for any other commit.
+async fn server_commit_message(repo: &Path, sha: &str, parent: &str) -> Result<Option<String>, AppError> {
+    // The commit as it is stored: no config of the user's changes this output.
+    let raw = run_git_ok(repo, &["cat-file", "commit", sha], "Could not read the last commit").await?;
+    Ok(parse_server_commit(&raw.stdout, parent))
+}
+
+/// The message of the stored commit `raw` when it is the server's on `parent`:
+/// its only parent, with exactly the server's committer.
+fn parse_server_commit(raw: &[u8], parent: &str) -> Option<String> {
     let raw = String::from_utf8_lossy(raw);
     // A header's own extra lines (a signature) start with a space, so they are
     // never read as another header, nor as the blank line that ends them.
-    let Some((headers, body)) = raw.split_once("\n\n") else {
-        return false;
-    };
+    let (headers, message) = raw.split_once("\n\n")?;
     let values = |name: &'static str| headers.lines().filter_map(move |line| line.strip_prefix(name));
-    let first_line = |text: &str| text.lines().next().unwrap_or_default().trim_end().to_string();
-    values("parent ").eq([parent])
-        && values("committer ").any(|c| c.strip_prefix(COMMITTER).is_some_and(|when| when.starts_with(' ')))
-        && first_line(body) == first_line(message)
+    // Followed by the date.
+    let committer = format!("{COMMIT_NAME} <{COMMITTER_EMAIL}> ");
+    (values("parent ").eq([parent]) && values("committer ").any(|c| c.starts_with(&committer)))
+        .then(|| message.to_string())
+}
+
+/// The first line of a commit message (git trims the end of each line).
+fn first_line(message: &str) -> &str {
+    message.lines().next().unwrap_or_default().trim_end()
 }
 
 /// Paths changed between two commits (a rename lists both paths).
@@ -1082,7 +1161,7 @@ mod tests {
         assert_eq!(repo.git(&["rev-parse", &format!("{sha}^")]), before);
         assert_eq!(
             repo.git(&["log", "-1", "--format=%an <%ae>|%cn <%ce>|%s", &sha]),
-            "Agent Board <agent@agent-board.local>|Agent Board <agent@agent-board.local>|T001 · Add greeting"
+            "Agent Board <agent@agent-board.local>|Agent Board <chain@agent-board.local>|T001 · Add greeting"
         );
         assert_eq!(
             dirty_files(repo.path()).await.unwrap(),
@@ -1215,10 +1294,9 @@ mod tests {
     }
 
     /// `git switch -c <new>` takes no index lock, and a `commit-msg` hook runs
-    /// after the guard: the one window left. The commit is then not reported as
-    /// the branch's.
+    /// after the guard: the one window left.
     #[tokio::test]
-    async fn commit_all_never_returns_a_commit_that_landed_on_another_branch() {
+    async fn commit_all_says_where_a_commit_landed_and_how_to_keep_it() {
         let (repo, base) = repo_on_spec_branch();
         repo.hook("commit-msg", "unset GIT_INDEX_FILE\ngit switch -q -c mine\n");
 
@@ -1226,15 +1304,112 @@ mod tests {
             .await
             .unwrap_err();
 
+        let landed = tip(&repo, "mine");
+        let short = &landed[..7];
         assert_eq!(
             precondition(err),
             (
                 WRONG_BRANCH,
-                format!("The checkout moved to mine during the commit, which landed there. Switch to {SPEC} first."),
+                format!("Commit {short} is on mine, not on {SPEC}: the checkout changed while it was being made. Retrying on {SPEC} does the work again. To keep the commit instead, run `git merge --ff-only {short}` on {SPEC} before retrying."),
                 vec![]
             )
         );
         assert_eq!(tip(&repo, SPEC), base);
+
+        // Done as it says, Retry finds the commit.
+        repo.git(&["switch", "-q", SPEC]);
+        repo.git(&["merge", "-q", "--ff-only", short]);
+        assert_eq!(
+            unrecorded_commit(repo.path(), SPEC, &base, "T001 · Add login").await.unwrap(),
+            Some(landed)
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_all_names_no_branch_once_the_user_switched_back() {
+        let (repo, base) = repo_on_spec_branch();
+        repo.hook("commit-msg", "unset GIT_INDEX_FILE\ngit switch -q -c mine\n");
+        repo.hook("post-commit", &format!("unset GIT_INDEX_FILE\ngit switch -q {SPEC}\n"));
+
+        let err = commit_all(repo.path(), SPEC, &base, "T001 · Add login")
+            .await
+            .unwrap_err();
+
+        assert_eq!(current_branch(repo.path()).await.unwrap().as_deref(), Some(SPEC));
+        let short = tip(&repo, "mine")[..7].to_string();
+        let (code, message, _) = precondition(err);
+        assert_eq!(code, WRONG_BRANCH);
+        assert!(message.starts_with(&format!("Commit {short} is not on {SPEC}: ")), "{message}");
+        assert!(message.contains(&format!("`git merge --ff-only {short}`")), "{message}");
+    }
+
+    /// Git moves the branch before it writes the index: its exit code does not
+    /// say whether the commit was made.
+    #[tokio::test]
+    async fn commit_all_returns_a_commit_git_made_before_it_failed() {
+        let (repo, base) = repo_on_spec_branch();
+        // The new index can't be put in place: a directory is in the way.
+        repo.hook("commit-msg", "rm -f .git/index && mkdir -p .git/index/x\n");
+
+        let sha = commit_all(repo.path(), SPEC, &base, "T001 · Add login")
+            .await
+            .unwrap();
+
+        assert_eq!(sha, tip(&repo, SPEC));
+        assert_eq!(repo.git(&["rev-parse", &format!("{sha}^")]), base);
+    }
+
+    /// The user's commit, made as soon as git released the lock.
+    const USER_COMMITS_RIGHT_AFTER: &str = "rm .git/hooks/post-commit\nunset GIT_INDEX_FILE GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL\ngit -c user.name=Me -c user.email=me@example.com commit -q --allow-empty -m Mine\n";
+
+    #[tokio::test]
+    async fn commit_all_never_returns_a_commit_the_user_made_right_after() {
+        let (repo, base) = repo_on_spec_branch();
+        repo.hook("post-commit", USER_COMMITS_RIGHT_AFTER);
+
+        let err = commit_all(repo.path(), SPEC, &base, "T001 · Add login")
+            .await
+            .unwrap_err();
+
+        let users = tip(&repo, SPEC);
+        let made = repo.git(&["rev-parse", &format!("{users}^")]);
+        assert_eq!(
+            precondition(err),
+            (
+                HEAD_MOVED,
+                format!(
+                    "Commit {} was made, but another commit was made on {SPEC} right after it ({}). Move that one to a branch of its own, so that {SPEC} is back at the first one, then retry: the first one is kept.",
+                    &made[..7], &users[..7]
+                ),
+                vec![]
+            )
+        );
+
+        // Done as it says, Retry finds the commit.
+        let find = || unrecorded_commit(repo.path(), SPEC, &base, "T001 · Add login");
+        assert_eq!(find().await.unwrap(), None);
+        repo.git(&["branch", "mine"]);
+        repo.git(&["update-ref", &format!("refs/heads/{SPEC}"), &made]);
+        assert_eq!(find().await.unwrap(), Some(made));
+    }
+
+    #[tokio::test]
+    async fn commit_all_sets_its_identity_whatever_the_users_config() {
+        let (repo, base) = repo_on_spec_branch();
+        for section in ["user", "author", "committer"] {
+            repo.append_config(&format!("[{section}]\n\tname = Me\n\temail = me@example.com\n"));
+        }
+
+        let sha = commit_all(repo.path(), SPEC, &base, "T001 · Add login").await.unwrap();
+
+        assert_eq!(
+            repo.git(&["log", "-1", "--format=%an <%ae>|%cn <%ce>", &sha]),
+            "Agent Board <agent@agent-board.local>|Agent Board <chain@agent-board.local>"
+        );
+        assert_eq!(
+            unrecorded_commit(repo.path(), SPEC, &base, "T001 · Add login").await.unwrap(),
+            Some(sha)
+        );
     }
 
     #[tokio::test]
@@ -1277,7 +1452,7 @@ mod tests {
         repo.write(".git/template.txt", "Ticket:\n# Describe the change\n");
         let template = repo.path().join(".git/template.txt");
         repo.append_config(&format!(
-            "[commit]\n\tcleanup = scissors\n\tverbose = true\n\tstatus = true\n\ttemplate = \"{}\"\n",
+            "[commit]\n\tcleanup = strip\n\tverbose = true\n\tstatus = true\n\ttemplate = \"{}\"\n",
             template.display().to_string().replace('\\', "/")
         ));
         let message = "T001 · Add login\n\n# kept\nbody";
@@ -1311,6 +1486,52 @@ mod tests {
         }
     }
 
+    /// The identity agent-board's standard tasks set in a repository: the
+    /// user's and the agent's commits then have the chain commits' author.
+    const BOARD_USER: &str = "[user]\n\tname = Agent Board\n\temail = agent@agent-board.local\n";
+
+    #[tokio::test]
+    async fn unrecorded_commit_is_only_the_servers_when_the_checkout_has_its_identity() {
+        let message = "T001 · Add login";
+        let (repo, base) = repo_on_spec_branch();
+        repo.append_config(BOARD_USER);
+        let find = || unrecorded_commit(repo.path(), SPEC, &base, message);
+
+        let sha = commit_all(repo.path(), SPEC, &base, message).await.unwrap();
+        assert_eq!(find().await.unwrap(), Some(sha), "the server's");
+
+        repo.git(&["commit", "-q", "--amend", "--no-edit"]);
+        assert_eq!(find().await.unwrap(), None, "amended by the user");
+
+        let (repo, base) = repo_on_spec_branch();
+        repo.append_config(BOARD_USER);
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", message]);
+        assert_eq!(
+            unrecorded_commit(repo.path(), SPEC, &base, message).await.unwrap(),
+            None,
+            "the agent's own"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrecorded_commit_finds_a_commit_whose_message_a_hook_prefixed() {
+        let (repo, base) = repo_on_spec_branch();
+        repo.hook("prepare-commit-msg", "msg=$(cat \"$1\")\nprintf 'ABC-12 %s\\n' \"$msg\" > \"$1\"\n");
+
+        let sha = commit_all(repo.path(), SPEC, &base, "T001 · Add login").await.unwrap();
+
+        assert_eq!(message_of(&repo, &sha), "ABC-12 T001 · Add login");
+        assert_eq!(
+            unrecorded_commit(repo.path(), SPEC, &base, "T001 · Add login").await.unwrap(),
+            Some(sha)
+        );
+        assert_eq!(
+            unrecorded_commit(repo.path(), SPEC, &base, "T002 · Add login").await.unwrap(),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn unrecorded_commit_is_none_for_anything_else() {
         let (repo, base) = repo_on_spec_branch();
@@ -1336,25 +1557,61 @@ mod tests {
     }
 
     #[test]
-    fn is_server_commit_reads_the_raw_commit() {
-        const AGENT: &str = "Agent Board <agent@agent-board.local> 1765500000 -0300";
-        let commit = |parents: &str, committer: &str, extra: &str, message: &str| {
-            format!("tree aaa\n{parents}author Someone <s@example.com> 1 +0000\ncommitter {committer}\n{extra}\n{message}")
+    fn parse_server_commit_reads_the_raw_commit() {
+        const CHAIN: &str = "Agent Board <chain@agent-board.local> 1765500000 -0300";
+        let commit = |parents: &str, committer: &str, extra: &str| {
+            format!("tree aaa\n{parents}author Someone <s@example.com> 1 +0000\ncommitter {committer}\n{extra}\nT001 · Add login\n\nWhy\n")
         };
-        let ours = |raw: String| is_server_commit(raw.as_bytes(), "p1", "T001 · Add login");
+        let message = |raw: String| parse_server_commit(raw.as_bytes(), "p1");
+        let ours = Some("T001 · Add login\n\nWhy\n".to_string());
 
-        assert!(ours(commit("parent p1\n", AGENT, "", "T001 · Add login\n")));
+        assert_eq!(message(commit("parent p1\n", CHAIN, "")), ours);
         // A signed commit: its header goes on in lines that start with a space.
         let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n parent p2\n -----END PGP SIGNATURE-----\n";
-        assert!(ours(commit("parent p1\n", AGENT, signature, "T001 · Add login\n")));
+        assert_eq!(message(commit("parent p1\n", CHAIN, signature)), ours);
 
-        assert!(!ours(commit("parent p1\nparent p2\n", AGENT, "", "T001 · Add login\n")), "a merge");
-        assert!(!ours(commit("", AGENT, "", "T001 · Add login\n")), "a root commit");
-        let user = "Agent Board <me@example.com> 1 +0000";
-        assert!(!ours(commit("parent p1\n", user, "", "T001 · Add login\n")), "another email");
-        assert!(!ours(commit("parent p1\n", AGENT, "", "T001 · Add login page\n")));
-        assert!(!ours(commit("parent p1\n", AGENT, "", "\nT001 · Add login\n")));
-        assert!(!is_server_commit(b"", "p1", ""));
+        assert_eq!(message(commit("parent p1\nparent p2\n", CHAIN, "")), None, "a merge");
+        assert_eq!(message(commit("parent p2\n", CHAIN, "")), None, "on another commit");
+        assert_eq!(message(commit("", CHAIN, "")), None, "a root commit");
+        for other in [
+            "Agent Board <agent@agent-board.local> 1 +0000",
+            "Agent Boards <chain@agent-board.local> 1 +0000",
+            "My Agent Board <chain@agent-board.local> 1 +0000",
+            "Agent Board <chain@agent-board.local.example.com> 1 +0000",
+        ] {
+            assert_eq!(message(commit("parent p1\n", other, "")), None, "{other}");
+        }
+        assert_eq!(parse_server_commit(b"", "p1"), None);
+    }
+
+    #[test]
+    fn printed_commit_reads_gits_summary_line() {
+        let printed = |text: &str| printed_commit(text.as_bytes());
+        assert_eq!(
+            printed("[spec/a-1234abcd 6cc5e0c] T001 · Fix [a b] c\n Author: Agent Board\n").as_deref(),
+            Some("6cc5e0c")
+        );
+        assert_eq!(printed("[HEAD desacoplado 6cc5e0c] T001\n").as_deref(), Some("6cc5e0c"));
+        assert_eq!(printed("[fix]it 6cc5e0c] T001\n").as_deref(), Some("6cc5e0c"));
+        assert_eq!(printed(""), None);
+        assert_eq!(printed("On branch main\n"), None);
+        assert_eq!(printed("[main not-a-sha] T001\n"), None);
+    }
+
+    /// The server's own environment must not reach its commits.
+    #[test]
+    fn git_command_removes_every_inherited_identity_variable() {
+        let repo = TestRepo::new();
+        let command = git_command(repo.path(), &["commit"]);
+        for role in ["AUTHOR", "COMMITTER"] {
+            for field in ["NAME", "EMAIL", "DATE"] {
+                let var = format!("GIT_{role}_{field}");
+                assert!(
+                    command.get_envs().any(|(name, value)| name == var.as_str() && value.is_none()),
+                    "{var}"
+                );
+            }
+        }
     }
 
     // --- changed_files / changes_data -------------------------------------

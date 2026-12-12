@@ -2304,7 +2304,7 @@ mod tests {
                 self.db
                     .call(move |conn| {
                         spec_chain_service::record_verification(conn, &id, &passed_checks(), "{}")?;
-                        spec_chain_service::begin_pr_changes(conn, &id, &request)
+                        spec_chain_service::begin_pr_changes(conn, &id, &request, None)
                     })
                     .await
                     .unwrap();
@@ -2904,7 +2904,7 @@ mod tests {
             let id = card_id.clone();
             chain
                 .db
-                .call(move |conn| spec_chain_service::begin_pr_changes(conn, &id, "Second change"))
+                .call(move |conn| spec_chain_service::begin_pr_changes(conn, &id, "Second change", None))
                 .await
                 .unwrap();
             (card_id, first)

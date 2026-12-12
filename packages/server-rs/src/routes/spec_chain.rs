@@ -10,9 +10,9 @@
 //! [`cancel_spec_chain`]. Once the PR card awaits review, the task routes ask
 //! for changes on it ([`request_pr_changes`]) or create its PR
 //! (`tasks::create_spec_pr`), after [`ensure_pr_checkout`]. A commit that was
-//! made but not recorded because the server stopped in between is recorded
-//! first, on a retry ([`recover_task_commit`]) and on an action on the card
-//! ([`recover_pr_commit`]).
+//! made but not recorded because the server stopped in between is found and
+//! recorded by the next retry ([`recover_task_commit`]) or action on the card
+//! ([`unrecorded_pr_commit`]).
 //!
 //! Chain runs work in the repository's own checkout (never a worktree), with
 //! the spec's agent. Every git command goes through `services::checkout_git`;
@@ -209,8 +209,9 @@ pub(crate) struct ResumeBody {
 /// Before 4, a failed next task whose run was committed just before the server
 /// stopped is recorded as `done` ([`recover_task_commit`]), and the step after
 /// it is the one checked and run. It stays recorded even if that step is
-/// refused: it only makes the task match git. The note was for the recovered
-/// task, so the next one does not get it.
+/// refused: it only makes the task match git. The body was about the recovered
+/// task, so the next one gets no note, and `keep_changes` no longer holds: that
+/// run's work is in the commit, so what is uncommitted came from elsewhere.
 ///
 /// Only then is the chain claimed (`generating`, re-checking 1 and 2
 /// atomically) and the step run as [`advance_chain`] runs it: the task, with
@@ -223,7 +224,7 @@ pub(crate) async fn resume_spec(
 ) -> Result<Json<Spec>, AppError> {
     info!(id = %id, "POST /specs/:id/resume");
 
-    let ResumeBody { note, keep_changes } = body.map(|Json(body)| body).unwrap_or_default();
+    let ResumeBody { note, mut keep_changes } = body.map(|Json(body)| body).unwrap_or_default();
     let mut note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
 
     let chain = load_chain(&state, &id).await?;
@@ -232,6 +233,7 @@ pub(crate) async fn resume_spec(
     if recover_task_commit(&state, &chain, &step).await? {
         (step, tip) = resumable_step(&state, &chain).await?;
         note = None;
+        keep_changes = false;
     }
 
     match step {
@@ -781,7 +783,14 @@ async fn branch_changes(repo: &FsPath, base: &str, branch: &str) -> String {
 /// 3. the checkout is not on the spec branch at the card's tip (`pr_tip`), or
 ///    has uncommitted changes (409 `WRONG_BRANCH` / `HEAD_MOVED` /
 ///    `DIRTY_TREE`).
-pub(crate) async fn ensure_pr_checkout(state: &AppState, chain: &Chain) -> Result<(), AppError> {
+///
+/// `recovered` is the card's tip when its last commit is not recorded yet
+/// ([`unrecorded_pr_commit`]).
+pub(crate) async fn ensure_pr_checkout(
+    state: &AppState,
+    chain: &Chain,
+    recovered: Option<&str>,
+) -> Result<(), AppError> {
     let (repository_id, spec_id) = (chain.spec.repository_id.clone(), chain.spec.id.clone());
     let tip = state
         .db
@@ -791,22 +800,28 @@ pub(crate) async fn ensure_pr_checkout(state: &AppState, chain: &Chain) -> Resul
         })
         .await?;
     let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
-    checkout_git::ensure_clean_on_branch(repo, branch, tip.as_deref()).await
+    checkout_git::ensure_clean_on_branch(repo, branch, recovered.or(tip.as_deref())).await
+}
+
+/// The commit of a change request that was never recorded on the PR card.
+struct PrCommit {
+    sha: String,
+    /// The spec branch's changes up to it.
+    changes: String,
 }
 
 /// When the PR card awaits review and the checkout is at the commit of its last
 /// change request, which was never recorded (the server stopped, or the
-/// database write failed, right after the commit), records the commit and the
-/// spec branch's changes on the card and clears the error the restart left.
-/// Without this the checkout would never be at the card's tip again.
+/// database write failed, right after the commit), that commit. Only reads.
+/// Without it the checkout would never be at the card's tip again.
 ///
-/// Returns that commit. It comes before [`ensure_pr_checkout`], and refuses
-/// like its first check while another spec's chain runs in the checkout.
-pub(crate) async fn recover_pr_commit(
+/// It comes before [`ensure_pr_checkout`], and refuses like its first check
+/// while another spec's chain runs in the checkout.
+async fn unrecorded_pr_commit(
     state: &AppState,
     chain: &Chain,
     card_id: &str,
-) -> Result<Option<String>, AppError> {
+) -> Result<Option<PrCommit>, AppError> {
     let (repository_id, spec_id, id) =
         (chain.spec.repository_id.clone(), chain.spec.id.clone(), card_id.to_string());
     let (card, tip) = state
@@ -833,7 +848,20 @@ pub(crate) async fn recover_pr_commit(
     };
 
     let changes = changes_between(repo, base, &sha).await;
-    let (id, commit) = (card.id.clone(), sha.clone());
+    Ok(Some(PrCommit { sha, changes }))
+}
+
+/// Records the card's [`unrecorded_pr_commit`], with the spec branch's changes,
+/// and clears the error the restart left. Returns the commit, if there was one.
+pub(crate) async fn recover_pr_commit(
+    state: &AppState,
+    chain: &Chain,
+    card_id: &str,
+) -> Result<Option<String>, AppError> {
+    let Some(PrCommit { sha, changes }) = unrecorded_pr_commit(state, chain, card_id).await? else {
+        return Ok(None);
+    };
+    let (id, commit) = (card_id.to_string(), sha.clone());
     let recorded = state
         .db
         .call(move |conn| spec_chain_service::record_recovered_pr_changes(conn, &id, &commit, &changes))
@@ -842,35 +870,45 @@ pub(crate) async fn recover_pr_commit(
         // The card left review meanwhile; claiming it says why it can't run.
         return Ok(None);
     }
-    commit_recovered(state, &chain.spec.id, &card.id, &sha, TaskStatus::AwaitingReview).await;
+    commit_recovered(state, &chain.spec.id, card_id, &sha, TaskStatus::AwaitingReview).await;
     Ok(Some(sha))
 }
 
 /// A change request on the spec PR card: the user's chat `request` while the
-/// card awaits review. First the commit of the previous request is recorded,
-/// if the server stopped before doing it ([`recover_pr_commit`]): this one
-/// goes on from there. After [`ensure_pr_checkout`] (which refuses, changing
+/// card awaits review. After [`ensure_pr_checkout`] (which refuses, changing
 /// nothing), the card runs again with the request as its `run_note` and the
 /// spec holds the checkout (`begin_pr_changes`, which re-checks the card and
 /// the lock atomically); the user's message joins the card's chat; the
 /// review-changes run starts in the checkout. A run that can't start returns
 /// the card to review with the reason (`record_pr_changes`), and the request
 /// still succeeds: the card shows why.
+///
+/// When the server stopped before recording the previous request's commit
+/// ([`unrecorded_pr_commit`]), this one goes on from that commit, which is
+/// recorded as the card runs again. A refused request does not record it, so
+/// Create PR still stops to have it reviewed.
 pub(crate) async fn request_pr_changes(state: &AppState, card: &Task, request: &str) -> Result<(), AppError> {
     let spec_id = card
         .spec_id
         .clone()
         .ok_or_else(|| AppError::Conflict("The PR card has no spec.".to_string()))?;
     let chain = load_chain(state, &spec_id).await?;
-    recover_pr_commit(state, &chain, &card.id).await?;
-    ensure_pr_checkout(state, &chain).await?;
+    let recovered = unrecorded_pr_commit(state, &chain, &card.id).await?;
+    let recovered_sha = recovered.as_ref().map(|commit| commit.sha.clone());
+    ensure_pr_checkout(state, &chain, recovered_sha.as_deref()).await?;
 
     let (id, note) = (card.id.clone(), request.to_string());
     let running = state
         .db
-        .call(move |conn| spec_chain_service::begin_pr_changes(conn, &id, &note))
+        .call(move |conn| {
+            let recovered = recovered.as_ref().map(|commit| (commit.sha.as_str(), commit.changes.as_str()));
+            spec_chain_service::begin_pr_changes(conn, &id, &note, recovered)
+        })
         .await?;
-    task_changed(state, &spec_id, &running.id, "coding").await;
+    match recovered_sha {
+        Some(sha) => commit_recovered(state, &spec_id, &running.id, &sha, TaskStatus::Coding).await,
+        None => task_changed(state, &spec_id, &running.id, "coding").await,
+    }
     state
         .sse_emitter
         .store_event(&running.id, crate::routes::tasks::user_chat_event(request))
