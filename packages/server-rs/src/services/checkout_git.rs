@@ -318,6 +318,10 @@ pub(crate) async fn changed_files(
 /// mirrored here: `path`, `status` (`added` | `deleted` | `modified`),
 /// `additions`, `deletions`, `oldContent`, `newContent`. A content field is
 /// left out when the blob is over 500 KB or is not UTF-8.
+///
+/// The user's diff settings never shape it: no external diff or textconv
+/// driver runs, and the patch always has `a/` and `b/` prefixes
+/// (`diff.noprefix` and `diff.mnemonicPrefix` are overridden).
 pub(crate) async fn changes_data(repo: &Path, from: &str, to: &str) -> Result<String, AppError> {
     reject_option_like("commit", from)?;
     reject_option_like("commit", to)?;
@@ -338,7 +342,7 @@ pub(crate) async fn changes_data(repo: &Path, from: &str, to: &str) -> Result<St
     .await?;
     let numstat = run_git_ok(
         repo,
-        &["diff", "--numstat", "-z", "--no-renames", from, to, "--"],
+        &["diff", "--numstat", "-z", "--no-textconv", "--no-renames", from, to, "--"],
         "Could not count changed lines",
     )
     .await?;
@@ -347,6 +351,9 @@ pub(crate) async fn changes_data(repo: &Path, from: &str, to: &str) -> Result<St
         &[
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--no-color",
             "--no-renames",
             from,
@@ -483,7 +490,7 @@ pub(crate) async fn ensure_on_branch(
         let found = current.as_deref().unwrap_or("detached HEAD");
         return Err(AppError::Precondition {
             code: WRONG_BRANCH,
-            message: format!("The checkout is on `{found}`. Switch to `{branch}` first."),
+            message: format!("The checkout is on {found}. Switch to {branch} first."),
             files: vec![],
         });
     }
@@ -1012,6 +1019,43 @@ mod tests {
         assert!(!diff.contains("stray.txt"), "{diff}");
     }
 
+    #[tokio::test]
+    async fn changes_data_does_not_depend_on_the_users_diff_config() {
+        use std::io::Write;
+
+        let repo = TestRepo::new();
+        repo.write("keep.txt", "one\n");
+        let from = repo.commit("Base");
+        repo.write("keep.txt", "two\n");
+        let to = repo.commit("Change");
+        // The user's own diff settings, in this temp repo only: no prefixes,
+        // mnemonic prefixes, and a textconv driver for every .txt file whose
+        // command does not exist (git fails if it runs it).
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.path().join(".git/config"))
+            .unwrap()
+            .write_all(
+                b"[diff]\n\tnoprefix = true\n\tmnemonicPrefix = true\n[diff \"broken\"]\n\ttextconv = agent-board-missing-textconv\n",
+            )
+            .unwrap();
+        repo.write(".git/info/attributes", "*.txt diff=broken\n");
+
+        let data: Value =
+            serde_json::from_str(&changes_data(repo.path(), &from, &to).await.unwrap()).unwrap();
+
+        let diff = data["diff"].as_str().unwrap();
+        assert!(diff.starts_with("diff --git a/keep.txt b/keep.txt\n"), "{diff}");
+        assert!(diff.contains("\n--- a/keep.txt\n+++ b/keep.txt\n"), "{diff}");
+        assert!(diff.contains("\n-one\n+two\n"), "{diff}");
+        let files = data["files"].as_array().unwrap();
+        assert_eq!(
+            file_entry(files, "keep.txt"),
+            &json!({"path": "keep.txt", "status": "modified", "additions": 1, "deletions": 1,
+                    "oldContent": "one\n", "newContent": "two\n"})
+        );
+    }
+
     // --- resolve_base ------------------------------------------------------
 
     #[tokio::test]
@@ -1109,7 +1153,7 @@ mod tests {
             precondition(err),
             (
                 WRONG_BRANCH,
-                "The checkout is on `main`. Switch to `spec/x-1234abcd` first.".to_string(),
+                "The checkout is on main. Switch to spec/x-1234abcd first.".to_string(),
                 vec![]
             )
         );
@@ -1126,7 +1170,7 @@ mod tests {
             precondition(err),
             (
                 WRONG_BRANCH,
-                "The checkout is on `detached HEAD`. Switch to `main` first.".to_string(),
+                "The checkout is on detached HEAD. Switch to main first.".to_string(),
                 vec![]
             )
         );

@@ -237,7 +237,6 @@ pub fn parse_validate_result(output: &str) -> Result<ValidateResult, String> {
 }
 
 /// How a task run ended, as the agent reports it.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerdictResult {
@@ -246,7 +245,6 @@ pub enum VerdictResult {
 }
 
 /// What the agent says about the tests it ran.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum VerdictTests {
     #[serde(rename = "pass")]
@@ -258,7 +256,6 @@ pub enum VerdictTests {
 }
 
 /// The `TASK_RESULT` block an implement, verification or changes run ends with.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TaskVerdict {
     pub result: VerdictResult,
@@ -266,7 +263,6 @@ pub struct TaskVerdict {
     pub notes: String,
 }
 
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 impl TaskVerdict {
     /// The run succeeded: the agent finished and the tests pass or do not apply.
     pub fn is_success(&self) -> bool {
@@ -276,7 +272,6 @@ impl TaskVerdict {
 
 /// Parses the `TASK_RESULT` block a task run ends with (last block wins).
 /// Errors are shown to the user as the reason the run failed.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 pub fn parse_task_verdict(output: &str) -> Result<TaskVerdict, String> {
     let block = extract_block(output, "TASK_RESULT").ok_or("missing TASK_RESULT block")?;
     serde_json::from_str(strip_code_fence(block))
@@ -284,7 +279,6 @@ pub fn parse_task_verdict(output: &str) -> Result<TaskVerdict, String> {
 }
 
 /// Why a verdict that is not a success failed the run.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 pub fn verdict_failure_message(v: &TaskVerdict) -> String {
     if v.result == VerdictResult::Blocked {
         format!("The agent did not finish the task: {}", v.notes)

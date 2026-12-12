@@ -117,7 +117,7 @@ mod tests {
     async fn precondition_without_files_has_empty_details() {
         let (status, body) = body_of(AppError::Precondition {
             code: "WRONG_BRANCH",
-            message: "The checkout is on `main`. Switch to `spec/x` first.".into(),
+            message: "The checkout is on main. Switch to spec/x first.".into(),
             files: vec![],
         })
         .await;
@@ -127,7 +127,7 @@ mod tests {
             body,
             json!({
                 "error": "Conflict",
-                "message": "The checkout is on `main`. Switch to `spec/x` first.",
+                "message": "The checkout is on main. Switch to spec/x first.",
                 "code": "WRONG_BRANCH",
                 "details": [],
             })

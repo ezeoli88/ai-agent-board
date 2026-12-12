@@ -467,11 +467,12 @@ pub struct DeletedSpec {
 ///
 /// Specs are disposable: once a task exists, its code is the source of truth.
 /// A sent spec's chain tasks and PR card are deleted with it (see
-/// `spec_chain_service::delete_chain_tasks`), but never while its chain runs
-/// (`sent` + `generating`: `Conflict`). Any other task created from the spec
-/// stays and only loses its link (`tasks.spec_id`, whose foreign key would
-/// otherwise reject the delete). All of it happens in one transaction, chain
-/// tasks first; only database rows change.
+/// `spec_chain_service::delete_chain_tasks`), but never while its chain holds
+/// the checkout: while it runs (`sent` + `generating`) or its PR card creates
+/// the PR (`approved`) (`Conflict`, [`CHAIN_RUNNING_DELETE`]). Any other task
+/// created from the spec stays and only loses its link (`tasks.spec_id`, whose
+/// foreign key would otherwise reject the delete). All of it happens in one
+/// transaction, chain tasks first; only database rows change.
 ///
 /// Returns `AppError::NotFound` if the spec didn't exist (nothing changes).
 pub fn delete_spec(conn: &Connection, id: &str) -> Result<DeletedSpec, AppError> {
@@ -480,8 +481,8 @@ pub fn delete_spec(conn: &Connection, id: &str) -> Result<DeletedSpec, AppError>
     // Dropping `tx` on an early return rolls back.
     let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
 
-    let spec = get_spec_by_id(&tx, id)?;
-    if spec.stage == SpecStage::Sent && spec.status == SpecStatus::Generating {
+    get_spec_by_id(&tx, id)?;
+    if chain_holds_checkout(&tx, "s.id = ?1", &[&id])? {
         return Err(AppError::Conflict(CHAIN_RUNNING_DELETE.to_string()));
     }
 
@@ -510,22 +511,85 @@ pub fn delete_spec(conn: &Connection, id: &str) -> Result<DeletedSpec, AppError>
     Ok(DeletedSpec { deleted_tasks, unlinked_tasks })
 }
 
-/// Deletes every spec of a repository, unlinking the tasks created from them
-/// (see [`delete_spec`]), so the repository itself can be deleted:
-/// `specs.repository_id` references it. Returns the IDs of the deleted specs,
-/// so the caller can remove their attachment directories once the
-/// transaction commits (the attachment rows go with the specs, the files do
-/// not).
+/// Deletes every spec of a repository as [`delete_spec`] does: their chain
+/// tasks and PR cards go with them, other tasks created from them only lose
+/// their link. Then the repository itself can be deleted:
+/// `specs.repository_id` references it. Returns the deleted specs, so the
+/// caller can remove their attachment directories once the transaction
+/// commits (the attachment rows go with the specs, the files do not), and the
+/// deleted chain tasks, so it can tell clients.
+///
+/// Refused with [`CHAIN_RUNNING_DELETE`] (`Conflict`), changing nothing,
+/// while a chain of the repository holds its checkout: it runs, or its PR
+/// card is creating the PR. Only database rows change.
 ///
 /// Part of a larger delete: run it in the caller's transaction.
-pub fn delete_specs_for_repository(conn: &Connection, repository_id: &str) -> Result<Vec<String>, AppError> {
+pub fn delete_specs_for_repository(conn: &Connection, repository_id: &str) -> Result<DeletedSpecs, AppError> {
+    if chain_holds_checkout(conn, "s.repository_id = ?1", &[&repository_id])? {
+        return Err(AppError::Conflict(CHAIN_RUNNING_DELETE.to_string()));
+    }
+
+    let spec_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM specs WHERE repository_id = ?1")
+            .map_err(AppError::Database)?;
+        let rows = stmt
+            .query_map([repository_id], |row| row.get(0))
+            .map_err(AppError::Database)?;
+        rows.collect::<Result<_, _>>().map_err(AppError::Database)?
+    };
+    let mut deleted_tasks = Vec::new();
+    for spec_id in &spec_ids {
+        deleted_tasks.extend(crate::services::spec_chain_service::delete_chain_tasks(conn, spec_id)?);
+    }
+
     conn.execute(
         "UPDATE tasks SET spec_id = NULL \
          WHERE spec_id IN (SELECT id FROM specs WHERE repository_id = ?1)",
         [repository_id],
     )
     .map_err(AppError::Database)?;
-    delete_specs_returning_ids(conn, "DELETE FROM specs WHERE repository_id = ?1 RETURNING id", &[&repository_id])
+    let spec_ids = delete_specs_returning_ids(
+        conn,
+        "DELETE FROM specs WHERE repository_id = ?1 RETURNING id",
+        &[&repository_id],
+    )?;
+    Ok(DeletedSpecs { spec_ids, deleted_tasks })
+}
+
+/// What [`delete_specs_for_repository`] deleted, so the caller can tell
+/// clients and remove the specs' attachment directories.
+#[derive(Debug, Default, PartialEq)]
+pub struct DeletedSpecs {
+    /// The deleted specs.
+    pub spec_ids: Vec<String>,
+    /// Their chain tasks and PR cards, deleted with them.
+    pub deleted_tasks: Vec<String>,
+}
+
+/// Why every spec can't be deleted (data import or reset) while a chain runs.
+pub const CHAIN_RUNNING_DATA: &str =
+    "A spec's tasks are running. Stop the running task from its card, then try again.";
+
+/// A spec row `s` whose implement chain holds the repository's checkout: it
+/// runs (`sent` + `generating`), or its PR card is creating the PR
+/// (`approved`), which leaves the spec's status alone.
+const CHAIN_HOLDS_CHECKOUT: &str = "(s.stage = 'sent' AND s.status = 'generating') \
+     OR EXISTS (SELECT 1 FROM tasks t \
+                WHERE t.spec_id = s.id AND t.kind = 'spec_pr' AND t.status = 'approved')";
+
+/// Whether a spec matching `filter` (a condition on `specs s`) has a chain
+/// that holds its checkout (see [`CHAIN_HOLDS_CHECKOUT`]).
+fn chain_holds_checkout(
+    conn: &Connection,
+    filter: &str,
+    params: &[&dyn rusqlite::types::ToSql],
+) -> Result<bool, AppError> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM specs s WHERE ({filter}) AND ({CHAIN_HOLDS_CHECKOUT}))"
+    );
+    conn.query_row(&sql, params, |row| row.get(0))
+        .map_err(AppError::Database)
 }
 
 /// Deletes every spec, unlinking all tasks created from one, so tasks and
@@ -533,8 +597,14 @@ pub fn delete_specs_for_repository(conn: &Connection, repository_id: &str) -> Re
 /// `specs.repository_id` reference them. Returns the IDs of the deleted specs
 /// (see [`delete_specs_for_repository`]).
 ///
+/// Refused with [`CHAIN_RUNNING_DATA`] (`Conflict`), changing nothing, while
+/// any chain holds its checkout: it runs, or its PR card is creating the PR.
+///
 /// Part of a larger delete: run it in the caller's transaction.
 pub fn delete_all_specs(conn: &Connection) -> Result<Vec<String>, AppError> {
+    if chain_holds_checkout(conn, "1 = 1", &[])? {
+        return Err(AppError::Conflict(CHAIN_RUNNING_DATA.to_string()));
+    }
     conn.execute("UPDATE tasks SET spec_id = NULL WHERE spec_id IS NOT NULL", [])
         .map_err(AppError::Database)?;
     delete_specs_returning_ids(conn, "DELETE FROM specs RETURNING id", &[])
@@ -1894,6 +1964,123 @@ mod tests {
         ids
     }
 
+    fn assert_chain_conflict<T: std::fmt::Debug>(result: Result<T, AppError>, message: &str) {
+        match result {
+            Err(AppError::Conflict(msg)) => assert_eq!(msg, message),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    fn task_ids(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT id FROM tasks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A sent spec of `repo-1` whose chain stopped (`failed`), with one task
+    /// (`<prefix>-t1`) and its PR card (`<prefix>-card`) in `card_status`.
+    fn stopped_chain_with_card(conn: &Connection, prefix: &str, card_status: &str) -> String {
+        let spec = spec_with_status(conn, SpecStatus::Failed);
+        conn.execute("UPDATE specs SET stage = 'sent' WHERE id = ?1", [&spec.id]).unwrap();
+        let (task, card) = (format!("{prefix}-t1"), format!("{prefix}-card"));
+        chain_row(conn, &task, "spec_task", &spec.id);
+        chain_row(conn, &card, "spec_pr", &spec.id);
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&task]).unwrap();
+        conn.execute("UPDATE tasks SET status = ?2 WHERE id = ?1", [&card, card_status]).unwrap();
+        conn.execute("UPDATE specs SET pr_task_id = ?2 WHERE id = ?1", [&spec.id, &card]).unwrap();
+        spec.id
+    }
+
+    #[test]
+    fn test_delete_spec_is_refused_while_its_pr_is_being_created() {
+        let conn = migrated_db();
+        let spec_id = stopped_chain_with_card(&conn, "a", "approved");
+        conn.execute("UPDATE specs SET status = 'ready' WHERE id = ?1", [&spec_id]).unwrap();
+
+        // Create PR holds the card (`approved`) but not the spec's status.
+        assert_chain_conflict(delete_spec(&conn, &spec_id), CHAIN_RUNNING_DELETE);
+        assert!(get_spec_by_id(&conn, &spec_id).is_ok());
+        assert_eq!(task_ids(&conn), vec!["a-card".to_string(), "a-t1".to_string()]);
+
+        conn.execute("UPDATE tasks SET status = 'awaiting_review' WHERE id = 'a-card'", []).unwrap();
+        let deleted = delete_spec(&conn, &spec_id).unwrap();
+        assert_eq!(sorted(deleted.deleted_tasks), vec!["a-card".to_string(), "a-t1".to_string()]);
+        assert!(task_ids(&conn).is_empty());
+    }
+
+    #[test]
+    fn test_delete_specs_for_repository_deletes_chain_rows_but_not_while_a_chain_holds_the_checkout() {
+        let conn = migrated_db();
+        conn.execute(
+            "INSERT INTO repositories (id, name, url) VALUES ('repo-2', 'Other', 'file:///other')",
+            [],
+        )
+        .unwrap();
+        let (linked_spec, linked) = approved_spec(&conn, "linked-1");
+        let chain = stopped_chain_with_card(&conn, "a", "approved");
+        // Another repository's running chain does not hold this checkout.
+        let other = create_spec(
+            &conn,
+            &CreateSpecInput {
+                repository_id: "repo-2".into(),
+                user_input: "other idea".into(),
+                title: None,
+                agent_type: None,
+                agent_model: None,
+                agent_effort: None,
+            },
+        )
+        .unwrap();
+        conn.execute("UPDATE specs SET stage = 'sent', status = 'generating' WHERE id = ?1", [&other.id])
+            .unwrap();
+        chain_row(&conn, "other-t1", "spec_task", &other.id);
+        conn.execute("UPDATE tasks SET repository_id = 'repo-2' WHERE id = 'other-t1'", []).unwrap();
+        let everything = task_ids(&conn);
+
+        // Its PR is being created.
+        assert_chain_conflict(delete_specs_for_repository(&conn, "repo-1"), CHAIN_RUNNING_DELETE);
+        // Its chain runs.
+        conn.execute("UPDATE tasks SET status = 'awaiting_review' WHERE id = 'a-card'", []).unwrap();
+        conn.execute("UPDATE specs SET status = 'generating' WHERE id = ?1", [&chain]).unwrap();
+        assert_chain_conflict(delete_specs_for_repository(&conn, "repo-1"), CHAIN_RUNNING_DELETE);
+        // Refused: nothing changed.
+        assert_eq!(task_ids(&conn), everything);
+        assert!(get_spec_by_id(&conn, &chain).is_ok());
+        assert_eq!(task_spec_id(&conn, &linked).as_deref(), Some(linked_spec.as_str()));
+
+        conn.execute("UPDATE specs SET status = 'ready' WHERE id = ?1", [&chain]).unwrap();
+        let deleted = delete_specs_for_repository(&conn, "repo-1").unwrap();
+
+        assert_eq!(sorted(deleted.spec_ids), sorted(vec![linked_spec, chain]));
+        assert_eq!(sorted(deleted.deleted_tasks), vec!["a-card".to_string(), "a-t1".to_string()]);
+        // No orphaned chain rows: only the unlinked task and the other
+        // repository's chain are left.
+        assert_eq!(task_ids(&conn), vec![linked.clone(), "other-t1".to_string()]);
+        assert_eq!(task_spec_id(&conn, &linked), None);
+        assert!(get_spec_by_id(&conn, &other.id).is_ok());
+        conn.execute("DELETE FROM repositories WHERE id = 'repo-1'", []).unwrap();
+    }
+
+    #[test]
+    fn test_delete_all_specs_is_refused_while_a_chain_holds_a_checkout() {
+        let conn = migrated_db();
+        let chain = stopped_chain_with_card(&conn, "a", "approved");
+        let everything = task_ids(&conn);
+
+        assert_chain_conflict(delete_all_specs(&conn), CHAIN_RUNNING_DATA);
+        conn.execute("UPDATE tasks SET status = 'awaiting_review' WHERE id = 'a-card'", []).unwrap();
+        conn.execute("UPDATE specs SET status = 'generating' WHERE id = ?1", [&chain]).unwrap();
+        assert_chain_conflict(delete_all_specs(&conn), CHAIN_RUNNING_DATA);
+        assert_eq!(task_ids(&conn), everything);
+        assert!(get_spec_by_id(&conn, &chain).is_ok());
+
+        conn.execute("UPDATE specs SET status = 'failed' WHERE id = ?1", [&chain]).unwrap();
+        assert_eq!(delete_all_specs(&conn).unwrap(), vec![chain]);
+    }
+
     #[test]
     fn test_delete_specs_for_repository_lets_the_repository_be_deleted() {
         let conn = migrated_db();
@@ -1921,7 +2108,8 @@ mod tests {
 
         // The ids of exactly the deleted specs, so the caller can remove
         // their attachment directories.
-        assert_eq!(sorted(deleted), sorted(vec![approved_id, draft.id]));
+        assert_eq!(sorted(deleted.spec_ids), sorted(vec![approved_id, draft.id]));
+        assert!(deleted.deleted_tasks.is_empty());
         assert!(get_all_specs(&conn, Some("repo-1")).unwrap().is_empty());
         assert!(get_spec_by_id(&conn, &other.id).is_ok());
         assert_eq!(task_spec_id(&conn, &task_id), None);
@@ -1931,7 +2119,7 @@ mod tests {
     #[test]
     fn test_delete_specs_for_repository_without_specs_returns_no_ids() {
         let conn = migrated_db();
-        assert!(delete_specs_for_repository(&conn, "repo-1").unwrap().is_empty());
+        assert_eq!(delete_specs_for_repository(&conn, "repo-1").unwrap(), DeletedSpecs::default());
     }
 
     #[test]

@@ -479,9 +479,10 @@ impl AgentService {
 /// run (`cancel_agent` fired its cancel token before it ended).
 ///
 /// Runs of a spec's implement chain (`spec_task` and `spec_pr` rows) finish in
-/// the repository's checkout: see [`handle_chain_completion`]. Every other
-/// task takes [`handle_standard_completion`], unchanged (its cancel route
-/// writes `canceled` itself).
+/// the repository's checkout: see [`handle_chain_completion`]. A standard
+/// task (or a deleted one) takes [`handle_standard_completion`], unchanged
+/// (its cancel route writes `canceled` itself). A task that can't be read
+/// takes neither: nothing is recorded (see [`load_chain_run`]).
 async fn handle_task_completion(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     task_id: &str,
@@ -492,9 +493,15 @@ async fn handle_task_completion(
     db: &Option<Database>,
 ) {
     if let Some(db) = db {
-        if let Some(run) = load_chain_run(db, task_id).await {
-            handle_chain_completion(result, run, canceled, sse, data_emitter, db).await;
-            return;
+        match load_chain_run(db, task_id).await {
+            FinishedRun::Chain(run) => {
+                handle_chain_completion(result, run, canceled, sse, data_emitter, db).await;
+                return;
+            }
+            // Logged: nothing is written, and the run-finished listener fails
+            // a chain task left `coding` without an agent.
+            FinishedRun::Unreadable => return,
+            FinishedRun::Standard => {}
         }
     }
     handle_standard_completion(result, task_id, workspace_path, sse, db).await;
@@ -629,9 +636,23 @@ struct ChainContext {
     card_tip: Option<String>,
 }
 
-/// The chain run `task_id` belongs to, or `None` for a standard task (or one
-/// that cannot be read, which the standard path then handles as before).
-async fn load_chain_run(db: &Database, task_id: &str) -> Option<ChainRun> {
+/// Which completion a finished task run takes.
+enum FinishedRun {
+    /// A standard task, or one deleted meanwhile: the standard path, whose
+    /// guarded write then changes nothing.
+    Standard,
+    /// A run of a spec's implement chain.
+    Chain(ChainRun),
+    /// The task could not be read, so its kind is unknown: nothing may be
+    /// written (the standard path would put the checkout's working-tree diff
+    /// and `awaiting_review` on a chain row).
+    Unreadable,
+}
+
+/// The completion `task_id`'s run takes: only a task read as `standard` (or
+/// not found) takes the standard path. Any other read error is logged and
+/// nothing is written.
+async fn load_chain_run(db: &Database, task_id: &str) -> FinishedRun {
     let id = task_id.to_string();
     let loaded = db
         .call(move |conn| {
@@ -643,10 +664,14 @@ async fn load_chain_run(db: &Database, task_id: &str) -> Option<ChainRun> {
             Ok(Some(ChainRun { task, context }))
         })
         .await;
-    loaded.unwrap_or_else(|e| {
-        warn!(task_id = %task_id, error = %e, "Could not read the task after its agent run");
-        None
-    })
+    match loaded {
+        Ok(Some(run)) => FinishedRun::Chain(run),
+        Ok(None) | Err(AppError::NotFound(_)) => FinishedRun::Standard,
+        Err(e) => {
+            error!(task_id = %task_id, error = %e, "Could not read the task after its agent run; its outcome is not recorded");
+            FinishedRun::Unreadable
+        }
+    }
 }
 
 /// Reads the spec branch and checkout of a chain task.
@@ -2992,6 +3017,51 @@ mod tests {
             assert_eq!(events_of(&events, SSEEventType::Status), vec![&json!({ "status": "failed" })]);
             assert!(changes.is_empty(), "no spec to tell: {changes:?}");
             assert_eq!(chain.head(), chain.base);
+        }
+
+        /// The raw `status`, `changes_data` and `error` columns of a task.
+        async fn raw_row(chain: &Chain, id: &str) -> (String, Option<String>, Option<String>) {
+            let id = id.to_string();
+            chain
+                .db
+                .call(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT status, changes_data, error FROM tasks WHERE id = ?1",
+                        [&id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_chain_task_that_cannot_be_read_is_not_completed_as_a_standard_task() {
+            for result in [verdict("done", "pass", "Added greet."), runner_failed("CLI exited with code 1")] {
+                let chain = Chain::new(1).await;
+                let id = chain.start(0, &chain.base).await;
+                chain.repo.write("src/t1.rs", "fn greet() {}\n");
+                // The row can't be read back (here: a status no code knows).
+                let tid = id.clone();
+                chain
+                    .db
+                    .call(move |conn| {
+                        conn.execute("UPDATE tasks SET status = 'unreadable' WHERE id = ?1", [&tid])?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+
+                let (events, changes) = chain.finish(&id, result).await;
+
+                // Nothing is written: no standard outcome, no working-tree
+                // diff on the chain row, no commit, no events.
+                assert_eq!(raw_row(&chain, &id).await, ("unreadable".to_string(), None, None));
+                assert_eq!(chain.head(), chain.base);
+                assert_eq!(chain.status(), "?? src/t1.rs");
+                assert!(events.is_empty(), "{events:?}");
+                assert!(changes.is_empty(), "{changes:?}");
+            }
         }
     }
 }

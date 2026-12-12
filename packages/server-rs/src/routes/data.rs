@@ -211,7 +211,9 @@ async fn export_data(State(state): State<AppState>) -> Result<impl IntoResponse,
 /// POST /api/data/import
 ///
 /// Imports data from a JSON body. If `?merge=true`, data is merged with existing
-/// records. Otherwise, existing data is deleted first.
+/// records. Otherwise, existing data is deleted first, which is refused (409),
+/// changing nothing, while a spec's chain holds its checkout (see
+/// `spec_service::delete_all_specs`).
 async fn import_data(
     State(state): State<AppState>,
     Query(query): Query<ImportQuery>,
@@ -294,6 +296,8 @@ async fn import_data(
 /// DELETE /api/data
 ///
 /// Deletes all data from all tables. Requires body `{ "confirmation": "DELETE" }`.
+/// Refused (409), changing nothing, while a spec's chain holds its checkout
+/// (see `spec_service::delete_all_specs`).
 async fn delete_all_data(
     State(state): State<AppState>,
     Json(body): Json<DeleteConfirmation>,

@@ -342,7 +342,9 @@ pub fn create_task(
     Ok(task)
 }
 
-/// Creates a spec task or a spec's PR card.
+/// Creates a spec task or a spec's PR card. Its `repo_url` is the
+/// repository's url, as a standard task of the repository gets it (empty if
+/// the repository is gone).
 pub fn create_chain_task(conn: &Connection, input: &ChainTaskInput) -> Result<Task, AppError> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
@@ -357,7 +359,8 @@ pub fn create_chain_task(conn: &Connection, input: &ChainTaskInput) -> Result<Ta
             status, created_at, updated_at, repository_id, was_spec_edited,
             agent_type, agent_model, agent_effort, spec_id, branch_name, base_commit,
             kind, spec_order, touches
-        ) VALUES (?1, ?2, ?3, '', ?4, '[]', ?5, ?6, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        ) VALUES (?1, ?2, ?3, COALESCE((SELECT url FROM repositories WHERE id = ?7), ''),
+                  ?4, '[]', ?5, ?6, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         rusqlite::params![
             id,
             input.title,
@@ -891,7 +894,9 @@ mod tests {
             CREATE INDEX idx_tasks_repository_id ON tasks(repository_id);
 
             -- delete_task clears specs.task_id.
-            CREATE TABLE specs (id TEXT PRIMARY KEY, task_id TEXT);",
+            CREATE TABLE specs (id TEXT PRIMARY KEY, task_id TEXT);
+            -- create_chain_task reads the repository's url.
+            CREATE TABLE repositories (id TEXT PRIMARY KEY, url TEXT NOT NULL);",
         )
         .unwrap();
         conn
@@ -1341,6 +1346,23 @@ mod tests {
         assert!(loaded.extra_files.is_empty());
         assert_eq!(loaded.verification, None);
         assert_eq!(loaded.run_note, None);
+    }
+
+    #[test]
+    fn test_create_chain_task_takes_the_repository_url() {
+        let conn = migrated_db();
+        conn.execute_batch(
+            "INSERT INTO repositories (id, name, url) VALUES ('repo-1', 'Repo', 'file:///C:/work/repo');
+             INSERT INTO specs (id, repository_id, title, user_input, status)
+                 VALUES ('spec-1', 'repo-1', 'Spec', 'idea', 'ready');",
+        )
+        .unwrap();
+
+        // The same `repo_url` a standard task of the repository gets.
+        for kind in [TaskKind::SpecTask, TaskKind::SpecPr] {
+            let task = create_chain_task(&conn, &chain_input(kind, "spec-1", Some(1), "t")).unwrap();
+            assert_eq!(task.repo_url, "file:///C:/work/repo");
+        }
     }
 
     #[test]

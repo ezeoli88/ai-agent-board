@@ -2057,6 +2057,29 @@ mod router_tests {
             assert!(errors(&state, &t1.id).await.is_empty());
         }
 
+        #[tokio::test]
+        async fn a_second_verification_start_leaves_the_running_one_alone() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = sent_chain(&state, &repo, 1).await;
+            routes::spec_chain::advance_chain(&state, &id).await;
+            commit_task(&state, &repo, &tasks[0]).await;
+            run_finished(&state, &tasks[0].id).await;
+            let card = chain_tasks(&state, &id).await.pop().unwrap();
+            assert_eq!((card.kind, card.status.clone()), (TaskKind::SpecPr, TaskStatus::Coding));
+            let before = snapshot(&state, &repo, &id).await;
+            assert_eq!(before.status, SpecStatus::Generating);
+            let chain = routes::spec_chain::load_chain(&state, &id).await.unwrap();
+
+            // A late second step finds the PR card made.
+            routes::spec_chain::start_verification(&state, &chain).await;
+
+            // The first verification still runs and owns the chain.
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            assert_eq!(load_task(&state, &card.id).await.error, None);
+            assert!(state.agent_service.is_running(&card.id).await);
+        }
+
         // ------------------------------------------------- retry and cancel
 
         /// `method path` against a router over `state`.
@@ -2388,6 +2411,40 @@ mod router_tests {
         }
 
         #[tokio::test]
+        async fn resume_of_a_chain_whose_next_task_cannot_run_stops_it_failed() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = failed_at_t002(&state, &repo, 2).await;
+            // T002 is in a status the chain never runs a task from.
+            let t2 = tasks[1].id.clone();
+            state
+                .db
+                .call(move |conn| {
+                    conn.execute("UPDATE tasks SET status = 'awaiting_review' WHERE id = ?1", [&t2])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let starts = captured(&state).len();
+            let mut changes = state.data_emitter.subscribe();
+
+            let (status, body) = post_resume(&state, &id, json!({})).await;
+
+            // The chain was claimed, then stopped: not left generating.
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "failed");
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Failed);
+            let reason = "Task T002 is not in a state the chain can run (status: awaiting_review).";
+            let t2 = load_task(&state, &tasks[1].id).await;
+            assert_eq!((t2.status.clone(), t2.error.as_deref()), (TaskStatus::AwaitingReview, Some(reason)));
+            assert_eq!(errors(&state, &t2.id).await, vec![reason.to_string()]);
+            assert_eq!(captured(&state).len(), starts, "no agent started");
+            let seen = drain(&mut changes);
+            assert!(seen.contains(&("spec".into(), "updated".into(), id.clone())), "{seen:?}");
+            assert!(seen.contains(&("task".into(), "updated".into(), t2.id.clone())), "{seen:?}");
+        }
+
+        #[tokio::test]
         async fn resume_needs_a_stopped_chain_with_a_step_to_run() {
             let repo = TestRepo::new();
             let state = chain_state(&repo).await;
@@ -2636,6 +2693,129 @@ mod router_tests {
             // changes stay.
             assert_eq!((current_branch(&repo), head(&repo)), (branch, sha1));
             assert_eq!(std::fs::read_to_string(repo.path().join("src/t2.rs")).unwrap(), "half done\n");
+        }
+
+        // ------------------------------------- repository and data deletes
+
+        /// The number of repositories and of chain rows (spec tasks and PR
+        /// cards) in the database.
+        async fn repos_and_chain_rows(state: &AppState) -> (i64, i64) {
+            state
+                .db
+                .call(|conn| {
+                    let repos = conn.query_row("SELECT COUNT(*) FROM repositories", [], |r| r.get(0))?;
+                    let rows = conn.query_row(
+                        "SELECT COUNT(*) FROM tasks WHERE kind IN ('spec_task', 'spec_pr')",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    Ok((repos, rows))
+                })
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn delete_repo_and_data_resets_are_refused_while_a_chain_runs() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, _) = sent_chain(&state, &repo, 2).await;
+            routes::spec_chain::advance_chain(&state, &id).await;
+            // The running agent's work in progress.
+            repo.write("src/t1.rs", "half done\n");
+            let before = snapshot(&state, &repo, &id).await;
+            let counts = repos_and_chain_rows(&state).await;
+
+            let (status, body) = call(&state, Method::DELETE, "/api/repos/repo-1", None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["message"], spec_service::CHAIN_RUNNING_DELETE);
+
+            let reset = Some(json!({ "confirmation": "DELETE" }));
+            for (method, path, body) in [
+                (Method::DELETE, "/api/data", reset),
+                (Method::POST, "/api/data/import", Some(json!({ "tasks": [], "repositories": [] }))),
+            ] {
+                let (status, body) = call(&state, method.clone(), path, body).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{method} {path}: {body}");
+                assert_eq!(body["message"], spec_service::CHAIN_RUNNING_DATA, "{method} {path}");
+            }
+
+            // Nothing changed: rows, the agent, the checkout and its changes.
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            assert_eq!(repos_and_chain_rows(&state).await, counts);
+            assert!(state.agent_service.is_running(&before.tasks[0].0).await);
+            assert_eq!(std::fs::read_to_string(repo.path().join("src/t1.rs")).unwrap(), "half done\n");
+
+            // A merge import deletes nothing, so it is not refused.
+            let (status, body) =
+                call(&state, Method::POST, "/api/data/import?merge=true", Some(json!({}))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        #[tokio::test]
+        async fn nothing_deletes_a_spec_while_its_pr_is_being_created() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, _) = reviewing_card(&state, &repo).await;
+            // Create PR claimed the card; the spec stays `ready`.
+            let card_id = card.id.clone();
+            state
+                .db
+                .call(move |conn| spec_chain_service::begin_pr_creation(conn, &card_id))
+                .await
+                .unwrap();
+            let before = snapshot(&state, &repo, &id).await;
+            let counts = repos_and_chain_rows(&state).await;
+
+            let reset = Some(json!({ "confirmation": "DELETE" }));
+            for (method, path, body, message) in [
+                (Method::DELETE, format!("/api/specs/{id}"), None, spec_service::CHAIN_RUNNING_DELETE),
+                (Method::DELETE, "/api/repos/repo-1".to_string(), None, spec_service::CHAIN_RUNNING_DELETE),
+                (Method::DELETE, "/api/data".to_string(), reset, spec_service::CHAIN_RUNNING_DATA),
+                (Method::POST, "/api/data/import".to_string(), Some(json!({})), spec_service::CHAIN_RUNNING_DATA),
+            ] {
+                let (status, body) = call(&state, method.clone(), &path, body).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{method} {path}: {body}");
+                assert_eq!(body["message"], message, "{method} {path}");
+            }
+
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            assert_eq!(repos_and_chain_rows(&state).await, counts);
+            assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::Approved);
+        }
+
+        #[tokio::test]
+        async fn delete_repo_with_a_finished_chain_deletes_its_chain_cards_and_runs_no_git() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, t1, card, tip) = reviewing_card(&state, &repo).await;
+            repo.write("mine.txt", "the user's work\n");
+            let branch = current_branch(&repo);
+            let mut changes = state.data_emitter.subscribe();
+
+            let (status, body) = call(&state, Method::DELETE, "/api/repos/repo-1", None).await;
+
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            // No orphaned chain cards: they went with their spec.
+            assert_eq!(repos_and_chain_rows(&state).await, (0, 0));
+            let seen = drain(&mut changes);
+            for task in [&t1, &card] {
+                assert!(seen.contains(&("task".into(), "deleted".into(), task.id.clone())), "{seen:?}");
+            }
+            assert!(seen.contains(&("repo".into(), "deleted".into(), "repo-1".into())), "{seen:?}");
+            assert!(seen.contains(&("spec".into(), "deleted".into(), String::new())), "{seen:?}");
+            let gone = state
+                .db
+                .call(move |conn| {
+                    Ok(matches!(spec_service::get_spec_by_id(conn, &id), Err(crate::error::AppError::NotFound(_))))
+                })
+                .await
+                .unwrap();
+            assert!(gone);
+            // No git command ran: the checkout, its branch and the user's
+            // changes stay.
+            assert_eq!((current_branch(&repo), head(&repo)), (branch, tip));
+            assert_eq!(std::fs::read_to_string(repo.path().join("mine.txt")).unwrap(), "the user's work\n");
         }
 
         // ---------------------------------------- spec cards in the task routes

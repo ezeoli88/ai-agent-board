@@ -128,7 +128,7 @@ const CHANGES_IN_CHAT: &str = "Send the change request in the chat before creati
 const NO_RUN_TO_CANCEL: &str = "No agent is running for this task.";
 
 /// Why Create PR fails when the checkout has no `origin` remote.
-const NO_ORIGIN: &str = "The checkout has no `origin` remote to push the spec branch to.";
+const NO_ORIGIN: &str = "The checkout has no origin remote to push the spec branch to.";
 
 /// A task action that spec chain cards (`spec_task`, `spec_pr`) restrict.
 /// Each HTTP route and its MCP tool check it with [`guard_spec_task`].

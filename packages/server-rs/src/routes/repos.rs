@@ -403,6 +403,11 @@ async fn update_repo(
 }
 
 /// DELETE /api/repos/:id - Delete a repository.
+///
+/// Its specs go with it, with their chain tasks and PR cards, as a spec delete
+/// removes them; refused (409), changing nothing, while one of its chains
+/// holds the checkout (see `spec_service::delete_specs_for_repository`). Only
+/// database rows change: no git command runs.
 async fn delete_repo(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -412,12 +417,12 @@ async fn delete_repo(
     let id_for_emit = id.clone();
 
     // One transaction: a missing repository rolls back the spec deletion.
-    let deleted_specs = state
+    let deleted = state
         .db
         .with_transaction(move |conn| {
             // Specs are disposable and `specs.repository_id` references the
             // repository, so they go with it.
-            let deleted_specs = spec_service::delete_specs_for_repository(conn, &id)?;
+            let deleted = spec_service::delete_specs_for_repository(conn, &id)?;
 
             let changes = conn
                 .execute("DELETE FROM repositories WHERE id = ?1", [&id])
@@ -427,19 +432,27 @@ async fn delete_repo(
                 return Err(AppError::NotFound("Repository not found".to_string()));
             }
 
-            info!(id = %id, deleted_specs = deleted_specs.len(), "Repository deleted");
-            Ok(deleted_specs)
+            info!(
+                id = %id,
+                deleted_specs = deleted.spec_ids.len(),
+                deleted_chain_tasks = deleted.deleted_tasks.len(),
+                "Repository deleted"
+            );
+            Ok(deleted)
         })
         .await?;
 
     // The transaction committed: the attachment rows went with their specs
     // (ON DELETE CASCADE), now remove their files.
-    spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted_specs);
+    spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted.spec_ids);
 
+    for task_id in &deleted.deleted_tasks {
+        state.data_emitter.emit_change("task", "deleted", Some(task_id));
+    }
     state
         .data_emitter
         .emit_change("repo", "deleted", Some(&id_for_emit));
-    if !deleted_specs.is_empty() {
+    if !deleted.spec_ids.is_empty() {
         state.data_emitter.emit_change("spec", "deleted", None);
     }
 

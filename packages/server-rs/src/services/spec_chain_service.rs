@@ -394,6 +394,41 @@ pub fn begin_task_run(
     task_service::get_task_by_id(conn, task_id)
 }
 
+/// After [`begin_task_run`] refused `task_id`: when the chain still runs and
+/// the task is in a status the chain never runs a task from, stops the chain
+/// `failed` and records why on the task, in one transaction. Returns that
+/// reason.
+///
+/// `None`, changing nothing, when the chain no longer runs, or when the task
+/// is `draft|failed|canceled` (runnable), `coding` or `done` (another step
+/// marked it running meanwhile, and that step owns the chain).
+pub fn stop_on_unrunnable_task(conn: &Connection, task_id: &str) -> Result<Option<String>, AppError> {
+    let tx = conn.unchecked_transaction().map_err(db)?;
+    let task = task_service::get_task_by_id(&tx, task_id)?;
+    require_kind(&task, TaskKind::SpecTask)?;
+    let spec = spec_service::get_spec_by_id(&tx, task_spec_id(&task)?)?;
+    let owned = matches!(
+        task.status,
+        TaskStatus::Draft | TaskStatus::Failed | TaskStatus::Canceled | TaskStatus::Coding | TaskStatus::Done
+    );
+    if spec.stage != SpecStage::Sent || spec.status != SpecStatus::Generating || owned {
+        return Ok(None);
+    }
+    let order = task.spec_order.unwrap_or_default();
+    let reason = format!(
+        "Task T{order:03} is not in a state the chain can run (status: {}).",
+        task.status
+    );
+    tx.execute(
+        "UPDATE tasks SET error = ?3, updated_at = ?4 WHERE id = ?1 AND status = ?2",
+        rusqlite::params![task_id, task.status.as_str(), reason, now()],
+    )
+    .map_err(db)?;
+    stop_chain(&tx, &spec.id, SpecStatus::Failed)?;
+    tx.commit().map_err(db)?;
+    Ok(Some(reason))
+}
+
 /// `coding` → `done`. `false` when the task was no longer `coding`.
 pub fn record_task_committed(
     conn: &Connection,
@@ -1209,6 +1244,42 @@ mod tests {
             Err(AppError::Conflict(_))
         ));
         assert_eq!(task_of(&conn, &tasks[0].id).status, TaskStatus::Done);
+    }
+
+    #[test]
+    fn stop_on_unrunnable_task_stops_only_a_running_chain_stuck_on_its_task() {
+        let set_status = |conn: &Connection, id: &str, status: &str| {
+            conn.execute("UPDATE tasks SET status = ?2 WHERE id = ?1", [id, status]).unwrap();
+        };
+
+        // Runnable, or owned by another step: nothing changes.
+        for status in ["draft", "failed", "canceled", "coding", "done"] {
+            let conn = migrated_db();
+            let (spec, tasks) = sent_spec(&conn, "repo-1", 2);
+            set_status(&conn, &tasks[1].id, status);
+            assert_eq!(stop_on_unrunnable_task(&conn, &tasks[1].id).unwrap(), None, "{status}");
+            assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Generating, "{status}");
+            assert_eq!(task_of(&conn, &tasks[1].id).error, None, "{status}");
+        }
+
+        // A chain that already stopped stays as it is.
+        let conn = migrated_db();
+        let (spec, tasks) = sent_spec(&conn, "repo-1", 2);
+        set_status(&conn, &tasks[1].id, "awaiting_review");
+        stop_chain(&conn, &spec.id, SpecStatus::Cancelled).unwrap();
+        assert_eq!(stop_on_unrunnable_task(&conn, &tasks[1].id).unwrap(), None);
+        assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Cancelled);
+        assert_eq!(task_of(&conn, &tasks[1].id).error, None);
+
+        // A running chain stuck on a task it can't run stops `failed`.
+        let conn = migrated_db();
+        let (spec, tasks) = sent_spec(&conn, "repo-1", 2);
+        set_status(&conn, &tasks[1].id, "awaiting_review");
+        let reason = "Task T002 is not in a state the chain can run (status: awaiting_review).";
+        assert_eq!(stop_on_unrunnable_task(&conn, &tasks[1].id).unwrap().as_deref(), Some(reason));
+        assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Failed);
+        let task = task_of(&conn, &tasks[1].id);
+        assert_eq!((task.status, task.error.as_deref()), (TaskStatus::AwaitingReview, Some(reason)));
     }
 
     #[test]

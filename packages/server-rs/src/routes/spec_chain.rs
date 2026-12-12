@@ -462,7 +462,9 @@ async fn fail_before_run(
 
 /// `begin_task_run`, announced. `None` when the task was not marked: a
 /// conflict means another step owns the task or the chain stopped, so
-/// nothing changes; any other error stops the chain.
+/// nothing changes, unless the task is in a status the chain never runs a
+/// task from, which stops the chain (see [`stop_on_unrunnable_task`]); any
+/// other error stops the chain.
 async fn begin_run(
     state: &AppState,
     chain: &Chain,
@@ -482,6 +484,7 @@ async fn begin_run(
         }
         Err(AppError::Conflict(reason)) => {
             info!(spec_id = %chain.spec.id, task_id = %task.id, reason = %reason, "Spec task not started");
+            stop_on_unrunnable_task(state, &chain.spec.id, &task.id).await;
             None
         }
         Err(e) => {
@@ -489,6 +492,28 @@ async fn begin_run(
             stop_chain(state, &chain.spec.id, SpecStatus::Failed).await;
             None
         }
+    }
+}
+
+/// After `begin_task_run` refused `task_id`: a chain left `generating` with
+/// a next task it can never run (say `awaiting_review`) would hold the
+/// checkout with nothing running, so it stops `failed` with why on the task.
+/// A chain that stopped, or a task another step owns, stays as it is.
+async fn stop_on_unrunnable_task(state: &AppState, spec_id: &str, task_id: &str) {
+    let id = task_id.to_string();
+    match state
+        .db
+        .call(move |conn| spec_chain_service::stop_on_unrunnable_task(conn, &id))
+        .await
+    {
+        Ok(Some(reason)) => {
+            error!(spec_id, task_id, reason = %reason, "Spec task can't run; the chain stopped");
+            state.sse_emitter.emit_error(task_id, &reason).await;
+            state.data_emitter.emit_change("task", "updated", Some(task_id));
+            state.data_emitter.emit_change("spec", "updated", Some(spec_id));
+        }
+        Ok(None) => {}
+        Err(e) => error!(spec_id, task_id, error = %e, "Could not check the spec task the chain could not run"),
     }
 }
 
@@ -569,6 +594,9 @@ fn done_tasks(tasks: &[Task], before: i64) -> Vec<DoneTask> {
 /// Creates the spec PR card and starts its verification run on the spec
 /// branch. A run that can't start is recorded on the card as blocked checks,
 /// which releases the spec (`ready`).
+///
+/// A conflict (the spec already has its PR card, or was not sent) means
+/// another step got there first and owns the chain: nothing changes.
 pub(crate) async fn start_verification(state: &AppState, chain: &Chain) {
     let spec_id = chain.spec.id.as_str();
     let id = spec_id.to_string();
@@ -578,6 +606,10 @@ pub(crate) async fn start_verification(state: &AppState, chain: &Chain) {
         .await
     {
         Ok(card) => card,
+        Err(AppError::Conflict(reason)) => {
+            info!(spec_id, reason = %reason, "Spec PR card not created");
+            return;
+        }
         Err(e) => {
             error!(spec_id, error = %e, "Could not create the spec PR card");
             stop_chain(state, spec_id, SpecStatus::Failed).await;
