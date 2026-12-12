@@ -35,8 +35,25 @@ export function createMockTask(overrides: Partial<Task> & { status?: TaskStatus 
     context_files: [],
     target_branch: 'main',
     repo_url: '',
+    kind: 'standard',
+    touches: [],
+    extra_files: [],
     ...overrides,
   } as Task
+}
+
+/** A task of a spec's chain (kind 'spec_task'); override `kind: 'spec_pr'` for the PR card. */
+export function createMockChainTask(overrides: Partial<Task> & { status?: TaskStatus } = {}): Task {
+  return createMockTask({
+    kind: 'spec_task',
+    spec_id: 'spec-1',
+    spec_order: 1,
+    commit_sha: null,
+    verification: null,
+    run_note: null,
+    base_commit: null,
+    ...overrides,
+  })
 }
 
 /**
@@ -65,6 +82,10 @@ export function createMockSpec(overrides: Partial<Spec> = {}): Spec {
     validation: null,
     validation_override: null,
     task_id: null,
+    branch_name: null,
+    base_branch: null,
+    base_commit: null,
+    pr_task_id: null,
     created_at: '2026-12-11T09:00:00Z',
     updated_at: '2026-12-11T09:00:00Z',
     ...overrides,

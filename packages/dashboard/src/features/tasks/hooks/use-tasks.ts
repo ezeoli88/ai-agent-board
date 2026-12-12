@@ -9,6 +9,8 @@ export interface TaskFilters {
   status?: TaskStatus[]
   search?: string
   repository_id?: string
+  /** Only the chain tasks of this spec (PR card last). */
+  spec_id?: string
 }
 
 const ACTIVE_STATUSES = ['refining', 'approved', 'planning', 'in_progress', 'coding'] as const

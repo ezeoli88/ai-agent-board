@@ -6,8 +6,10 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { cn } from '@/lib/utils'
-import { useOverrideValidation, useValidateSpec } from '../../hooks/use-spec-actions'
+import { ApiClientError } from '@/lib/api-client'
+import { useOverrideValidation, useSendToTasks, useValidateSpec } from '../../hooks/use-spec-actions'
 import { canSendToTasks, currentValidation, isOverridden } from '../../lib/stage'
+import { DirtyTreeBox } from './dirty-tree-box'
 import type { Spec, ValidationGap } from '../../types'
 
 interface ValidationSummaryProps {
@@ -23,10 +25,25 @@ const formatGap = (gap: ValidationGap) =>
 export function ValidationSummary({ spec }: ValidationSummaryProps) {
   const validate = useValidateSpec()
   const override = useOverrideValidation()
+  const send = useSendToTasks()
+  const [dirtyFiles, setDirtyFiles] = useState<string[] | null>(null)
   const validation = currentValidation(spec)
 
   const runValidate = () => validate.mutate(spec.id, { onError: (err) => toast.error(err.message) })
   const runOverride = () => override.mutate(spec.id, { onError: (err) => toast.error(err.message) })
+
+  const runSend = () => {
+    setDirtyFiles(null)
+    send.mutate(spec.id, {
+      onError: (err) => {
+        if (err instanceof ApiClientError && err.code === 'DIRTY_TREE') {
+          setDirtyFiles(err.details?.files ?? [])
+        } else {
+          toast.error(err.message)
+        }
+      },
+    })
+  }
 
   if (!validation) {
     const stale = !!spec.validation?.stale
@@ -74,14 +91,11 @@ export function ValidationSummary({ spec }: ValidationSummaryProps) {
       )}
 
       {canSendToTasks(spec) && (
-        <div className="flex items-center gap-3">
-          {/* Phase 3 enables this; the description keeps screen readers informed */}
-          <Button type="button" size="sm" disabled aria-describedby="send-to-tasks-hint">
+        <div className="space-y-3">
+          <Button type="button" size="sm" disabled={send.isPending} onClick={runSend}>
             Send to Tasks
           </Button>
-          <p id="send-to-tasks-hint" className="text-sm text-muted-foreground">
-            Arrives in the next phase.
-          </p>
+          {dirtyFiles && <DirtyTreeBox files={dirtyFiles} />}
         </div>
       )}
     </div>

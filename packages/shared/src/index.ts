@@ -13,6 +13,9 @@
 // Task schemas
 export {
   TASK_STATUSES,
+  TASK_KINDS,
+  TaskKindSchema,
+  SpecPrVerificationSchema,
   TaskStatusSchema,
   TaskSchema,
   CreateTaskSchema,
@@ -23,6 +26,8 @@ export {
   UpdateSpecRequestSchema,
   ApproveSpecRequestSchema,
   ApproveSpecResponseSchema,
+  type TaskKind,
+  type SpecPrVerification,
   type TaskStatus,
   type Task,
   type CreateTaskInput,

@@ -243,6 +243,7 @@ export const tasksApi = {
     status?: string[];
     search?: string;
     repository_id?: string;
+    spec_id?: string;
   }) => {
     const params: Record<string, string | undefined> = {};
 
@@ -254,6 +255,9 @@ export const tasksApi = {
     }
     if (filters?.repository_id) {
       params.repository_id = filters.repository_id;
+    }
+    if (filters?.spec_id) {
+      params.spec_id = filters.spec_id;
     }
 
     return apiClient.get<Task[]>("/tasks", { params });
@@ -377,6 +381,15 @@ export const specsApi = {
 
   overrideValidation: (id: string) =>
     apiClient.post<Spec>(`/specs/${id}/override-validation`),
+
+  /** Sends the validated spec to Tasks and starts its chain in the checkout. */
+  send: (id: string) => apiClient.post<Spec>(`/specs/${id}/send`),
+
+  /** Resumes a failed chain; a 200 may still carry `status: 'failed'`. */
+  resume: (id: string, input: { note?: string; keep_changes?: boolean } = {}) =>
+    apiClient.post<Spec>(`/specs/${id}/resume`, input),
+
+  cancelChain: (id: string) => apiClient.post<Spec>(`/specs/${id}/cancel-chain`),
 };
 
 // Export types for consumers

@@ -107,13 +107,95 @@ describe('ValidationSummary', () => {
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Nothing to override.'))
   })
 
-  it('shows a disabled Send to Tasks with a description when there are no gaps', () => {
+  it('POSTs /send from an enabled Send to Tasks and has no placeholder hint', async () => {
+    let called = 0
+    server.use(
+      http.post('*/api/specs/spec-1/send', () => {
+        called++
+        return HttpResponse.json(createMockSpec({ ...base, stage: 'sent' }))
+      }),
+    )
+    const user = userEvent.setup()
     renderWithProviders(
       <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation() })} />,
     )
     expect(screen.getByText('No gaps found.')).toBeInTheDocument()
+    expect(screen.queryByText('Arrives in the next phase.')).not.toBeInTheDocument()
     const button = screen.getByRole('button', { name: 'Send to Tasks' })
-    expect(button).toBeDisabled()
-    expect(button).toHaveAccessibleDescription('Arrives in the next phase.')
+    expect(button).toBeEnabled()
+    await user.click(button)
+    await waitFor(() => expect(called).toBe(1))
+  })
+
+  it('disables the button while the send is pending', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    server.use(
+      http.post('*/api/specs/spec-1/send', async () => {
+        await gate
+        return HttpResponse.json(createMockSpec(base))
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(
+      <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation() })} />,
+    )
+    await user.click(screen.getByRole('button', { name: 'Send to Tasks' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Send to Tasks' })).toBeDisabled())
+    release()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Send to Tasks' })).toBeEnabled())
+  })
+
+  const dirty = (n: number) => ({
+    error: 'Conflict',
+    message: 'Checkout is dirty',
+    code: 'DIRTY_TREE',
+    details: Array.from({ length: n }, (_, i) => ({ field: 'files', message: `src/file-${i + 1}.ts` })),
+  })
+
+  it('shows the dirty-tree box with the files on a 409 DIRTY_TREE', async () => {
+    server.use(http.post('*/api/specs/spec-1/send', () => HttpResponse.json(dirty(2), { status: 409 })))
+    const user = userEvent.setup()
+    renderWithProviders(
+      <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation() })} />,
+    )
+    await user.click(screen.getByRole('button', { name: 'Send to Tasks' }))
+    expect(
+      await screen.findByText('Your checkout has uncommitted changes. Commit or stash them, then send again.'),
+    ).toBeInTheDocument()
+    expect(screen.getByText('src/file-1.ts')).toBeInTheDocument()
+    expect(screen.getByText('src/file-2.ts')).toBeInTheDocument()
+    expect(screen.queryByText(/and \d+ more/)).not.toBeInTheDocument()
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('cuts the dirty files at 20 and says how many more', async () => {
+    server.use(http.post('*/api/specs/spec-1/send', () => HttpResponse.json(dirty(23), { status: 409 })))
+    const user = userEvent.setup()
+    renderWithProviders(
+      <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation() })} />,
+    )
+    await user.click(screen.getByRole('button', { name: 'Send to Tasks' }))
+    expect(await screen.findByText('and 3 more')).toBeInTheDocument()
+    expect(screen.getByText('src/file-20.ts')).toBeInTheDocument()
+    expect(screen.queryByText('src/file-21.ts')).not.toBeInTheDocument()
+  })
+
+  it('toasts the message for other send errors', async () => {
+    server.use(
+      http.post('*/api/specs/spec-1/send', () =>
+        HttpResponse.json(
+          { error: 'Conflict', message: 'Checkout is on another branch', code: 'WRONG_BRANCH' },
+          { status: 409 },
+        ),
+      ),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(
+      <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation() })} />,
+    )
+    await user.click(screen.getByRole('button', { name: 'Send to Tasks' }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Checkout is on another branch'))
+    expect(screen.queryByText(/uncommitted changes/)).not.toBeInTheDocument()
   })
 })

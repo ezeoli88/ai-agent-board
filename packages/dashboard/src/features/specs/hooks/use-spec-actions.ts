@@ -2,6 +2,7 @@
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { specsApi } from '@/lib/api-client'
+import { taskKeys } from '@/features/tasks/hooks/query-keys'
 import { specKeys } from './query-keys'
 
 export function useRefineSpec() {
@@ -76,5 +77,40 @@ export function useOverrideValidation() {
   return useMutation({
     mutationFn: (id: string) => specsApi.overrideValidation(id),
     onSuccess: (_data, id) => invalidateSpec(queryClient, id),
+  })
+}
+
+/** Chain actions also change the chain's tasks, so the task lists refresh too. */
+function invalidateChain(queryClient: ReturnType<typeof useQueryClient>, id: string) {
+  return Promise.all([
+    invalidateSpec(queryClient, id),
+    queryClient.invalidateQueries({ queryKey: taskKeys.lists() }),
+  ])
+}
+
+/** Sends the validated spec to Tasks; a 409 carries `code` and `details.files`. */
+export function useSendToTasks() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => specsApi.send(id),
+    onSuccess: (_data, id) => invalidateChain(queryClient, id),
+  })
+}
+
+/** Resumes a failed chain. A 200 can carry `status: 'failed'`: the UI shows the stored state. */
+export function useResumeChain() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, note, keep_changes }: { id: string; note?: string; keep_changes?: boolean }) =>
+      specsApi.resume(id, { note, keep_changes }),
+    onSuccess: (_data, { id }) => invalidateChain(queryClient, id),
+  })
+}
+
+export function useCancelChain() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => specsApi.cancelChain(id),
+    onSuccess: (_data, id) => invalidateChain(queryClient, id),
   })
 }
