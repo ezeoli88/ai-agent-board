@@ -136,7 +136,11 @@ export function TaskDrawer() {
             <div className="flex flex-col flex-1 min-h-0">
               {task.status === 'draft' ? (
                 <div className="flex items-center justify-center h-48 text-muted-foreground">
-                  <p className="text-sm">Click Start to begin chatting with the agent.</p>
+                  <p className="text-sm">
+                    {task.kind === 'standard'
+                      ? 'Click Start to begin chatting with the agent.'
+                      : 'Waiting for the chain to run this task.'}
+                  </p>
                 </div>
               ) : (
                 <TaskChat

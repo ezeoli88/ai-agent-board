@@ -36,4 +36,17 @@ describe('TaskDrawer for spec kinds', () => {
     expect(screen.queryByTestId('spec-info')).not.toBeInTheDocument()
     expect(screen.getByTitle('Click to edit')).toBeInTheDocument()
   })
+
+  it('shows neutral copy for a draft spec task and keeps the Start copy for a standard draft', () => {
+    current.task = createMockChainTask({ id: 't1', status: 'draft' })
+    const { unmount } = renderWithProviders(<TaskDrawer />)
+    expect(screen.getByText('Waiting for the chain to run this task.')).toBeInTheDocument()
+    expect(screen.queryByText(/Click Start/)).not.toBeInTheDocument()
+    unmount()
+
+    current.task = createMockTask({ id: 't1', status: 'draft' })
+    renderWithProviders(<TaskDrawer />)
+    expect(screen.getByText('Click Start to begin chatting with the agent.')).toBeInTheDocument()
+    expect(screen.queryByText('Waiting for the chain to run this task.')).not.toBeInTheDocument()
+  })
 })
