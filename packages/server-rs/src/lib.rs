@@ -770,7 +770,7 @@ mod router_tests {
             send(&router, Method::POST, &format!("/api/specs/{id}/validate"), None).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["message"], "Generate the spec and tasks before validating.");
+        assert_eq!(body["message"], "Write the spec and tasks before checking for gaps.");
     }
 
     #[tokio::test]
@@ -789,7 +789,7 @@ mod router_tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["message"], "Validate the spec before sending it anyway.");
+        assert_eq!(body["message"], "Check the spec for gaps before accepting them.");
     }
 
     #[tokio::test]
@@ -1022,7 +1022,7 @@ mod router_tests {
             .collect();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            errors[0].starts_with("Could not start validation: "),
+            errors[0].starts_with("Could not start checking for gaps: "),
             "{}",
             errors[0]
         );
@@ -1214,7 +1214,7 @@ mod router_tests {
             status_event("failed"),
             status_event("generating"),
             log_event("Reading the repository"),
-            error_event("Validate output was invalid: missing VALIDATION block"),
+            error_event("The agent's output was invalid: missing VALIDATION block"),
             status_event("failed"),
         ] {
             state.sse_emitter.store_event_no_persist(&id, event).await;
@@ -1222,7 +1222,7 @@ mod router_tests {
 
         assert_eq!(
             replayed_errors(&state, &id).await,
-            vec!["Validate output was invalid: missing VALIDATION block"]
+            vec!["The agent's output was invalid: missing VALIDATION block"]
         );
     }
 
@@ -1746,7 +1746,7 @@ mod router_tests {
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(
                 body["message"],
-                format!("Branch {branch} already exists. Rename or delete it, then send again.")
+                format!("Branch {branch} already exists. Rename or delete it, then click Start coding again.")
             );
             assert_send_changed_nothing(&state, &repo, &id).await;
             // The server never deletes a branch.

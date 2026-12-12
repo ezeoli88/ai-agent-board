@@ -923,7 +923,7 @@ pub fn ensure_can_start_refine(spec: &Spec) -> Result<(), AppError> {
         SpecStatus::Draft | SpecStatus::Failed | SpecStatus::Cancelled => Ok(()),
         SpecStatus::Ready if never_started => Ok(()),
         ref other => Err(AppError::Validation(format!(
-            "Cannot refine spec with status: {other}. Valid statuses: draft, failed, cancelled, or ready before the first refine turn"
+            "Can't clarify the idea with status: {other}. Valid statuses: draft, failed, cancelled, or ready before the first turn."
         ))),
     }
 }
@@ -1049,7 +1049,7 @@ pub fn ensure_can_start_validate(spec: &Spec) -> Result<(), AppError> {
     ensure_no_run_in_progress(spec)?;
     if spec.current_spec().is_none() || spec.generated_tasks.is_empty() {
         return Err(AppError::Validation(
-            "Generate the spec and tasks before validating.".to_string(),
+            "Write the spec and tasks before checking for gaps.".to_string(),
         ));
     }
     Ok(())
@@ -1221,7 +1221,7 @@ pub fn record_validation_override(conn: &Connection, spec_id: &str) -> Result<Sp
     let spec = get_spec_by_id(&tx, spec_id)?;
     if spec.stage != SpecStage::Validate {
         return Err(AppError::Validation(format!(
-            "Only a spec in the validate stage can be sent anyway (stage: {})",
+            "Gaps can only be accepted in the validate stage (stage: {})",
             spec.stage
         )));
     }
@@ -1230,13 +1230,13 @@ pub fn record_validation_override(conn: &Connection, spec_id: &str) -> Result<Sp
         Some(v) if !v.stale => v,
         _ => {
             return Err(AppError::Validation(
-                "Validate the spec before sending it anyway.".to_string(),
+                "Check the spec for gaps before accepting them.".to_string(),
             ));
         }
     };
     if validation.gaps.is_empty() {
         return Err(AppError::Validation(
-            "The validation found no gaps; there is nothing to override.".to_string(),
+            "The check found no gaps; there is nothing to accept.".to_string(),
         ));
     }
 
@@ -3127,7 +3127,7 @@ mod tests {
 
         match begin_validate_run(&conn, &spec.id) {
             Err(AppError::Validation(message)) => {
-                assert_eq!(message, "Generate the spec and tasks before validating.")
+                assert_eq!(message, "Write the spec and tasks before checking for gaps.")
             }
             other => panic!("expected a validation error, got {other:?}"),
         }
@@ -3282,7 +3282,7 @@ mod tests {
         let refine = spec_with_status(&conn, SpecStatus::Ready);
         assert_eq!(
             validation_message(record_validation_override(&conn, &refine.id)),
-            "Only a spec in the validate stage can be sent anyway (stage: refine)"
+            "Gaps can only be accepted in the validate stage (stage: refine)"
         );
 
         let running = generated_spec(&conn, SpecStage::Validate, SpecStatus::Generating);
@@ -3294,21 +3294,21 @@ mod tests {
         let none = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
         assert_eq!(
             validation_message(record_validation_override(&conn, &none.id)),
-            "Validate the spec before sending it anyway."
+            "Check the spec for gaps before accepting them."
         );
 
         let stale = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
         set_validation(&conn, &stale.id, Some(stored_validation(1, vec![gap("V001")], true)));
         assert_eq!(
             validation_message(record_validation_override(&conn, &stale.id)),
-            "Validate the spec before sending it anyway."
+            "Check the spec for gaps before accepting them."
         );
 
         let clean = generated_spec(&conn, SpecStage::Validate, SpecStatus::Ready);
         set_validation(&conn, &clean.id, Some(stored_validation(1, vec![], false)));
         assert_eq!(
             validation_message(record_validation_override(&conn, &clean.id)),
-            "The validation found no gaps; there is nothing to override."
+            "The check found no gaps; there is nothing to accept."
         );
     }
 

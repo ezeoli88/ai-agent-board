@@ -1025,7 +1025,7 @@ fn ensure_sent_spec_edit(input: &UpdateSpecInput) -> Result<(), AppError> {
     let title_only = UpdateSpecInput { title: input.title.clone(), ..Default::default() };
     if *input != title_only {
         return Err(AppError::Conflict(
-            "This spec was sent to Tasks: only its title can change.".to_string(),
+            "Coding has started for this spec: only its title can change.".to_string(),
         ));
     }
     Ok(())

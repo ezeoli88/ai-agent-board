@@ -125,7 +125,7 @@ async fn auto_validate(state: &AppState, spec_id: &str) {
             warn!(spec_id, error = %e, "Could not start validation after generate");
             state
                 .sse_emitter
-                .emit_error(spec_id, &format!("Could not start validation: {e}"))
+                .emit_error(spec_id, &format!("Could not start checking for gaps: {e}"))
                 .await;
         }
     }

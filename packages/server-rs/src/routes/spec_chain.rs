@@ -103,7 +103,7 @@ pub(crate) async fn send_spec(
 
     spec_chain_service::ensure_can_send(&spec)?;
     spec_doc_and_commands(&spec)
-        .map_err(|reason| AppError::Validation(format!("{reason} Edit the spec, then send again.")))?;
+        .map_err(|reason| AppError::Validation(format!("{reason} Edit the spec, then click Start coding again.")))?;
     let (repository_id, spec_id) = (spec.repository_id.clone(), id.clone());
     state
         .db
@@ -121,7 +121,7 @@ pub(crate) async fn send_spec(
     let branch_name = spec_chain_service::spec_branch_name(&spec);
     if checkout_git::branch_exists(&repo, &branch_name).await? {
         return Err(AppError::Conflict(format!(
-            "Branch {branch_name} already exists. Rename or delete it, then send again."
+            "Branch {branch_name} already exists. Rename or delete it, then click Start coding again."
         )));
     }
 

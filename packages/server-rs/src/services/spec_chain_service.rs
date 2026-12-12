@@ -53,7 +53,7 @@ pub enum ChainStep {
 pub fn ensure_can_send(spec: &Spec) -> Result<(), AppError> {
     if spec.stage != SpecStage::Validate || spec.status != SpecStatus::Ready {
         return Err(AppError::Conflict(format!(
-            "Only a validated spec that is ready can be sent to tasks (stage: {}, status: {}).",
+            "Coding can only start from a ready spec that was checked for gaps (stage: {}, status: {}).",
             spec.stage, spec.status
         )));
     }
@@ -61,7 +61,7 @@ pub fn ensure_can_send(spec: &Spec) -> Result<(), AppError> {
         Some(v) if !v.stale => v,
         _ => {
             return Err(AppError::Validation(
-                "Validate the spec before sending it to tasks.".to_string(),
+                "Check the spec for gaps before you start coding.".to_string(),
             ));
         }
     };
@@ -71,11 +71,11 @@ pub fn ensure_can_send(spec: &Spec) -> Result<(), AppError> {
         .is_some_and(|o| o.iteration == validation.iteration);
     if !validation.gaps.is_empty() && !overridden {
         return Err(AppError::Validation(
-            "The validation found gaps. Resolve them or send the spec anyway.".to_string(),
+            "The check found gaps. Resolve them or accept them first.".to_string(),
         ));
     }
     if spec.generated_tasks.is_empty() {
-        return Err(AppError::Validation("The spec has no tasks to send.".to_string()));
+        return Err(AppError::Validation("The spec has no tasks to code.".to_string()));
     }
     Ok(())
 }

@@ -67,7 +67,7 @@ struct GeneratedTasksJson {
 }
 
 /// Parses the `GENERATED_SPEC` and `GENERATED_TASKS` blocks a generate run ends
-/// with. Errors are shown to the user as "Generate output was invalid: {reason}".
+/// with. Errors are shown to the user as "The agent's output was invalid: {reason}".
 pub fn parse_generate_result(output: &str) -> Result<GenerateResult, String> {
     let spec = extract_block(output, "GENERATED_SPEC")
         .map(strip_spec_fence)

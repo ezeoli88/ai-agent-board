@@ -1260,21 +1260,21 @@ enum StageResult {
 /// Parses a successful run's output for the stage the spec is in. The error
 /// is the text of the error event.
 fn parse_stage_output(stage: Option<SpecStage>, output: Option<&str>) -> Result<StageResult, String> {
-    let invalid = |what: &str, reason: String| format!("{what} output was invalid: {reason}");
+    let invalid = |reason: String| format!("The agent's output was invalid: {reason}");
     match stage {
         Some(SpecStage::Refine) => refine_outcome(output)
             .map(StageResult::Refine)
-            .map_err(|r| invalid("Refine", r)),
+            .map_err(invalid),
         Some(SpecStage::Generate) => output
             .ok_or_else(|| "missing GENERATED_SPEC block".to_string())
             .and_then(parse_generate_result)
             .map(StageResult::Generate)
-            .map_err(|r| invalid("Generate", r)),
+            .map_err(invalid),
         Some(SpecStage::Validate) => output
             .ok_or_else(|| "missing VALIDATION block".to_string())
             .and_then(parse_validate_result)
             .map(StageResult::Validate)
-            .map_err(|r| invalid("Validate", r)),
+            .map_err(invalid),
         Some(other) => Err(format!("Spec run finished in stage {other}, which runs no agent")),
         None => Err("Could not read the spec after its agent run".to_string()),
     }
@@ -1903,7 +1903,7 @@ mod tests {
         let history = sse.get_history(&spec_id).await;
         assert_eq!(
             events_of(&history, SSEEventType::Error),
-            vec![&serde_json::json!({ "message": "Refine output was invalid: missing REFINE_STATE block" })]
+            vec![&serde_json::json!({ "message": "The agent's output was invalid: missing REFINE_STATE block" })]
         );
         assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
         assert!(events_of(&history, SSEEventType::Complete).is_empty());
@@ -1967,7 +1967,7 @@ mod tests {
         let history = sse.get_history(&spec_id).await;
         assert_eq!(
             events_of(&history, SSEEventType::Error),
-            vec![&serde_json::json!({ "message": "Generate output was invalid: missing GENERATED_SPEC block" })]
+            vec![&serde_json::json!({ "message": "The agent's output was invalid: missing GENERATED_SPEC block" })]
         );
         assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
         assert!(events_of(&history, SSEEventType::Complete).is_empty());
@@ -2018,7 +2018,7 @@ mod tests {
         let history = sse.get_history(&spec_id).await;
         assert_eq!(
             events_of(&history, SSEEventType::Error),
-            vec![&serde_json::json!({ "message": "Validate output was invalid: gap_count is 2 but 1 gaps are listed" })]
+            vec![&serde_json::json!({ "message": "The agent's output was invalid: gap_count is 2 but 1 gaps are listed" })]
         );
         assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
     }
