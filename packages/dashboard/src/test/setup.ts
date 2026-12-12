@@ -77,12 +77,43 @@ class MockEventSource {
 vi.stubGlobal('EventSource', MockEventSource);
 
 // ---------------------------------------------------------------------------
+// Mock ResizeObserver (not available in jsdom, which has no layout)
+// ---------------------------------------------------------------------------
+
+class MockResizeObserver implements ResizeObserver {
+  static instances: MockResizeObserver[] = [];
+
+  private callback: ResizeObserverCallback;
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    MockResizeObserver.instances.push(this);
+  }
+
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+
+  /** Helper to simulate a size change in tests. */
+  simulateResize() {
+    this.callback([], this);
+  }
+
+  static reset() {
+    MockResizeObserver.instances = [];
+  }
+}
+
+vi.stubGlobal('ResizeObserver', MockResizeObserver);
+
+// ---------------------------------------------------------------------------
 // Cleanup between tests
 // ---------------------------------------------------------------------------
 
 afterEach(() => {
   cleanup();
   MockEventSource.reset();
+  MockResizeObserver.reset();
   resetAllStores();
   vi.restoreAllMocks();
 });

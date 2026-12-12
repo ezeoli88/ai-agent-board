@@ -1,5 +1,5 @@
 import { createMockSpec } from '@/test/fixtures'
-import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { screen, waitFor, within } from '@/test/test-utils'
 import { renderWithProviders, renderWithRouterProviders, userEvent } from '@/test/test-utils'
 import { http, HttpResponse, delay } from 'msw'
@@ -152,13 +152,6 @@ describe('CancelSpecButton', () => {
 })
 
 describe('SpecPanel — Stop agent control', () => {
-  beforeAll(() => {
-    // jsdom does not implement scrollIntoView (used by the refine conversation).
-    if (!Element.prototype.scrollIntoView) {
-      Element.prototype.scrollIntoView = () => {}
-    }
-  })
-
   beforeEach(() => {
     vi.clearAllMocks()
     server.use(http.get('*/api/specs/:id/attachments', () => HttpResponse.json([])))

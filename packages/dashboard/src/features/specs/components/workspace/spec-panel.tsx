@@ -1,5 +1,6 @@
 'use client'
 
+import { useState } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { AlertCircle, FileQuestion } from 'lucide-react'
 import { toast } from 'sonner'
@@ -9,14 +10,17 @@ import { InlineEdit } from '@/features/tasks/components/inline-edit'
 import { ApiClientError } from '@/lib/api-client'
 import { useSpec } from '../../hooks/use-spec'
 import { useUpdateSpec } from '../../hooks/use-spec-mutations'
+import { opensOnDocument } from '../../lib/stage'
 import type { Spec } from '../../types'
 import { CancelSpecButton } from '../cancel-spec-button'
 import { DeleteSpecButton } from '../delete-spec-button'
+import { SpecAgentButton } from '../spec-agent-button'
 import { SpecStatusBadge } from '../spec-status-badge'
 import { GenerateStage } from './generate-stage'
 import { RefineStage } from './refine-stage'
 import { SentStage } from './sent-stage'
 import { SpecStepper } from './spec-stepper'
+import type { StageTab, StageTabProps } from './stage-panes'
 import { ValidateStage } from './validate-stage'
 
 interface SpecPanelProps {
@@ -25,13 +29,13 @@ interface SpecPanelProps {
 
 const isNotFound = (error: unknown) => error instanceof ApiClientError && error.statusCode === 404
 
-/** The open spec: header (title, status, Stop agent or Delete), stepper and its stage's panel. */
+/** The open spec: header (title, status, Stop agent or Delete, agent), stepper and its stage's panel. */
 export function SpecPanel({ specId }: SpecPanelProps) {
   const { data: spec, isLoading, error, refetch, isFetching } = useSpec(specId)
 
   // 404 first: a refetch that fails keeps the old data, and a deleted spec must not linger.
   if (isNotFound(error)) return <NotFoundState />
-  if (spec) return <LoadedPanel spec={spec} />
+  if (spec) return <LoadedPanel spec={spec} isFetching={isFetching} />
   if (isLoading) return <PanelSkeleton />
   if (error) {
     return (
@@ -48,9 +52,23 @@ export function SpecPanel({ specId }: SpecPanelProps) {
   return <NotFoundState />
 }
 
-function LoadedPanel({ spec }: { spec: Spec }) {
+/**
+ * The tab a spec shows where only one pane fits. It depends on the spec when
+ * the spec opens; after that only the user changes it. A spec from the cache can
+ * be out of date (the user left while the agent was working), so "when it opens"
+ * lasts until the first fetch ends.
+ */
+function useStageTab(spec: Spec, isFetching: boolean): StageTabProps {
+  const [chosenTab, setChosenTab] = useState<StageTab | null>(null)
+  const tab = chosenTab ?? (opensOnDocument(spec) ? 'document' : 'chat')
+  if (chosenTab === null && !isFetching) setChosenTab(tab)
+  return { tab, onTabChange: setChosenTab }
+}
+
+function LoadedPanel({ spec, isFetching }: { spec: Spec; isFetching: boolean }) {
   const navigate = useNavigate()
   const updateSpec = useUpdateSpec()
+  const stageTab = useStageTab(spec, isFetching)
   // While an agent runs the title is locked and Stop agent replaces Delete
   const isGenerating = spec.status === 'generating'
 
@@ -97,26 +115,33 @@ function LoadedPanel({ spec }: { spec: Spec }) {
             )}
           </div>
         </div>
+        <SpecAgentButton spec={spec} />
         <SpecStepper spec={spec} />
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-6">
-        <StageContent spec={spec} />
+      {/* Scrolls for a sent spec. The stages with a chat scroll their own panes, and fit here
+          except in a short window. `relative`: see `PaneScroll`. */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <StageContent spec={spec} {...stageTab} />
       </div>
     </div>
   )
 }
 
-function StageContent({ spec }: { spec: Spec }) {
+function StageContent({ spec, ...stageTab }: StageTabProps & { spec: Spec }) {
   switch (spec.stage) {
     case 'refine':
-      return <RefineStage spec={spec} />
+      return <RefineStage spec={spec} {...stageTab} />
     case 'generate':
-      return <GenerateStage spec={spec} />
+      return <GenerateStage spec={spec} {...stageTab} />
     case 'validate':
-      return <ValidateStage spec={spec} />
+      return <ValidateStage spec={spec} {...stageTab} />
     case 'sent':
     case 'closed':
-      return <SentStage spec={spec} />
+      return (
+        <div className="p-4 md:p-6">
+          <SentStage spec={spec} />
+        </div>
+      )
   }
 }
 

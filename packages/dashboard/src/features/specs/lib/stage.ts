@@ -90,6 +90,32 @@ export function isBriefReady(spec: Spec): boolean {
   return !!categories && BRIEF_CATEGORIES.every((c) => categories[c] === 'clear')
 }
 
+/**
+ * True when the next step is to confirm the brief. A brief that the agent is
+ * reworking, or failed to rework, is still there (`isBriefReady`), but the next
+ * step is to wait or to retry.
+ */
+export function needsBriefConfirm(spec: Spec): boolean {
+  return isBriefReady(spec) && spec.status === 'ready'
+}
+
+/**
+ * Where the panel shows one pane at a time: true when a spec opens on its
+ * document (a brief to confirm, or the spec), false when it opens on the chat.
+ */
+export function opensOnDocument(spec: Spec): boolean {
+  return spec.stage !== 'refine' || needsBriefConfirm(spec)
+}
+
+/**
+ * Word that marks the document's tab when something in it waits for the user.
+ * In the refine stage only the brief does: a failed run is retried in the chat.
+ */
+export function documentMark(spec: Spec): string | undefined {
+  if (spec.stage === 'refine') return needsBriefConfirm(spec) ? 'Ready' : undefined
+  return spec.status === 'generating' ? undefined : 'Your turn'
+}
+
 export function getListHint(spec: Spec): { text: string; tone: HintTone } {
   if (spec.stage === 'sent' && spec.branch_name) {
     if (spec.status === 'generating') return { text: 'Implementing…', tone: 'info' }

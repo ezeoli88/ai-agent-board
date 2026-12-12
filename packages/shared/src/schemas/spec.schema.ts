@@ -181,6 +181,8 @@ export type CreateSpecInput = z.infer<typeof CreateSpecSchema>;
 export const UpdateSpecSchema = z.object({
   title: z.string().min(1).optional(),
   final_spec: z.string().nullable().optional(),
+  agent_type: AgentTypeSchema.nullable().optional(),
+  agent_model: z.string().nullable().optional(),
   agent_effort: AgentEffortSchema.nullable().optional(),
 });
 export type UpdateSpecInput = z.infer<typeof UpdateSpecSchema>;

@@ -3,12 +3,15 @@ import { createBriefState, createMockSpec, createMockValidation } from '@/test/f
 import {
   canSendToTasks,
   currentValidation,
+  documentMark,
   getSteps,
   getListHint,
   isActiveStage,
   isBriefReady,
   isNotStarted,
   isOverridden,
+  needsBriefConfirm,
+  opensOnDocument,
 } from '../stage'
 import type { Spec } from '../../types'
 
@@ -252,6 +255,48 @@ describe('stage helpers', () => {
     expect(isBriefReady(createMockSpec({ ...ready, brief_state: null }))).toBe(false)
     expect(isBriefReady(createMockSpec({ ...ready, brief_state: createBriefState({ done_criteria: 'missing' }) }))).toBe(false)
     expect(isBriefReady(createMockSpec({ ...ready, stage: 'generate' }))).toBe(false)
+  })
+
+  it.each<[Spec['status'], boolean]>([
+    ['ready', true],
+    ['generating', false],
+    ['failed', false],
+    ['cancelled', false],
+  ])('needsBriefConfirm with a ready brief and status %s is %s', (status, expected) => {
+    const spec = createMockSpec({ status, brief: '# Brief', brief_state: createBriefState() })
+    expect(needsBriefConfirm(spec)).toBe(expected)
+    // Where only one pane fits, such a spec opens on the brief, otherwise on the chat.
+    expect(opensOnDocument(spec)).toBe(expected)
+  })
+
+  it('needsBriefConfirm is false without a brief that can be confirmed', () => {
+    expect(needsBriefConfirm(createMockSpec({ status: 'ready' }))).toBe(false)
+    const open = createBriefState({ user: 'ambiguous' })
+    expect(needsBriefConfirm(createMockSpec({ status: 'ready', brief: '# Brief', brief_state: open }))).toBe(false)
+  })
+
+  it('opensOnDocument is true for the spec and its check, whatever the status', () => {
+    for (const stage of ['generate', 'validate'] as const) {
+      for (const status of ['ready', 'generating', 'failed'] as const) {
+        expect(opensOnDocument(createMockSpec({ stage, status }))).toBe(true)
+      }
+    }
+  })
+
+  it('documentMark is there when the document waits for the user', () => {
+    const brief = { brief: '# Brief', brief_state: createBriefState() }
+    expect(documentMark(createMockSpec({ status: 'ready' }))).toBeUndefined()
+    expect(documentMark(createMockSpec({ status: 'ready', ...brief }))).toBe('Ready')
+    // The next step is in the chat: wait, or retry.
+    for (const status of ['generating', 'failed', 'cancelled'] as const) {
+      expect(documentMark(createMockSpec({ status, ...brief }))).toBeUndefined()
+    }
+    for (const stage of ['generate', 'validate'] as const) {
+      expect(documentMark(createMockSpec({ stage, status: 'generating' }))).toBeUndefined()
+      for (const status of ['ready', 'failed', 'cancelled'] as const) {
+        expect(documentMark(createMockSpec({ stage, status }))).toBe('Your turn')
+      }
+    }
   })
 
   it('isActiveStage', () => {

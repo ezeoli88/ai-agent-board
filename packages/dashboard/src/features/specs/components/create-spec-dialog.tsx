@@ -116,7 +116,7 @@ export function CreateSpecDialog() {
       console.error('Failed to upload spec attachments:', error)
       toast.error(
         `Spec created, but these files failed to upload: ${files.map((f) => f.name).join(', ')}`,
-        { description: withHint(error, 'Add them again from Attachments, then click Clarify idea.') },
+        { description: withHint(error, 'Add them again in the chat, then click Clarify idea.') },
       )
       return false
     }

@@ -1,7 +1,8 @@
 'use client'
 
-import { useLayoutEffect, useRef } from 'react'
+import { useLayoutEffect } from 'react'
 import { cn } from '@/lib/utils'
+import { useFollowEnd } from '../../hooks/use-follow-end'
 import type { SpecLogEntry } from '../../hooks/use-spec-sse'
 import { dropBlockLines, stripAgentBlocks, stripCutAgentBlocks } from '../../lib/strip-agent-blocks'
 
@@ -27,7 +28,22 @@ function levelClass(level: string): string {
 }
 
 /** Prefixes of the `info` logs in which the server repeats the agent's text. */
-const AGENT_COPY_PREFIXES = ['Agent: ', 'Result: ']
+const AGENT_MESSAGE_PREFIX = 'Agent: '
+const AGENT_COPY_PREFIXES = [AGENT_MESSAGE_PREFIX, 'Result: ']
+
+/**
+ * Drops the `Agent: ` copies of messages that are also in the list as `agent`
+ * entries, which have the whole text (a long copy is cut). A copy with no such
+ * entry stays: some agents report a line only that way.
+ */
+function dropAgentCopies(logs: SpecLogEntry[]): SpecLogEntry[] {
+  const messages = logs.filter((entry) => entry.level === 'agent').map((entry) => entry.message)
+  return logs.filter(({ level, message }) => {
+    if (level !== 'info' || !message.startsWith(AGENT_MESSAGE_PREFIX)) return true
+    const copy = message.slice(AGENT_MESSAGE_PREFIX.length)
+    return !messages.some((full) => full.startsWith(copy))
+  })
+}
 
 /**
  * The entry's text without the agent's machine-readable blocks, or `null` when
@@ -43,35 +59,20 @@ function visibleText({ level, message }: SpecLogEntry): string | null {
   return text ? prefix + text : null
 }
 
-/** Distance from the bottom (px) that still counts as "at the bottom". */
-const BOTTOM_SLACK_PX = 16
-
 /**
  * Live output of an agent run: a scrollable, max-height list that
  * follows new entries while the user is at the bottom. Scrolling up stops
  * that; scrolling back to the bottom resumes it.
- *
- * It scrolls the list itself rather than calling `scrollIntoView` on the last
- * entry (as the conversations do): the list is a small box inside the page,
- * and `scrollIntoView` would also scroll the page to it on every entry.
  */
 export function SpecRunLog({ logs }: SpecRunLogProps) {
-  const listRef = useRef<HTMLOListElement>(null)
-  const followRef = useRef(true)
+  const { ref, followEnd } = useFollowEnd<HTMLOListElement>()
 
   // Before paint, so a new entry never shows for a frame at the old scroll.
   useLayoutEffect(() => {
-    const list = listRef.current
-    if (list && followRef.current) list.scrollTop = list.scrollHeight
-  }, [logs])
+    followEnd()
+  }, [logs, followEnd])
 
-  function handleScroll() {
-    const list = listRef.current
-    if (!list) return
-    followRef.current = list.scrollHeight - list.scrollTop - list.clientHeight <= BOTTOM_SLACK_PX
-  }
-
-  const entries = dropBlockLines(logs).flatMap((entry) => {
+  const entries = dropAgentCopies(dropBlockLines(logs)).flatMap((entry) => {
     const text = visibleText(entry)
     return text === null ? [] : [{ id: entry.id, level: entry.level, text }]
   })
@@ -85,8 +86,7 @@ export function SpecRunLog({ logs }: SpecRunLogProps) {
   }
   return (
     <ol
-      ref={listRef}
-      onScroll={handleScroll}
+      ref={ref}
       aria-label="Agent output"
       className="max-h-64 space-y-1 overflow-y-auto rounded-lg border bg-muted/30 p-3 font-mono text-xs"
     >

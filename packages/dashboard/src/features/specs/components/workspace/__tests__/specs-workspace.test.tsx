@@ -1,8 +1,7 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw'
 import { server } from '@/test/msw-server'
 import { createMockSpec } from '@/test/fixtures'
-import { installRadixSelectPolyfills } from '@/test/radix-select-polyfills'
 import { renderWithRouterProviders, screen, userEvent, waitFor, within } from '@/test/test-utils'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
 import { SpecsWorkspace } from '../specs-workspace'
@@ -32,12 +31,6 @@ function mockApi() {
 }
 
 describe('SpecsWorkspace', () => {
-  beforeAll(() => {
-    // ScrollArea (Radix) needs ResizeObserver; RefineConversation scrolls to its end.
-    installRadixSelectPolyfills()
-    Element.prototype.scrollIntoView = vi.fn()
-  })
-
   beforeEach(() => {
     useRepoStore.setState({ selectedRepoId: 'repo-1' })
     mockApi()

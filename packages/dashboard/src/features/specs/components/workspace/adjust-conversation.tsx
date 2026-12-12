@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { Loader2, Send } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -10,28 +10,30 @@ import { Markdown } from '@/components/shared/markdown'
 import { cn } from '@/lib/utils'
 import { useSpecFeedback } from '../../hooks/use-spec-actions'
 import { specKeys } from '../../hooks/query-keys'
+import { useChatScroll } from '../../hooks/use-chat-scroll'
+import { getListHint } from '../../lib/stage'
 import type { Spec } from '../../types'
+import { PaneScroll } from './stage-panes'
 
 interface AdjustConversationProps {
   spec: Spec
+  /** Brings the spec to the front where only one pane fits. */
+  onOpenSpec: () => void
 }
 
 /**
  * Chat to ask for changes after generation. Each message makes the agent
  * regenerate the spec and tasks; its turns are short notes in `generate_messages`.
  */
-export function AdjustConversation({ spec }: AdjustConversationProps) {
+export function AdjustConversation({ spec, onOpenSpec }: AdjustConversationProps) {
   const [message, setMessage] = useState('')
-  const bottomRef = useRef<HTMLDivElement>(null)
   const queryClient = useQueryClient()
   const feedback = useSpecFeedback()
 
   const isWorking = spec.status === 'generating'
   const canSend = message.trim().length > 0 && !isWorking && !feedback.isPending
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [spec.generate_messages.length])
+  const listRef = useChatScroll(spec.generate_messages.length, isWorking)
 
   const submit = () => {
     if (!canSend) return
@@ -50,8 +52,8 @@ export function AdjustConversation({ spec }: AdjustConversationProps) {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <PaneScroll ref={listRef} aria-label="Chat messages">
         {spec.generate_messages.length === 0 ? (
           <p className="text-sm text-muted-foreground">
             Ask for changes to the spec or the tasks. The agent rewrites both, then checks for gaps again.
@@ -76,10 +78,20 @@ export function AdjustConversation({ spec }: AdjustConversationProps) {
             ))}
           </ol>
         )}
-        <div ref={bottomRef} />
-      </div>
+      </PaneScroll>
 
-      <div className="space-y-2 border-t p-3">
+      {!isWorking && (
+        // How the last run ended, and what to do about it, is next to the spec.
+        // Side by side, that is already on screen.
+        <div className="flex shrink-0 items-center justify-between gap-3 border-t px-4 py-3 @panes:hidden">
+          <p className="text-sm text-muted-foreground">{getListHint(spec).text}</p>
+          <Button type="button" size="sm" variant="outline" onClick={onOpenSpec}>
+            Open the spec
+          </Button>
+        </div>
+      )}
+
+      <div className="shrink-0 space-y-2 border-t px-4 py-3">
         {isWorking && (
           <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />

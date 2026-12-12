@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { fireEvent, renderWithProviders, screen } from '@/test/test-utils'
+import { renderWithProviders, screen } from '@/test/test-utils'
+import { hide, layOut, scrollTo, setSize } from '../../../hooks/__tests__/fake-layout'
 import type { SpecLogEntry } from '../../../hooks/use-spec-sse'
 import { SpecRunLog } from '../spec-run-log'
 
@@ -16,18 +17,6 @@ const STATE_BLOCK = '---REFINE_STATE_START---\n{"question":"Q?","brief":null}\n-
 
 function entry(level: string, message: string, id = '1'): SpecLogEntry {
   return { id, timestamp: '2026-12-11T09:00:00Z', level, message }
-}
-
-/** jsdom has no layout: give the list a fixed geometry. */
-function layOut(list: HTMLElement, scrollHeight: number, clientHeight = 100) {
-  Object.defineProperty(list, 'scrollHeight', { configurable: true, get: () => scrollHeight })
-  Object.defineProperty(list, 'clientHeight', { configurable: true, get: () => clientHeight })
-}
-
-/** Scrolls the list as a user would. */
-function scrollTo(list: HTMLElement, top: number) {
-  list.scrollTop = top
-  fireEvent.scroll(list)
 }
 
 describe('SpecRunLog', () => {
@@ -87,6 +76,28 @@ describe('SpecRunLog', () => {
     expect(screen.queryByRole('list')).not.toBeInTheDocument()
   })
 
+  it('shows a message once when the server also logs a copy of it', () => {
+    const long = `Second message ${'x'.repeat(1200)}`
+    renderWithProviders(
+      <SpecRunLog
+        logs={[
+          entry('info', 'Agent: First message', '1'),
+          entry('agent', 'First message', '2'),
+          entry('info', 'Tool: Read: README.md', '3'),
+          entry('info', `Agent: ${long.slice(0, 1000)}`, '4'),
+          entry('agent', long, '5'),
+          entry('info', 'Agent: Only in the log', '6'),
+        ]}
+      />,
+    )
+    expect(screen.getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+      'First message',
+      'Tool: Read: README.md',
+      long,
+      'Agent: Only in the log',
+    ])
+  })
+
   // The server repeats the agent's text in `info` logs, cut at a fixed length.
   it('hides a block that was cut off in an "Agent: " copy', () => {
     const message = 'Agent: Reviewed the repository.\n\n---REFINE_STATE_START---\n{"cat'
@@ -126,17 +137,42 @@ describe('SpecRunLog', () => {
   it('scrolls to the newest entry when entries are appended', () => {
     const { rerender } = renderWithProviders(<SpecRunLog logs={entries(2)} />)
     const list = screen.getByRole('list', { name: 'Agent output' })
-    layOut(list, 500)
+    layOut(list, 400, 100)
 
+    // The list has a maximum height: a new entry does not resize it.
+    setSize(list, 500, 100)
+    rerender(<SpecRunLog logs={entries(3)} />)
+    expect(list.scrollTop).toBe(500)
+  })
+
+  it('is at the newest entry when its tab comes to the front', () => {
+    const { rerender } = renderWithProviders(<SpecRunLog logs={[]} />)
+    rerender(<SpecRunLog logs={entries(1)} />)
+    const list = screen.getByRole('list', { name: 'Agent output' })
+    // Hidden: nothing scrolls while the entries arrive.
+    hide(list)
     rerender(<SpecRunLog logs={entries(3)} />)
 
+    layOut(list, 500, 100)
     expect(list.scrollTop).toBe(500)
+  })
+
+  it('is where the user scrolled up to when its tab comes back to the front', () => {
+    const { rerender } = renderWithProviders(<SpecRunLog logs={entries(2)} />)
+    const list = screen.getByRole('list', { name: 'Agent output' })
+    layOut(list, 500, 100)
+    scrollTo(list, 50)
+
+    hide(list)
+    rerender(<SpecRunLog logs={entries(3)} />)
+    layOut(list, 600, 100)
+    expect(list.scrollTop).toBe(50)
   })
 
   it('stops following while the user has scrolled up, and follows again back at the bottom', () => {
     const { rerender } = renderWithProviders(<SpecRunLog logs={entries(2)} />)
     const list = screen.getByRole('list', { name: 'Agent output' })
-    layOut(list, 500)
+    layOut(list, 500, 100)
 
     scrollTo(list, 50)
     rerender(<SpecRunLog logs={entries(3)} />)
@@ -144,7 +180,7 @@ describe('SpecRunLog', () => {
 
     // Back at the bottom (500 - 400 - 100 = 0 px left).
     scrollTo(list, 400)
-    layOut(list, 600)
+    setSize(list, 600, 100)
     rerender(<SpecRunLog logs={entries(4)} />)
     expect(list.scrollTop).toBe(600)
   })

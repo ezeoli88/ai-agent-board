@@ -305,7 +305,7 @@ describe('CreateSpecDialog', () => {
       await waitFor(() => expect(router.state.location.pathname).toBe('/specs/spec-9'))
       expect(toast.error).toHaveBeenCalledWith(
         expect.stringContaining('notes.md, mock.png'),
-        { description: 'Disk full. Add them again from Attachments, then click Clarify idea.' }
+        { description: 'Disk full. Add them again in the chat, then click Clarify idea.' }
       )
       // The agent must read the files on its first turn, so refining waits
       // until the user adds them again from the spec.

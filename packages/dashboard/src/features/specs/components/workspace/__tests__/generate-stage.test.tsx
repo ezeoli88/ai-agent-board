@@ -1,10 +1,13 @@
-import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { useState } from 'react'
+import { describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw'
 import { act } from '@testing-library/react'
 import { server } from '@/test/msw-server'
 import { createMockGeneratedTask, createMockSpec } from '@/test/fixtures'
-import { renderWithProviders, screen, userEvent, waitFor } from '@/test/test-utils'
+import { renderWithProviders, screen, userEvent, waitFor, within } from '@/test/test-utils'
+import type { Spec } from '../../../types'
 import { GenerateStage } from '../generate-stage'
+import type { StageTab } from '../stage-panes'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
@@ -17,11 +20,15 @@ function latestEventSource() {
 
 const base = { stage: 'generate' as const, brief: '# Brief', brief_confirmed_at: '2026-12-11T10:00:00Z' }
 
-describe('GenerateStage', () => {
-  beforeAll(() => {
-    Element.prototype.scrollIntoView = vi.fn()
-  })
+/** The stage with its tab state, which lives in the panel around it. */
+function Stage({ spec }: { spec: Spec }) {
+  const [tab, setTab] = useState<StageTab>('document')
+  return <GenerateStage spec={spec} tab={tab} onTabChange={setTab} />
+}
 
+const specPane = () => screen.getByRole('tabpanel', { name: /^Spec/ })
+
+describe('GenerateStage', () => {
   it('offers Write spec when ready and POSTs /generate', async () => {
     let generated = false
     server.use(
@@ -31,7 +38,7 @@ describe('GenerateStage', () => {
       }),
     )
     const user = userEvent.setup()
-    renderWithProviders(<GenerateStage spec={createMockSpec({ ...base, status: 'ready' })} />)
+    renderWithProviders(<Stage spec={createMockSpec({ ...base, status: 'ready' })} />)
 
     expect(screen.getByText('Ready to write the spec')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Write spec' }))
@@ -39,7 +46,7 @@ describe('GenerateStage', () => {
   })
 
   it('shows progress and the run log while generating', () => {
-    renderWithProviders(<GenerateStage spec={createMockSpec({ ...base, status: 'generating' })} />)
+    renderWithProviders(<Stage spec={createMockSpec({ ...base, status: 'generating' })} />)
 
     expect(screen.getByText('Writing the spec and its tasks…')).toBeInTheDocument()
     act(() => {
@@ -60,35 +67,35 @@ describe('GenerateStage', () => {
       }),
     )
     const user = userEvent.setup()
-    renderWithProviders(<GenerateStage spec={createMockSpec({ ...base, status: 'failed' })} />)
+    renderWithProviders(<Stage spec={createMockSpec({ ...base, status: 'failed' })} />)
 
     act(() => {
       const es = latestEventSource()
       es.simulateOpen()
       es.simulateMessage('error', JSON.stringify({ message: 'Generated tasks were invalid' }))
     })
-    expect(screen.getByText('Agent run failed')).toBeInTheDocument()
+    expect(within(specPane()).getByText('Agent run failed')).toBeInTheDocument()
     expect(screen.getByText('Generated tasks were invalid')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(generated).toBe(true))
   })
 
   it('cancelled shows Stopped and Retry', () => {
-    renderWithProviders(<GenerateStage spec={createMockSpec({ ...base, status: 'cancelled' })} />)
+    renderWithProviders(<Stage spec={createMockSpec({ ...base, status: 'cancelled' })} />)
 
-    expect(screen.getByText('Stopped')).toBeInTheDocument()
+    expect(within(specPane()).getByText('Stopped')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
   })
 
   it('shows the previous version only with spec text and tasks', () => {
     const { unmount } = renderWithProviders(
-      <GenerateStage spec={createMockSpec({ ...base, status: 'ready', draft_spec: '# Old spec' })} />,
+      <Stage spec={createMockSpec({ ...base, status: 'ready', draft_spec: '# Old spec' })} />,
     )
     expect(screen.queryByText('Previous version')).not.toBeInTheDocument()
     unmount()
 
     renderWithProviders(
-      <GenerateStage
+      <Stage
         spec={createMockSpec({
           ...base,
           status: 'ready',
@@ -103,10 +110,28 @@ describe('GenerateStage', () => {
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
   })
 
-  it('has the confirmed brief and the adjust chat in the aside', () => {
-    renderWithProviders(<GenerateStage spec={createMockSpec({ ...base, status: 'ready' })} />)
+  it('marks the tab of the spec when it waits for the user, and the chat opens it', async () => {
+    const user = userEvent.setup()
+    const { rerender } = renderWithProviders(<Stage spec={createMockSpec({ ...base, status: 'generating' })} />)
+    await user.click(screen.getByRole('tab', { name: 'Chat' }))
+    expect(screen.getByRole('tab', { name: 'Spec' })).toBeInTheDocument()
 
-    expect(screen.getByRole('button', { name: /confirmed brief/i })).toBeInTheDocument()
-    expect(screen.getByLabelText('Ask for changes')).toBeInTheDocument()
+    rerender(<Stage spec={createMockSpec({ ...base, status: 'failed' })} />)
+    expect(screen.getByRole('tab', { name: 'Chat' })).toHaveAttribute('aria-selected', 'true')
+    await user.click(screen.getByRole('button', { name: 'Open the spec' }))
+    expect(screen.getByRole('tab', { name: 'Spec Your turn' })).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('has the chat in one pane, and the confirmed brief above the run in the other', () => {
+    renderWithProviders(<Stage spec={createMockSpec({ ...base, status: 'ready' })} />)
+
+    const chat = screen.getByRole('tabpanel', { name: 'Chat' })
+    const document = screen.getByRole('tabpanel', { name: /^Spec/ })
+    expect(within(chat).getByLabelText('Ask for changes')).toBeInTheDocument()
+    const brief = within(document).getByRole('button', { name: /confirmed brief/i })
+    expect(brief).toHaveAttribute('aria-expanded', 'false')
+    expect(brief.compareDocumentPosition(within(document).getByRole('button', { name: 'Write spec' }))).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    )
   })
 })

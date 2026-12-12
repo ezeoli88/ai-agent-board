@@ -54,8 +54,8 @@ function TaskRow({ task }: { task: GeneratedTask }) {
           <ul className="flex flex-wrap gap-1">
             {/* An agent may list a path twice: the index keeps keys unique. */}
             {task.touches.map((path, i) => (
-              <li key={`${i}-${path}`}>
-                <code className="rounded bg-muted px-1.5 py-0.5 text-xs">{path}</code>
+              <li key={`${i}-${path}`} className="max-w-full">
+                <code className="rounded bg-muted px-1.5 py-0.5 text-xs break-words">{path}</code>
               </li>
             ))}
           </ul>
