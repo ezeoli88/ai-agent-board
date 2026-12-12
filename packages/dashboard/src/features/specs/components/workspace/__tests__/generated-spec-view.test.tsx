@@ -39,7 +39,7 @@ describe('GeneratedSpecView', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(bodies).toEqual([{ final_spec: 'New text' }]))
     await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith('Spec saved. Validate it again before sending.'),
+      expect(toast.success).toHaveBeenCalledWith('Spec saved. Check gaps again before you start coding.'),
     )
   })
 

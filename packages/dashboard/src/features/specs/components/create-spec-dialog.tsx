@@ -116,7 +116,7 @@ export function CreateSpecDialog() {
       console.error('Failed to upload spec attachments:', error)
       toast.error(
         `Spec created, but these files failed to upload: ${files.map((f) => f.name).join(', ')}`,
-        { description: withHint(error, 'Add them again from Attachments, then start refining.') },
+        { description: withHint(error, 'Add them again from Attachments, then click Clarify idea.') },
       )
       return false
     }
@@ -127,7 +127,7 @@ export function CreateSpecDialog() {
       await refineSpecMutation.mutateAsync(specId)
     } catch (error) {
       console.error('Failed to start spec refinement:', error)
-      toast.error('Spec created, but refining did not start', {
+      toast.error('Spec created, but the agent did not start', {
         description: withHint(error, 'You can start it from the spec.'),
       })
     }
@@ -183,7 +183,7 @@ export function CreateSpecDialog() {
 
     // The agent reads the attachments on its first turn, so refining starts
     // only once they are stored. After a failed upload the spec opens not
-    // started: the user adds the files again and starts refining there.
+    // started: the user adds the files again and clicks Clarify idea there.
     if (await uploadFiles(spec.id)) {
       await startRefining(spec.id)
     }
@@ -314,7 +314,7 @@ export function CreateSpecDialog() {
               ) : (
                 <>
                   <Sparkles className="h-4 w-4 mr-2" />
-                  Start refining
+                  Clarify idea
                 </>
               )}
             </Button>

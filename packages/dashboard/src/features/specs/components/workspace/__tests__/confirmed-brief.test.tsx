@@ -41,7 +41,7 @@ describe('ConfirmedBrief', () => {
     expect(within(dialog).getByText('Edit the brief?')).toBeInTheDocument()
     expect(
       within(dialog).getByText(
-        'The adjust chat is cleared now. Confirming the brief again regenerates the spec and tasks from scratch, replacing your edits.',
+        'The adjust chat is cleared now. Confirming the brief again rewrites the spec and tasks from scratch, replacing your edits.',
       ),
     ).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeInTheDocument()

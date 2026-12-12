@@ -212,6 +212,53 @@ describe('useSpecSSE', () => {
     expect(messages(result.current.logs)).toEqual(['Starting CLI agent: claude-code'])
   })
 
+  it("clears the earlier run's log as soon as a new run opens a new stream", () => {
+    const { result, rerender } = renderHook(
+      ({ status }) => useSpecSSE({ specId: 'spec-1', status }),
+      { wrapper: createWrapper(), initialProps: { status: 'ready' } },
+    )
+    const first = latestEventSource()
+    act(() => {
+      first.simulateOpen()
+      first.simulateMessage('log', log('RUN 1'))
+      first.simulateMessage('status', JSON.stringify({ status: 'ready' }))
+      first.simulateMessage('complete', JSON.stringify({ message: 'Run finished' }))
+      first.simulateError()
+    })
+    expect(messages(result.current.logs)).toEqual(['RUN 1'])
+
+    rerender({ status: 'generating' })
+    const second = latestEventSource()
+    expect(second).not.toBe(first)
+    // Open, but the agent has not said anything yet.
+    act(() => second.simulateOpen())
+
+    expect(result.current.logs).toEqual([])
+  })
+
+  it('keeps the log of a run through a reconnect until the new stream sends its first event', () => {
+    const { result } = renderHook(
+      () => useSpecSSE({ specId: 'spec-1', status: 'generating' }),
+      { wrapper: createWrapper() },
+    )
+    const first = latestEventSource()
+    act(() => {
+      first.simulateOpen()
+      first.simulateMessage('log', log('RUN 1 so far'))
+      first.simulateError()
+    })
+    act(() => {
+      vi.advanceTimersByTime(3000)
+    })
+    const second = latestEventSource()
+    expect(second).not.toBe(first)
+    act(() => second.simulateOpen())
+    expect(messages(result.current.logs)).toEqual(['RUN 1 so far'])
+
+    act(() => second.simulateMessage('log', log('RUN 1 replayed')))
+    expect(messages(result.current.logs)).toEqual(['RUN 1 replayed'])
+  })
+
   it('starts a fresh log list when a new run starts on a stream that stayed open', () => {
     const { result } = renderHook(
       () => useSpecSSE({ specId: 'spec-1', status: 'generating' }),

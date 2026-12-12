@@ -30,7 +30,7 @@ import type { SpecStatus } from '@dash-agent/shared'
 
 export const SPEC_STATUS_LABELS: Record<SpecStatus, string> = {
   draft: 'Draft',
-  generating: 'Generating',
+  generating: 'Running',
   ready: 'Ready',
   failed: 'Failed',
   cancelled: 'Cancelled',

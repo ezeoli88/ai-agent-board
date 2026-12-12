@@ -84,7 +84,7 @@ const cases: Case[] = [
     name: 'generate + generating',
     spec: { stage: 'generate', status: 'generating' },
     steps: ['done', 'running', 'pending', 'pending'],
-    hint: { text: 'Breaking into tasks…', tone: 'info' },
+    hint: { text: 'Writing spec…', tone: 'info' },
   },
   {
     name: 'generate + cancelled',
@@ -96,13 +96,13 @@ const cases: Case[] = [
     name: 'generate + ready',
     spec: { stage: 'generate', status: 'ready' },
     steps: ['done', 'current', 'pending', 'pending'],
-    hint: { text: 'Ready to generate', tone: 'muted' },
+    hint: { text: 'Ready to write spec', tone: 'muted' },
   },
   {
     name: 'validate + generating',
     spec: { stage: 'validate', status: 'generating' },
     steps: ['done', 'done', 'running', 'pending'],
-    hint: { text: 'Checking coverage…', tone: 'info' },
+    hint: { text: 'Checking gaps…', tone: 'info' },
   },
   {
     name: 'validate + cancelled',
@@ -131,19 +131,19 @@ const cases: Case[] = [
       validation_override: { iteration: 1, at: 't' },
     },
     steps: ['done', 'done', 'done', 'current'],
-    hint: { text: 'Ready to send (override)', tone: 'success' },
+    hint: { text: 'Ready to code (override)', tone: 'success' },
   },
   {
     name: 'validate + ready + 0 gaps',
     spec: { stage: 'validate', status: 'ready', validation: createMockValidation() },
     steps: ['done', 'done', 'done', 'current'],
-    hint: { text: 'Ready to send', tone: 'success' },
+    hint: { text: 'Ready to code', tone: 'success' },
   },
   {
     name: 'validate + ready + stale validation',
     spec: { stage: 'validate', status: 'ready', validation: createMockValidation({ stale: true }) },
     steps: ['done', 'done', 'current', 'pending'],
-    hint: { text: 'Not validated', tone: 'warning' },
+    hint: { text: 'Not checked', tone: 'warning' },
   },
   {
     name: 'generate + failed',
@@ -155,13 +155,19 @@ const cases: Case[] = [
     name: 'validate + ready + no validation',
     spec: { stage: 'validate', status: 'ready' },
     steps: ['done', 'done', 'current', 'pending'],
-    hint: { text: 'Not validated', tone: 'warning' },
+    hint: { text: 'Not checked', tone: 'warning' },
   },
   {
-    name: 'sent',
-    spec: { stage: 'sent', status: 'ready' },
+    name: 'sent as a single task',
+    spec: { stage: 'sent', status: 'ready', task_id: 'task-9' },
     steps: ['done', 'done', 'done', 'done'],
-    hint: { text: 'Sent to Tasks', tone: 'success' },
+    hint: { text: 'Task created', tone: 'success' },
+  },
+  {
+    name: 'sent, its task deleted',
+    spec: { stage: 'sent', status: 'ready', task_id: null },
+    steps: ['done', 'done', 'done', 'done'],
+    hint: { text: 'No linked task', tone: 'warning' },
   },
   {
     name: 'sent chain generating',
@@ -210,10 +216,10 @@ describe('stage helpers', () => {
 
   it('labels the steps', () => {
     expect(getSteps(createMockSpec()).map((s) => s.label)).toEqual([
-      'Refine',
-      'Generate',
-      'Validate',
-      'Send to Tasks',
+      'Clarify idea',
+      'Write spec',
+      'Check gaps',
+      'Start coding',
     ])
     expect(getSteps(createMockSpec()).map((s) => s.key)).toEqual(['refine', 'generate', 'validate', 'send'])
   })

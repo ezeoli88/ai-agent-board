@@ -57,7 +57,7 @@ export function ConfirmedBrief({ spec }: ConfirmedBriefProps) {
             <AlertDialogHeader>
               <AlertDialogTitle>Edit the brief?</AlertDialogTitle>
               <AlertDialogDescription>
-                The adjust chat is cleared now. Confirming the brief again regenerates the spec and tasks from
+                The adjust chat is cleared now. Confirming the brief again rewrites the spec and tasks from
                 scratch, replacing your edits.
               </AlertDialogDescription>
             </AlertDialogHeader>

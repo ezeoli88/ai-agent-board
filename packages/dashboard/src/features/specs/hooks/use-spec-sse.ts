@@ -78,16 +78,19 @@ export function useSpecSSE({ specId, enabled = true, status }: UseSpecSSEOptions
 
   // A run that starts after the stream ended (e.g. feedback on a ready spec)
   // needs a new stream. A stream that is still open (a draft spec) already
-  // carries the new run's events, so it is kept.
+  // carries the new run's events, so it is kept. The earlier run's entries go
+  // now, not on the new stream's first event as in a reconnect: they are not
+  // this run's, and the agent can take a while to send something.
   useEffect(() => {
     const prev = prevStatusRef.current
     prevStatusRef.current = status
     if (status !== 'generating' || prev === 'generating') return
     const es = eventSourceRef.current
     if (!es || es.readyState === EventSource.CLOSED) {
+      clearLogs()
       setConnectionKey((key) => key + 1)
     }
-  }, [status])
+  }, [status, clearLogs])
 
   useEffect(() => {
     if (!enabled || !specId) {

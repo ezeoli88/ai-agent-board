@@ -39,7 +39,8 @@ export function RefineStage({ spec }: RefineStageProps) {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 lg:flex-row">
-      <div className="flex min-h-0 flex-1 flex-col gap-4">
+      {/* No min-h-0: below `lg` this column must not get shorter than its content, or the chat covers the aside. */}
+      <div className="flex flex-1 flex-col gap-4">
         <BriefReview spec={spec} />
         {(notStarted || canRetry) && (
           <div className="flex items-center justify-between gap-3 rounded-lg border p-4">
@@ -48,13 +49,14 @@ export function RefineStage({ spec }: RefineStageProps) {
               {failureReason && <p className="break-words text-sm text-destructive">{failureReason}</p>}
             </div>
             <Button type="button" size="sm" disabled={refine.isPending} onClick={run}>
-              {notStarted ? 'Start refining' : 'Retry'}
+              {notStarted ? 'Clarify idea' : 'Retry'}
             </Button>
           </div>
         )}
         {previousSpec && <PreviousSpec text={previousSpec} />}
-        <div className="min-h-0 flex-1 rounded-lg border">
-          <RefineConversation spec={spec} />
+        {/* Keeps its height next to a long brief (the panel scrolls). The basis makes a long chat scroll inside. */}
+        <div className="min-h-96 flex-1 basis-96 rounded-lg border">
+          <RefineConversation spec={spec} logs={logs} />
         </div>
       </div>
       <aside className="w-full shrink-0 space-y-6 lg:w-72" aria-label="Brief details">

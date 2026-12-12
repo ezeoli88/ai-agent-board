@@ -33,7 +33,7 @@ function SpecText({ spec, text, editable }: { spec: Spec; text: string; editable
       { id: spec.id, input: { final_spec: value } },
       {
         onSuccess: () => {
-          toast.success('Spec saved. Validate it again before sending.')
+          toast.success('Spec saved. Check gaps again before you start coding.')
           setEditing(false)
         },
         onError: (err) => toast.error(err.message),

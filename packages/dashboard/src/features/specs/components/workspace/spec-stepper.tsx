@@ -17,7 +17,7 @@ interface SpecStepperProps {
   spec: Spec
 }
 
-/** Stepper Refine → Generate → Validate → Send to Tasks. */
+/** Stepper Clarify idea → Write spec → Check gaps → Start coding. */
 export function SpecStepper({ spec }: SpecStepperProps) {
   const steps = getSteps(spec)
 

@@ -50,10 +50,10 @@ export function ValidationSummary({ spec }: ValidationSummaryProps) {
     return (
       <div className="flex items-center justify-between gap-3 rounded-lg border p-4">
         <p className="text-sm text-muted-foreground">
-          {stale ? 'The spec changed since the last validation.' : 'Not validated yet.'}
+          {stale ? 'The spec changed since the last check.' : 'Not checked for gaps yet.'}
         </p>
         <Button type="button" size="sm" disabled={validate.isPending} onClick={runValidate}>
-          {stale ? 'Validate again' : 'Validate'}
+          {stale ? 'Check gaps again' : 'Check gaps'}
         </Button>
       </div>
     )
@@ -81,19 +81,19 @@ export function ValidationSummary({ spec }: ValidationSummaryProps) {
       {gaps.length > 0 && !overridden && (
         <div className="flex flex-wrap items-center gap-3">
           <Button type="button" variant="outline" size="sm" disabled={override.isPending} onClick={runOverride}>
-            Send anyway
+            Accept gaps
           </Button>
           <p className="text-sm text-muted-foreground">Or ask for changes in the chat to close the gaps.</p>
         </div>
       )}
       {gaps.length > 0 && overridden && (
-        <p className="text-sm text-muted-foreground">You chose to send with {gaps.length} gap(s).</p>
+        <p className="text-sm text-muted-foreground">You accepted {gaps.length} gap(s).</p>
       )}
 
       {canSendToTasks(spec) && (
         <div className="space-y-3">
           <Button type="button" size="sm" disabled={send.isPending} onClick={runSend}>
-            Send to Tasks
+            Start coding
           </Button>
           {dirtyFiles && <DirtyTreeBox files={dirtyFiles} />}
         </div>

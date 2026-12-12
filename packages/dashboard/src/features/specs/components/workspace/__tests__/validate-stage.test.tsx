@@ -53,7 +53,7 @@ describe('ValidateStage', () => {
     expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument()
   })
 
-  it('a stale validation offers Validate again, which POSTs /validate', async () => {
+  it('a stale validation offers Check gaps again, which POSTs /validate', async () => {
     let validated = false
     server.use(
       http.post('*/api/specs/spec-1/validate', () => {
@@ -66,7 +66,7 @@ describe('ValidateStage', () => {
       <ValidateStage spec={createMockSpec({ ...base, status: 'ready', validation: createMockValidation({ stale: true }) })} />,
     )
 
-    await user.click(screen.getByRole('button', { name: 'Validate again' }))
+    await user.click(screen.getByRole('button', { name: 'Check gaps again' }))
     await waitFor(() => expect(validated).toBe(true))
   })
 

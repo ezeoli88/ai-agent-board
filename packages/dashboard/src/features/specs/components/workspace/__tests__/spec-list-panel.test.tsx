@@ -25,11 +25,11 @@ describe('SpecListPanel', () => {
     createMockSpec({ id: 'c', title: 'Already sent', stage: 'sent', status: 'ready', updated_at: '2026-12-11T12:00:00Z' }),
   ]
 
-  it('groups active specs and a Sent to Tasks group, most recent first', async () => {
+  it('groups active specs and an Implementation group, most recent first', async () => {
     mockSpecs(specs)
     renderWithProviders(<SpecListPanel selectedSpecId={null} onSelect={() => {}} />)
 
-    const sentGroup = await screen.findByRole('group', { name: 'Sent to Tasks' })
+    const sentGroup = await screen.findByRole('group', { name: 'Implementation' })
     expect(within(sentGroup).getByText('Already sent')).toBeInTheDocument()
     expect(within(sentGroup).queryByText('Refine me')).not.toBeInTheDocument()
 

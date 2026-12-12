@@ -10,17 +10,30 @@ import { Markdown } from '@/components/shared/markdown'
 import { cn } from '@/lib/utils'
 import { useSpecFeedback } from '../../hooks/use-spec-actions'
 import { specKeys } from '../../hooks/query-keys'
+import type { SpecLogEntry } from '../../hooks/use-spec-sse'
 import type { Spec } from '../../types'
+import { SpecRunLog } from './spec-run-log'
+
+/**
+ * `nearest`, not the default `start`: the panel around the chat scrolls too, and
+ * on a narrow screen the aside is below the chat, so `start` would move the end
+ * of the chat to the top of the panel and the chat itself out of view.
+ */
+const SCROLL_TO_END: ScrollIntoViewOptions = { behavior: 'smooth', block: 'nearest' }
 
 interface RefineConversationProps {
   spec: Spec
+  /** Output of the spec's latest run, oldest first. Shown only while it runs. */
+  logs: SpecLogEntry[]
 }
 
 /**
  * The refine dialogue: the agent asks one question per turn and the user answers.
  * Questions exist only in `spec.refine_messages`, so the list comes from the spec.
+ * While the agent runs, its live output (`logs`) follows the list as the turn in
+ * progress, and it goes away when the run ends.
  */
-export function RefineConversation({ spec }: RefineConversationProps) {
+export function RefineConversation({ spec, logs }: RefineConversationProps) {
   const [answer, setAnswer] = useState('')
   const bottomRef = useRef<HTMLDivElement>(null)
   const queryClient = useQueryClient()
@@ -30,8 +43,14 @@ export function RefineConversation({ spec }: RefineConversationProps) {
   const canSend = answer.trim().length > 0 && !isThinking && !feedback.isPending
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+    bottomRef.current?.scrollIntoView(SCROLL_TO_END)
   }, [spec.refine_messages.length])
+
+  // Brings the log into view when a run starts. Not when it ends: a failed run
+  // adds no message, and scrolling would move its Retry button out of view.
+  useEffect(() => {
+    if (isThinking) bottomRef.current?.scrollIntoView(SCROLL_TO_END)
+  }, [isThinking])
 
   const submit = () => {
     if (!canSend) return
@@ -53,7 +72,7 @@ export function RefineConversation({ spec }: RefineConversationProps) {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        <ol className="space-y-3" aria-label="Refine conversation">
+        <ol className="space-y-3" aria-label="Questions and answers">
           {spec.refine_messages.map((m, i) => (
             <li
               key={`${m.at}-${i}`}
@@ -74,7 +93,17 @@ export function RefineConversation({ spec }: RefineConversationProps) {
             </li>
           ))}
         </ol>
-        <div ref={bottomRef} />
+        {isThinking && (
+          // Reserves the log's max height: the scroll above happens once, when
+          // the run starts, so a log that grew later would end up out of view.
+          // A short log sits at the bottom of that space: on a short screen the
+          // top of it is above the visible area.
+          <div className="mt-3 flex min-h-64 flex-col justify-end">
+            <SpecRunLog logs={logs} />
+          </div>
+        )}
+        {/* The margin leaves room for the answer box, which is below this area. */}
+        <div ref={bottomRef} className="scroll-mb-24" />
       </div>
 
       <div className="space-y-2 border-t p-3">

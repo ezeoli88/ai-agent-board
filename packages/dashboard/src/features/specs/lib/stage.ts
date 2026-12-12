@@ -11,10 +11,10 @@ export interface Step {
 }
 
 const STEPS: { key: StepKey; label: string }[] = [
-  { key: 'refine', label: 'Refine' },
-  { key: 'generate', label: 'Generate' },
-  { key: 'validate', label: 'Validate' },
-  { key: 'send', label: 'Send to Tasks' },
+  { key: 'refine', label: 'Clarify idea' },
+  { key: 'generate', label: 'Write spec' },
+  { key: 'validate', label: 'Check gaps' },
+  { key: 'send', label: 'Start coding' },
 ]
 
 /** Index of the step a stage belongs to; `sent`/`closed` are past the last step. */
@@ -98,7 +98,9 @@ export function getListHint(spec: Spec): { text: string; tone: HintTone } {
     if (spec.status === 'ready') return { text: 'In review', tone: 'success' }
   }
   if (spec.stage === 'closed' && spec.status === 'cancelled') return { text: 'Cancelled', tone: 'muted' }
-  if (spec.stage === 'sent') return { text: 'Sent to Tasks', tone: 'success' }
+  if (spec.stage === 'sent') {
+    return spec.task_id ? { text: 'Task created', tone: 'success' } : { text: 'No linked task', tone: 'warning' }
+  }
   if (spec.stage === 'closed') return { text: 'Done', tone: 'muted' }
   if (isNotStarted(spec)) return { text: 'Not started', tone: 'muted' }
   if (spec.status === 'failed') return { text: 'Agent run failed', tone: 'warning' }
@@ -109,18 +111,18 @@ export function getListHint(spec: Spec): { text: string; tone: HintTone } {
     return { text: 'Asking you something', tone: 'warning' }
   }
   if (spec.stage === 'generate') {
-    if (spec.status === 'generating') return { text: 'Breaking into tasks…', tone: 'info' }
+    if (spec.status === 'generating') return { text: 'Writing spec…', tone: 'info' }
     if (spec.status === 'cancelled') return { text: 'Stopped', tone: 'muted' }
-    return { text: 'Ready to generate', tone: 'muted' }
+    return { text: 'Ready to write spec', tone: 'muted' }
   }
   // stage === 'validate'
-  if (spec.status === 'generating') return { text: 'Checking coverage…', tone: 'info' }
+  if (spec.status === 'generating') return { text: 'Checking gaps…', tone: 'info' }
   if (spec.status === 'cancelled') return { text: 'Stopped', tone: 'muted' }
   const validation = currentValidation(spec)
-  if (!validation) return { text: 'Not validated', tone: 'warning' }
+  if (!validation) return { text: 'Not checked', tone: 'warning' }
   if (canSendToTasks(spec)) {
     const overridden = validation.gaps.length > 0 && isOverridden(spec)
-    return { text: overridden ? 'Ready to send (override)' : 'Ready to send', tone: 'success' }
+    return { text: overridden ? 'Ready to code (override)' : 'Ready to code', tone: 'success' }
   }
   const n = validation.gaps.length
   return { text: n === 1 ? '1 gap' : `${n} gaps`, tone: 'warning' }

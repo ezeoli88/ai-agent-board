@@ -33,7 +33,7 @@ export function GenerateStage({ spec }: GenerateStageProps) {
           logs={logs}
           isPending={generate.isPending}
           onRun={run}
-          generatingText="Breaking the brief into a spec and tasks…"
+          generatingText="Writing the spec and its tasks…"
         />
         {hasPreviousVersion && (
           <section aria-labelledby="previous-version-heading" className="space-y-3">
@@ -76,8 +76,8 @@ function RunStatus({ spec, logs, isPending, onRun, generatingText }: RunStatusPr
 
   const failureReason = spec.status === 'failed' ? lastErrorMessage(logs) : undefined
   const message =
-    spec.status === 'failed' ? 'Agent run failed' : spec.status === 'cancelled' ? 'Stopped' : 'Ready to generate'
-  const label = spec.status === 'failed' || spec.status === 'cancelled' ? 'Retry' : 'Generate'
+    spec.status === 'failed' ? 'Agent run failed' : spec.status === 'cancelled' ? 'Stopped' : 'Ready to write the spec'
+  const label = spec.status === 'failed' || spec.status === 'cancelled' ? 'Retry' : 'Write spec'
 
   return (
     <div className="flex items-center justify-between gap-3 rounded-lg border p-4">

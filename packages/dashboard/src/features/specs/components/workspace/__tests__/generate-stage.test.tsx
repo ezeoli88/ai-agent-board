@@ -22,7 +22,7 @@ describe('GenerateStage', () => {
     Element.prototype.scrollIntoView = vi.fn()
   })
 
-  it('offers Generate when ready and POSTs /generate', async () => {
+  it('offers Write spec when ready and POSTs /generate', async () => {
     let generated = false
     server.use(
       http.post('*/api/specs/spec-1/generate', () => {
@@ -33,22 +33,22 @@ describe('GenerateStage', () => {
     const user = userEvent.setup()
     renderWithProviders(<GenerateStage spec={createMockSpec({ ...base, status: 'ready' })} />)
 
-    expect(screen.getByText('Ready to generate')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Generate' }))
+    expect(screen.getByText('Ready to write the spec')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Write spec' }))
     await waitFor(() => expect(generated).toBe(true))
   })
 
   it('shows progress and the run log while generating', () => {
     renderWithProviders(<GenerateStage spec={createMockSpec({ ...base, status: 'generating' })} />)
 
-    expect(screen.getByText('Breaking the brief into a spec and tasks…')).toBeInTheDocument()
+    expect(screen.getByText('Writing the spec and its tasks…')).toBeInTheDocument()
     act(() => {
       const es = latestEventSource()
       es.simulateOpen()
       es.simulateMessage('log', JSON.stringify({ id: 'l1', level: 'agent', message: 'Writing tasks', timestamp: '2026-12-11T10:00:00Z' }))
     })
     expect(screen.getByText('Writing tasks')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Generate' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Write spec' })).not.toBeInTheDocument()
   })
 
   it('failed shows the reason from the stream and Retry POSTs /generate', async () => {

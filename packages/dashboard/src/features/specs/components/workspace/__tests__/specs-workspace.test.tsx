@@ -43,7 +43,7 @@ describe('SpecsWorkspace', () => {
     mockApi()
   })
 
-  it('opens the spec from the URL with Refine as the current step', async () => {
+  it('opens the spec from the URL with Clarify idea as the current step', async () => {
     renderWithRouterProviders(<SpecsWorkspace />, {
       routePath: '/specs/$specId',
       initialEntry: '/specs/s1',
@@ -53,7 +53,7 @@ describe('SpecsWorkspace', () => {
     const current = within(stepper)
       .getAllByRole('listitem')
       .find((li) => li.getAttribute('aria-current') === 'step')
-    expect(current).toHaveTextContent('Refine')
+    expect(current).toHaveTextContent('Clarify idea')
     // The list on the left marks the open spec.
     const list = await screen.findByRole('navigation', { name: 'Specs' })
     expect(within(list).getByRole('button', { name: /Refining spec/ })).toHaveAttribute(

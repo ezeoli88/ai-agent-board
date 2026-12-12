@@ -69,7 +69,11 @@ describe('CancelSpecButton', () => {
     renderWithProviders(<CancelSpecButton specId="spec-1" />)
 
     const dialog = await openConfirmDialog(user)
-    expect(within(dialog).getByText(/can't be refined, edited, or sent to code/i)).toBeInTheDocument()
+    expect(
+      within(dialog).getByText(
+        'This stops the current run. Your messages and the last saved version of the spec are kept, and you can retry from here.',
+      ),
+    ).toBeInTheDocument()
 
     await user.click(within(dialog).getByRole('button', { name: /keep running/i }))
 

@@ -3,7 +3,7 @@ import { http, HttpResponse } from 'msw'
 import { act } from '@testing-library/react'
 import { server } from '@/test/msw-server'
 import { createBriefState, createMockSpec } from '@/test/fixtures'
-import { renderWithProviders, screen, userEvent, waitFor } from '@/test/test-utils'
+import { renderWithProviders, screen, userEvent, waitFor, within } from '@/test/test-utils'
 import { RefineStage } from '../refine-stage'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
@@ -38,7 +38,7 @@ describe('RefineStage', () => {
     )
     const user = userEvent.setup()
     renderWithProviders(<RefineStage spec={createMockSpec({ status: 'draft' })} />)
-    await user.click(screen.getByRole('button', { name: /start refining/i }))
+    await user.click(screen.getByRole('button', { name: 'Clarify idea' }))
     await waitFor(() => expect(refined).toBe(true))
   })
 
@@ -74,6 +74,35 @@ describe('RefineStage', () => {
     expect(screen.getByRole('heading', { name: /attachments/i })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /confirm brief/i })).toBeInTheDocument()
     expect(await screen.findByPlaceholderText('Answer the agent…')).toBeInTheDocument()
+  })
+
+  it('shows the live agent output while the agent runs', () => {
+    renderWithProviders(<RefineStage spec={createMockSpec({ status: 'generating', refine_messages: answered })} />)
+    act(() => {
+      const es = latestEventSource()
+      es.simulateOpen()
+      es.simulateMessage(
+        'log',
+        JSON.stringify({ level: 'info', message: 'Tool: Read: package.json', timestamp: '2026-12-11T10:00:00Z' }),
+      )
+    })
+    const output = screen.getByRole('list', { name: 'Agent output' })
+    expect(within(output).getByText('Tool: Read: package.json')).toBeInTheDocument()
+  })
+
+  it('has no agent output once the run is over', () => {
+    renderWithProviders(<RefineStage spec={createMockSpec({ status: 'ready', refine_messages: answered })} />)
+    act(() => {
+      const es = latestEventSource()
+      es.simulateOpen()
+      // The stream replays the latest run's log even when the run is over.
+      es.simulateMessage(
+        'log',
+        JSON.stringify({ level: 'info', message: 'Tool: Read: package.json', timestamp: '2026-12-11T10:00:00Z' }),
+      )
+    })
+    expect(screen.queryByRole('list', { name: 'Agent output' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Tool: Read: package.json')).not.toBeInTheDocument()
   })
 
   it('invalidates the spec queries when the stream reports completion', async () => {

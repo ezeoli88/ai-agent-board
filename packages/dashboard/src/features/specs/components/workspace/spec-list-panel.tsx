@@ -79,7 +79,7 @@ export function SpecListPanel({ selectedSpecId, onSelect }: SpecListPanelProps) 
     <ScrollArea className="h-full">
       <nav aria-label="Specs" className="space-y-3 p-2">
         <SpecGroup label="Active" specs={active} selectedSpecId={selectedSpecId} onSelect={onSelect} />
-        <SpecGroup label="Sent to Tasks" specs={sent} selectedSpecId={selectedSpecId} onSelect={onSelect} />
+        <SpecGroup label="Implementation" specs={sent} selectedSpecId={selectedSpecId} onSelect={onSelect} />
       </nav>
     </ScrollArea>
   )

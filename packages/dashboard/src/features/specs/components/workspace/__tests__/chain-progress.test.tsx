@@ -50,7 +50,7 @@ describe('SentStage chain view', () => {
   it('reports an inconsistent spec with no tasks', async () => {
     mockTasks([])
     renderWithProviders(<SentStage spec={chainSpec()} />)
-    expect(await screen.findByText('This spec was sent, but its tasks are missing.')).toBeInTheDocument()
+    expect(await screen.findByText('Coding started for this spec, but its tasks are missing.')).toBeInTheDocument()
   })
 
   it('failed: names the failed task, shows its error and Retry sends the note and keep_changes', async () => {
@@ -188,7 +188,7 @@ describe('SentStage chain view', () => {
 
   it('keeps the legacy view for a spec without a branch', () => {
     renderWithProviders(<SentStage spec={createMockSpec({ stage: 'sent', status: 'ready', task_id: 'task-9' })} />)
-    expect(screen.getByText('This spec was sent to Tasks.')).toBeInTheDocument()
+    expect(screen.getByText('A task was created from this spec.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'View task' })).toBeInTheDocument()
   })
 })

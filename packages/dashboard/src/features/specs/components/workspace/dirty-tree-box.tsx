@@ -5,12 +5,12 @@ const MAX_FILES = 20
 interface DirtyTreeBoxProps {
   /** Paths with uncommitted changes in the checkout (from the 409 `details.files`). */
   files: string[]
-  /** What the user does next; the notice reads "...then {action}." Defaults to "send again". */
+  /** What the user does next; the notice reads "...then {action}." Defaults to "click Start coding again". */
   action?: string
 }
 
 /** Inline notice for a 409 DIRTY_TREE: lists up to 20 files, then "and {n} more". */
-export function DirtyTreeBox({ files, action = 'send again' }: DirtyTreeBoxProps) {
+export function DirtyTreeBox({ files, action = 'click Start coding again' }: DirtyTreeBoxProps) {
   const shown = files.slice(0, MAX_FILES)
   const hidden = files.length - shown.length
   return (

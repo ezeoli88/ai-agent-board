@@ -30,7 +30,7 @@ export function SentStage({ spec }: SentStageProps) {
       ) : taskId ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
           <p className="text-sm text-muted-foreground">
-            {spec.stage === 'closed' ? 'This spec is done.' : 'This spec was sent to Tasks.'}
+            {spec.stage === 'closed' ? 'This spec is done.' : 'A task was created from this spec.'}
           </p>
           {/* The task drawer is mounted on the specs pages, so the task opens here. */}
           <Button type="button" size="sm" variant="outline" onClick={() => openTaskDrawer(taskId)}>
@@ -41,7 +41,7 @@ export function SentStage({ spec }: SentStageProps) {
       ) : (
         <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 p-4 text-sm">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-          <p>This spec is marked as {spec.stage}, but no task is linked to it.</p>
+          <p>No task is linked to this spec. It may have been deleted.</p>
         </div>
       )}
       <section aria-labelledby="spec-document-heading" className="space-y-3 rounded-lg border p-4">

@@ -36,7 +36,7 @@ describe('SpecPanel', () => {
   it('shows the refine stage for a spec in refine', async () => {
     renderPanel(createMockSpec({ status: 'draft' }))
 
-    expect(await screen.findByRole('button', { name: /start refining/i })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Clarify idea' })).toBeInTheDocument()
   })
 
   it('shows the generate stage for a spec in generate', async () => {
@@ -44,8 +44,8 @@ describe('SpecPanel', () => {
       createMockSpec({ stage: 'generate', status: 'ready', brief: '# Brief', brief_confirmed_at: '2026-12-11T10:00:00Z' }),
     )
 
-    expect(await screen.findByText('Ready to generate')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Generate' })).toBeInTheDocument()
+    expect(await screen.findByText('Ready to write the spec')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Write spec' })).toBeInTheDocument()
   })
 
   it('shows the validate stage for a spec in validate', async () => {
@@ -61,6 +61,11 @@ describe('SpecPanel', () => {
 
     expect(await screen.findByText('Spec document')).toBeInTheDocument()
     expect(screen.getByText('Tasks (0)')).toBeInTheDocument()
+  })
+
+  it.each(['refine', 'generate', 'validate'] as const)('shows the same Running badge in stage %s', async (stage) => {
+    renderPanel(createMockSpec({ stage, status: 'generating', brief: '# Brief' }))
+    expect(await screen.findByText('Running')).toBeInTheDocument()
   })
 
   it('Edit brief reopens the brief', async () => {
@@ -112,7 +117,7 @@ describe('SpecPanel', () => {
   it('a sent spec without a linked task says so instead of guessing', async () => {
     renderPanel(createMockSpec({ stage: 'sent', status: 'ready', task_id: null, draft_spec: '# Doc' }))
 
-    expect(await screen.findByText(/no task is linked/i)).toBeInTheDocument()
+    expect(await screen.findByText('No task is linked to this spec. It may have been deleted.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'View task' })).not.toBeInTheDocument()
   })
 

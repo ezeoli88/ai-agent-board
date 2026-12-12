@@ -54,7 +54,7 @@ export function AdjustConversation({ spec }: AdjustConversationProps) {
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
         {spec.generate_messages.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            Ask for changes to the spec or the tasks. The agent regenerates both, then validation runs again.
+            Ask for changes to the spec or the tasks. The agent rewrites both, then checks for gaps again.
           </p>
         ) : (
           <ol className="space-y-3" aria-label="Adjust conversation">

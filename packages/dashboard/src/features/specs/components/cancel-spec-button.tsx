@@ -26,8 +26,9 @@ export interface CancelSpecButtonProps {
  * CancelSpecButton - stops the running spec agent (`POST /api/specs/:id/cancel`)
  * and marks the spec as `cancelled`.
  *
- * `cancelled` is terminal: the backend rejects refine and feedback from it and
- * the UI locks editing, so the action is confirmed through an AlertDialog.
+ * A cancelled spec keeps its messages and its last saved version, and the stage
+ * offers Retry. The current run's work is lost, though, so the action is
+ * confirmed through an AlertDialog.
  *
  * Render it only while `spec.status === 'generating'`. Once the status changes,
  * the parent unmounts the button and its dialog, so a spec that finished while
@@ -71,9 +72,8 @@ export function CancelSpecButton({ specId, className }: CancelSpecButtonProps) {
         <AlertDialogHeader>
           <AlertDialogTitle>Stop the agent?</AlertDialogTitle>
           <AlertDialogDescription>
-            The running agent will be stopped and this spec will be marked as cancelled. A
-            cancelled spec can&apos;t be refined, edited, or sent to code. Any draft generated so
-            far stays readable.
+            This stops the current run. Your messages and the last saved version of the spec are
+            kept, and you can retry from here.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>

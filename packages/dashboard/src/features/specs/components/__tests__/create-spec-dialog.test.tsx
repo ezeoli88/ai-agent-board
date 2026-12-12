@@ -115,7 +115,7 @@ async function fillIdea(user: User) {
 
 async function fillAndSubmit(user: User) {
   await fillIdea(user)
-  await user.click(screen.getByRole('button', { name: /start refining/i }))
+  await user.click(screen.getByRole('button', { name: 'Clarify idea' }))
 }
 
 // ---------------------------------------------------------------------------
@@ -241,7 +241,7 @@ describe('CreateSpecDialog', () => {
         new NodeFile(['hi'], 'notes.md') as unknown as File
       )
       expect(screen.getByText('notes.md')).toBeInTheDocument()
-      await user.click(screen.getByRole('button', { name: /start refining/i }))
+      await user.click(screen.getByRole('button', { name: 'Clarify idea' }))
 
       await waitFor(() => expect(router.state.location.pathname).toBe('/specs/spec-42'))
       expect(calls).toEqual(['create', 'upload:spec-42', 'refine:spec-42'])
@@ -300,12 +300,12 @@ describe('CreateSpecDialog', () => {
         new NodeFile(['a'], 'notes.md') as unknown as File,
         new NodeFile(['b'], 'mock.png') as unknown as File,
       ])
-      await user.click(screen.getByRole('button', { name: /start refining/i }))
+      await user.click(screen.getByRole('button', { name: 'Clarify idea' }))
 
       await waitFor(() => expect(router.state.location.pathname).toBe('/specs/spec-9'))
       expect(toast.error).toHaveBeenCalledWith(
         expect.stringContaining('notes.md, mock.png'),
-        expect.anything()
+        { description: 'Disk full. Add them again from Attachments, then click Clarify idea.' }
       )
       // The agent must read the files on its first turn, so refining waits
       // until the user adds them again from the spec.

@@ -14,10 +14,10 @@ const base = { stage: 'validate' as const, status: 'ready' as const }
 describe('ValidationSummary', () => {
   beforeEach(() => vi.mocked(toast.error).mockClear())
 
-  it('offers Validate when not validated', () => {
+  it('offers Check gaps when not checked', () => {
     renderWithProviders(<ValidationSummary spec={createMockSpec({ ...base })} />)
-    expect(screen.getByText('Not validated yet.')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Validate' })).toBeInTheDocument()
+    expect(screen.getByText('Not checked for gaps yet.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Check gaps' })).toBeInTheDocument()
   })
 
   it('posts /validate from a stale validation', async () => {
@@ -32,8 +32,8 @@ describe('ValidationSummary', () => {
     renderWithProviders(
       <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation({ stale: true }) })} />,
     )
-    expect(screen.getByText('The spec changed since the last validation.')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Validate again' }))
+    expect(screen.getByText('The spec changed since the last check.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Check gaps again' }))
     await waitFor(() => expect(called).toBe(1))
   })
 
@@ -69,7 +69,7 @@ describe('ValidationSummary', () => {
     expect(duplicateKeyWarnings).toEqual([])
   })
 
-  it('Send anyway posts the override and disappears once overridden', async () => {
+  it('Accept gaps posts the override and disappears once overridden', async () => {
     let called = 0
     server.use(
       http.post('*/api/specs/spec-1/override-validation', () => {
@@ -82,15 +82,15 @@ describe('ValidationSummary', () => {
     const { rerender } = renderWithProviders(
       <ValidationSummary spec={createMockSpec({ ...base, validation })} />,
     )
-    await user.click(screen.getByRole('button', { name: 'Send anyway' }))
+    await user.click(screen.getByRole('button', { name: 'Accept gaps' }))
     await waitFor(() => expect(called).toBe(1))
     rerender(
       <ValidationSummary
         spec={createMockSpec({ ...base, validation, validation_override: { iteration: 1, at: 'x' } })}
       />,
     )
-    expect(screen.queryByRole('button', { name: 'Send anyway' })).not.toBeInTheDocument()
-    expect(screen.getByText('You chose to send with 1 gap(s).')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Accept gaps' })).not.toBeInTheDocument()
+    expect(screen.getByText('You accepted 1 gap(s).')).toBeInTheDocument()
   })
 
   it('toasts the server message when the override fails', async () => {
@@ -103,11 +103,11 @@ describe('ValidationSummary', () => {
     renderWithProviders(
       <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation({ gaps: [gap] }) })} />,
     )
-    await user.click(screen.getByRole('button', { name: 'Send anyway' }))
+    await user.click(screen.getByRole('button', { name: 'Accept gaps' }))
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Nothing to override.'))
   })
 
-  it('POSTs /send from an enabled Send to Tasks and has no placeholder hint', async () => {
+  it('POSTs /send from an enabled Start coding and has no placeholder hint', async () => {
     let called = 0
     server.use(
       http.post('*/api/specs/spec-1/send', () => {
@@ -121,7 +121,7 @@ describe('ValidationSummary', () => {
     )
     expect(screen.getByText('No gaps found.')).toBeInTheDocument()
     expect(screen.queryByText('Arrives in the next phase.')).not.toBeInTheDocument()
-    const button = screen.getByRole('button', { name: 'Send to Tasks' })
+    const button = screen.getByRole('button', { name: 'Start coding' })
     expect(button).toBeEnabled()
     await user.click(button)
     await waitFor(() => expect(called).toBe(1))
@@ -140,10 +140,10 @@ describe('ValidationSummary', () => {
     renderWithProviders(
       <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation() })} />,
     )
-    await user.click(screen.getByRole('button', { name: 'Send to Tasks' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Send to Tasks' })).toBeDisabled())
+    await user.click(screen.getByRole('button', { name: 'Start coding' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Start coding' })).toBeDisabled())
     release()
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Send to Tasks' })).toBeEnabled())
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Start coding' })).toBeEnabled())
   })
 
   const dirty = (n: number) => ({
@@ -159,9 +159,9 @@ describe('ValidationSummary', () => {
     renderWithProviders(
       <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation() })} />,
     )
-    await user.click(screen.getByRole('button', { name: 'Send to Tasks' }))
+    await user.click(screen.getByRole('button', { name: 'Start coding' }))
     expect(
-      await screen.findByText('Your checkout has uncommitted changes. Commit or stash them, then send again.'),
+      await screen.findByText('Your checkout has uncommitted changes. Commit or stash them, then click Start coding again.'),
     ).toBeInTheDocument()
     expect(screen.getByText('src/file-1.ts')).toBeInTheDocument()
     expect(screen.getByText('src/file-2.ts')).toBeInTheDocument()
@@ -175,7 +175,7 @@ describe('ValidationSummary', () => {
     renderWithProviders(
       <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation() })} />,
     )
-    await user.click(screen.getByRole('button', { name: 'Send to Tasks' }))
+    await user.click(screen.getByRole('button', { name: 'Start coding' }))
     expect(await screen.findByText('and 3 more')).toBeInTheDocument()
     expect(screen.getByText('src/file-20.ts')).toBeInTheDocument()
     expect(screen.queryByText('src/file-21.ts')).not.toBeInTheDocument()
@@ -194,7 +194,7 @@ describe('ValidationSummary', () => {
     renderWithProviders(
       <ValidationSummary spec={createMockSpec({ ...base, validation: createMockValidation() })} />,
     )
-    await user.click(screen.getByRole('button', { name: 'Send to Tasks' }))
+    await user.click(screen.getByRole('button', { name: 'Start coding' }))
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Checkout is on another branch'))
     expect(screen.queryByText(/uncommitted changes/)).not.toBeInTheDocument()
   })

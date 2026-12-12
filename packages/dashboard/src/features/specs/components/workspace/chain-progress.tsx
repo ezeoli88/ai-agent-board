@@ -45,7 +45,7 @@ export function ChainProgress({ spec }: ChainProgressProps) {
     return (
       <div role="alert" className="flex items-start gap-2 rounded-lg border border-amber-500/40 p-4 text-sm">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-        <p>This spec was sent, but its tasks are missing.</p>
+        <p>Coding started for this spec, but its tasks are missing.</p>
       </div>
     )
   }

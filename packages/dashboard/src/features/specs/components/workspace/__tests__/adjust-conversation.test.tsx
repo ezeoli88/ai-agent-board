@@ -23,7 +23,7 @@ describe('AdjustConversation', () => {
     renderWithProviders(<AdjustConversation spec={createMockSpec({ stage: 'validate', status: 'ready' })} />)
     expect(
       screen.getByText(
-        'Ask for changes to the spec or the tasks. The agent regenerates both, then validation runs again.',
+        'Ask for changes to the spec or the tasks. The agent rewrites both, then checks for gaps again.',
       ),
     ).toBeInTheDocument()
   })
