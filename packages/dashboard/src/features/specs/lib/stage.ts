@@ -92,7 +92,7 @@ export function isBriefReady(spec: Spec): boolean {
 
 export function getListHint(spec: Spec): { text: string; tone: HintTone } {
   if (spec.stage === 'sent' && spec.branch_name) {
-    if (spec.status === 'generating') return { text: 'Implementing…', tone: 'info' }
+    if (spec.status === 'generating') return { text: 'Implementingâ€¦', tone: 'info' }
     if (spec.status === 'failed') return { text: 'A task failed', tone: 'warning' }
     if (spec.status === 'cancelled') return { text: 'Stopped', tone: 'warning' }
     if (spec.status === 'ready') return { text: 'In review', tone: 'success' }

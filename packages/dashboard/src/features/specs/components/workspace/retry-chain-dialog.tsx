@@ -43,7 +43,11 @@ export function RetryChainDialog({ specId, order, open, onOpenChange }: RetryCha
   const label = chainTaskLabel(order)
 
   const handleOpenChange = (next: boolean) => {
-    if (!next) setDirtyFiles(null)
+    if (!next) {
+      setDirtyFiles(null)
+      setNote('')
+      setKeepChanges(false)
+    }
     onOpenChange(next)
   }
 
@@ -102,7 +106,7 @@ export function RetryChainDialog({ specId, order, open, onOpenChange }: RetryCha
               Without it, your checkout must be clean.
             </p>
           </div>
-          {dirtyFiles && <DirtyTreeBox files={dirtyFiles} />}
+          {dirtyFiles && <DirtyTreeBox files={dirtyFiles} action="retry" />}
         </div>
         <DialogFooter>
           <Button type="button" disabled={resume.isPending} onClick={submit}>

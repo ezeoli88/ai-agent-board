@@ -182,3 +182,40 @@ describe('SentStage chain view', () => {
     expect(screen.getByRole('button', { name: 'View task' })).toBeInTheDocument()
   })
 })
+
+describe('RetryChainDialog state', () => {
+  it('resets the note and the checkbox when closed and reopened', async () => {
+    mockTasks([t1(), t2({ status: 'failed' })])
+    const user = userEvent.setup()
+    renderWithProviders(<SentStage spec={chainSpec({ status: 'failed' })} />)
+
+    await user.click(await screen.findByRole('button', { name: 'Retry' }))
+    await user.type(screen.getByLabelText('Note for the agent (optional)'), 'draft note')
+    await user.click(screen.getByLabelText('Keep the current changes in my checkout'))
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Retry T002' })).not.toBeInTheDocument())
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByLabelText('Note for the agent (optional)')).toHaveValue('')
+    expect(screen.getByLabelText('Keep the current changes in my checkout')).not.toBeChecked()
+  })
+
+  it('words the dirty-checkout notice for a retry', async () => {
+    mockTasks([t1(), t2({ status: 'failed' })])
+    server.use(
+      http.post('*/api/specs/spec-1/resume', () =>
+        HttpResponse.json(
+          { error: 'Conflict', message: 'dirty', code: 'DIRTY_TREE', details: [{ field: 'files', message: 'a.ts' }] },
+          { status: 409 },
+        ),
+      ),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<SentStage spec={chainSpec({ status: 'failed' })} />)
+    await user.click(await screen.findByRole('button', { name: 'Retry' }))
+    await user.click(screen.getAllByRole('button', { name: 'Retry' }).at(-1)!)
+    expect(
+      await screen.findByText('Your checkout has uncommitted changes. Commit or stash them, then retry.'),
+    ).toBeInTheDocument()
+  })
+})

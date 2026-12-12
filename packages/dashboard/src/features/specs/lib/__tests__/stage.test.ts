@@ -167,7 +167,7 @@ const cases: Case[] = [
     name: 'sent chain generating',
     spec: { stage: 'sent', status: 'generating', branch_name: 'spec/x-1' },
     steps: ['done', 'done', 'done', 'done'],
-    hint: { text: 'Implementing…', tone: 'info' },
+    hint: { text: 'Implementing\u2026', tone: 'info' },
   },
   {
     name: 'sent chain failed',
