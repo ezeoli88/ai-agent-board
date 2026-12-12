@@ -1006,9 +1006,14 @@ async fn commit_pr_changes(
     Ok((sha, changes_data))
 }
 
+/// Why a run is not committed when the commit it must build on is unknown.
+/// [`chain_context`] always finds one (at least the spec's base commit).
+const NO_EXPECTED_HEAD: &str = "The commit the run started from is unknown. Nothing was committed.";
+
 /// Commits everything in the checkout as `message`, once it is checked to be
-/// on the spec branch (at `expected_head`, when given). Returns the commit,
-/// or the precondition or git error as the reason the run fails.
+/// on the spec branch at `expected_head` (without one nothing is committed).
+/// Returns the commit, or the precondition or git error as the reason the run
+/// fails.
 async fn commit_on_branch(
     ctx: &ChainContext,
     expected_head: Option<&str>,
@@ -1016,10 +1021,11 @@ async fn commit_on_branch(
     task_id: &str,
     sse: &Arc<SSEEmitter>,
 ) -> Result<String, String> {
-    checkout_git::ensure_on_branch(&ctx.repo, &ctx.branch, expected_head)
+    let expected_head = expected_head.ok_or(NO_EXPECTED_HEAD)?;
+    checkout_git::ensure_on_branch(&ctx.repo, &ctx.branch, Some(expected_head))
         .await
         .map_err(|e| error_text(&e))?;
-    let sha = checkout_git::commit_all(&ctx.repo, message)
+    let sha = checkout_git::commit_all(&ctx.repo, &ctx.branch, expected_head, message)
         .await
         .map_err(|e| error_text(&e))?;
     let short = sha.get(..7).unwrap_or(&sha);
@@ -2653,6 +2659,43 @@ mod tests {
             assert_eq!(task.status, TaskStatus::Failed);
             let error = task.error.unwrap();
             assert!(error.starts_with("Commit failed: ") && error.contains("lint says no"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn a_branch_switched_during_the_commit_fails_the_task_with_wrong_branch() {
+            let chain = Chain::new(1).await;
+            let id = chain.start(0, &chain.base).await;
+            chain.repo.hook("pre-commit", "git symbolic-ref HEAD refs/heads/main\n");
+            chain.repo.write("src/t1.rs", "agent work\n");
+
+            chain.finish(&id, verdict("done", "pass", "ok")).await;
+
+            assert_eq!(chain.repo.git(&["rev-parse", "main"]), chain.base);
+            assert_eq!(chain.repo.git(&["rev-parse", SPEC_BRANCH]), chain.base);
+            assert!(chain.status().contains("src/t1.rs"), "{}", chain.status());
+            let task = chain.task(&id).await;
+            assert_eq!(task.status, TaskStatus::Failed);
+            let expected = format!("The checkout is on main. Switch to {SPEC_BRANCH} first.");
+            assert_eq!(task.error.as_deref(), Some(expected.as_str()));
+            assert_eq!(task.commit_sha, None);
+        }
+
+        #[tokio::test]
+        async fn nothing_is_committed_without_the_commit_to_build_on() {
+            let chain = Chain::new(1).await;
+            chain.repo.write("src/t1.rs", "agent work\n");
+            let ctx = ChainContext {
+                repo: chain.repo.path().to_path_buf(),
+                branch: SPEC_BRANCH.into(),
+                spec_base: chain.base.clone(),
+                card_tip: None,
+            };
+
+            let refused = commit_on_branch(&ctx, None, "Review changes", "card", &Arc::new(SSEEmitter::new())).await;
+
+            assert_eq!(refused, Err(NO_EXPECTED_HEAD.to_string()));
+            assert_eq!(chain.head(), chain.base);
+            assert_eq!(chain.status(), "?? src/t1.rs", "not even staged");
         }
 
         #[tokio::test]

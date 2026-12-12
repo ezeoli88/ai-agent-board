@@ -9,7 +9,9 @@
 //! - `show-ref --verify --quiet`
 //! - `switch -c <branch> <sha>`
 //! - `add -A` (only when committing a task run)
-//! - `commit` with the Agent Board identity passed per command
+//! - `commit -a -e -m <message>` with the Agent Board identity and
+//!   [`COMMIT_GUARD`] as the editor, both passed per command. The guard itself
+//!   runs only `symbolic-ref -q HEAD` and `rev-parse -q --verify HEAD`
 //! - `diff`, `show`
 //! - `remote get-url origin`
 //! - `push origin refs/heads/<branch>:refs/heads/<branch>`
@@ -36,6 +38,19 @@ pub(crate) const DIRTY_TREE: &str = "DIRTY_TREE";
 /// Commit identity, passed with `-c` on each commit (never written to config).
 const IDENTITY_NAME: &str = "user.name=Agent Board";
 const IDENTITY_EMAIL: &str = "user.email=agent@agent-board.local";
+
+/// The "editor" of the server's commits: it edits nothing and fails unless
+/// `HEAD` is still [`GUARD_REF`] at [`GUARD_PARENT`]. Git runs it through the
+/// shell with the index lock held, after the `pre-commit` hook and before the
+/// commit exists, and gives up the commit when it fails. Git appends the
+/// message file's path, which the last command (`:`) ignores.
+///
+/// A constant: what it compares with comes only from the environment.
+const COMMIT_GUARD: &str = r#"test "$(git symbolic-ref -q HEAD)" = "$AGENT_BOARD_COMMIT_REF" && test "$(git rev-parse -q --verify HEAD)" = "$AGENT_BOARD_COMMIT_PARENT" && :"#;
+/// The full ref [`COMMIT_GUARD`] requires `HEAD` to be on.
+const GUARD_REF: &str = "AGENT_BOARD_COMMIT_REF";
+/// The commit [`COMMIT_GUARD`] requires `HEAD` to be at.
+const GUARD_PARENT: &str = "AGENT_BOARD_COMMIT_PARENT";
 
 /// Same per-file content limit as `agent_service::get_changed_file_list`.
 const MAX_CONTENT_SIZE: usize = 500_000;
@@ -159,21 +174,27 @@ impl GitOutput {
     }
 }
 
+impl From<std::process::Output> for GitOutput {
+    fn from(output: std::process::Output) -> Self {
+        Self {
+            code: output.status.code(),
+            stdout: output.stdout,
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        }
+    }
+}
+
+/// Git could not be started (or its output not read).
+fn run_error(what: &str, e: std::io::Error) -> AppError {
+    AppError::Internal(anyhow::anyhow!("Failed to run git {what}: {e}"))
+}
+
 async fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput, AppError> {
     let output = tokio::process::Command::from(git_command(repo, args))
         .output()
         .await
-        .map_err(|e| {
-            AppError::Internal(anyhow::anyhow!(
-                "Failed to run git {}: {e}",
-                args.first().copied().unwrap_or_default()
-            ))
-        })?;
-    Ok(GitOutput {
-        code: output.status.code(),
-        stdout: output.stdout,
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-    })
+        .map_err(|e| run_error(args.first().copied().unwrap_or_default(), e))?;
+    Ok(output.into())
 }
 
 /// Runs git and turns a non-zero exit into `Internal("<what>: <reason>")`.
@@ -214,12 +235,12 @@ pub(crate) async fn current_branch(repo: &Path) -> Result<Option<String>, AppErr
 
 /// The full sha of `HEAD`.
 pub(crate) async fn head_sha(repo: &Path) -> Result<String, AppError> {
-    let output = run_git_ok(
-        repo,
-        &["rev-parse", "--verify", "HEAD^{commit}"],
-        "Could not read HEAD",
-    )
-    .await?;
+    commit_sha(repo, "HEAD", "Could not read HEAD").await
+}
+
+/// The full sha of the commit the ref `name` is at.
+async fn commit_sha(repo: &Path, name: &str, what: &str) -> Result<String, AppError> {
+    let output = run_git_ok(repo, &["rev-parse", "--verify", &format!("{name}^{{commit}}")], what).await?;
     Ok(output.line())
 }
 
@@ -230,13 +251,7 @@ pub(crate) async fn resolve_base(repo: &Path, branch: &str) -> Result<String, Ap
         format!("refs/remotes/origin/{branch}"),
     ] {
         if ref_exists(repo, &full_ref).await? {
-            let output = run_git_ok(
-                repo,
-                &["rev-parse", "--verify", &format!("{full_ref}^{{commit}}")],
-                "Could not resolve the base branch",
-            )
-            .await?;
-            return Ok(output.line());
+            return commit_sha(repo, &full_ref, "Could not resolve the base branch").await;
         }
     }
     Err(AppError::Validation(format!(
@@ -272,11 +287,35 @@ pub(crate) async fn create_branch(repo: &Path, name: &str, base_sha: &str) -> Re
     Ok(())
 }
 
-/// Stages everything and commits it as Agent Board (empty commits allowed).
-/// Returns the new commit's sha.
-pub(crate) async fn commit_all(repo: &Path, message: &str) -> Result<String, AppError> {
+/// Stages everything and commits it as Agent Board on `branch`, as the child
+/// of `expected_head` (empty commits allowed). Returns the new commit's sha.
+///
+/// The repository's hooks and commit signing run as in any commit, so it can
+/// take a while, and the user may use git meanwhile. The commit still lands
+/// only where it belongs:
+/// - `-a` makes git hold `index.lock` from before the hooks until the branch
+///   is updated: a user's `switch`, `commit` or `add` fails with git's own
+///   message instead of slipping in;
+/// - [`COMMIT_GUARD`] gives up the commit when `HEAD` moved anyway (a hook, a
+///   `switch -c`, which takes no lock, or a change before git took the lock).
+///   That is refused as [`ensure_on_branch`] says it;
+/// - what moves `HEAD` after the guard (during a `commit-msg` hook or the
+///   signing) can't be stopped: the commit is then refused as the branch's,
+///   naming where it landed.
+///
+/// A refused or failed commit leaves every change in the checkout (staged).
+/// The message is kept as given (but for surplus blank space), whatever the
+/// user's `commit.*` settings.
+pub(crate) async fn commit_all(
+    repo: &Path,
+    branch: &str,
+    expected_head: &str,
+    message: &str,
+) -> Result<String, AppError> {
     run_git_ok(repo, &["add", "-A"], "Commit failed").await?;
-    run_git_ok(
+
+    let full_ref = format!("refs/heads/{branch}");
+    let mut commit = git_command(
         repo,
         &[
             "-c",
@@ -284,14 +323,45 @@ pub(crate) async fn commit_all(repo: &Path, message: &str) -> Result<String, App
             "-c",
             IDENTITY_EMAIL,
             "commit",
+            "-a",
             "--allow-empty",
+            "--no-status",
+            "--cleanup=whitespace",
+            "-e",
             "-m",
             message,
         ],
-        "Commit failed",
-    )
-    .await?;
-    head_sha(repo).await
+    );
+    commit
+        .env("GIT_EDITOR", COMMIT_GUARD)
+        .env(GUARD_REF, &full_ref)
+        .env(GUARD_PARENT, expected_head);
+    let output: GitOutput = tokio::process::Command::from(commit)
+        .output()
+        .await
+        .map_err(|e| run_error("commit", e))?
+        .into();
+    if !output.ok() {
+        // The guard's refusal, rather than git's "problem with the editor".
+        ensure_on_branch(repo, branch, Some(expected_head)).await?;
+        return Err(output.failure("Commit failed"));
+    }
+
+    // The branch's own tip, never HEAD: the lock is free again, and the user
+    // may already be on another branch.
+    let tip = commit_sha(repo, &full_ref, "Could not read the new commit").await?;
+    if tip == expected_head {
+        let found = current_branch(repo).await?;
+        let found = found.as_deref().unwrap_or("detached HEAD");
+        return Err(AppError::Precondition {
+            code: WRONG_BRANCH,
+            message: format!(
+                "The checkout moved to {found} during the commit, which landed there. Switch to {branch} first."
+            ),
+            files: vec![],
+        });
+    }
+    Ok(tip)
 }
 
 /// Paths changed between two commits (a rename lists both paths).
@@ -678,6 +748,29 @@ pub(crate) mod test_support {
             std::fs::write(&full, text).expect("write test file");
         }
 
+        /// Installs `script` (shell, without the `#!` line) as this repo's
+        /// `name` hook.
+        pub(crate) fn hook(&self, name: &str, script: &str) {
+            let rel = format!(".git/hooks/{name}");
+            self.write(&rel, &format!("#!/bin/sh\n{script}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(self.path.join(rel), std::fs::Permissions::from_mode(0o755))
+                    .expect("make the hook executable");
+            }
+        }
+
+        /// Appends `text` to this temp repo's own config file, so no git
+        /// config command is needed and nothing outside the repo changes.
+        pub(crate) fn append_config(&self, text: &str) {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(self.path.join(".git/config"))
+                .expect("open test repo config");
+            file.write_all(text.as_bytes()).expect("write test repo config");
+        }
+
         /// Runs git in this repo and returns its trimmed stdout. Panics on
         /// failure.
         pub(crate) fn git(&self, args: &[&str]) -> String {
@@ -711,15 +804,8 @@ pub(crate) mod test_support {
             self.git(&["rev-parse", "HEAD"])
         }
 
-        /// Appends the settings to this temp repo's own config file, so no git
-        /// config command is needed and nothing outside the repo changes.
         fn set_local_test_config(&self) {
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(self.path.join(".git/config"))
-                .expect("open test repo config");
-            file.write_all(b"[core]\n\tautocrlf = false\n[commit]\n\tgpgsign = false\n")
-                .expect("write test repo config");
+            self.append_config("[core]\n\tautocrlf = false\n[commit]\n\tgpgsign = false\n");
         }
     }
 
@@ -900,7 +986,7 @@ mod tests {
         repo.write("README.md", "# Changed\n");
         repo.write("src/new.txt", "hello\n");
 
-        let sha = commit_all(repo.path(), "T001 · Add greeting")
+        let sha = commit_all(repo.path(), "main", &before, "T001 · Add greeting")
             .await
             .unwrap();
 
@@ -922,7 +1008,7 @@ mod tests {
         let repo = TestRepo::new();
         let before = head_sha(repo.path()).await.unwrap();
 
-        let sha = commit_all(repo.path(), "Review changes: nothing to do")
+        let sha = commit_all(repo.path(), "main", &before, "Review changes: nothing to do")
             .await
             .unwrap();
 
@@ -939,19 +1025,12 @@ mod tests {
     async fn commit_all_reports_a_failing_pre_commit_hook() {
         let repo = TestRepo::new();
         let before = head_sha(repo.path()).await.unwrap();
-        repo.write(
-            ".git/hooks/pre-commit",
-            "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n",
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let hook = repo.path().join(".git/hooks/pre-commit");
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        repo.hook("pre-commit", "echo 'hook says no' >&2\nexit 1\n");
         repo.write("work.txt", "partial\n");
 
-        let err = commit_all(repo.path(), "T001 · Blocked").await.unwrap_err();
+        let err = commit_all(repo.path(), "main", &before, "T001 · Blocked")
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, AppError::Internal(_)), "{err:?}");
         let text = err.to_string();
@@ -959,6 +1038,167 @@ mod tests {
         assert!(text.contains("hook says no"), "{text}");
         assert_eq!(head_sha(repo.path()).await.unwrap(), before);
         assert_eq!(dirty_files(repo.path()).await.unwrap(), vec!["work.txt"]);
+    }
+
+    const SPEC: &str = "spec/add-login-1234abcd";
+
+    /// A repo on [`SPEC`] with a file the agent wrote, and the commit that
+    /// branch is at, where `other` is too.
+    fn repo_on_spec_branch() -> (TestRepo, String) {
+        let repo = TestRepo::new();
+        let base = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["branch", "other"]);
+        repo.git(&["switch", "-q", "-c", SPEC]);
+        repo.write("work.txt", "agent work\n");
+        (repo, base)
+    }
+
+    fn tip(repo: &TestRepo, branch: &str) -> String {
+        repo.git(&["rev-parse", &format!("refs/heads/{branch}")])
+    }
+
+    /// A refused commit left no commit, the agent's file and no lock.
+    fn assert_nothing_committed(repo: &TestRepo, base: &str) {
+        assert_eq!(tip(repo, SPEC), base);
+        assert_eq!(tip(repo, "other"), base);
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("work.txt")).unwrap(),
+            "agent work\n"
+        );
+        assert!(!repo.path().join(".git/index.lock").exists(), "index.lock left");
+    }
+
+    #[tokio::test]
+    async fn commit_all_is_refused_when_head_leaves_the_branch_during_the_hooks() {
+        let (repo, base) = repo_on_spec_branch();
+        repo.hook("pre-commit", "git symbolic-ref HEAD refs/heads/other\n");
+
+        let err = commit_all(repo.path(), SPEC, &base, "T001 · Add login")
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            precondition(err),
+            (
+                WRONG_BRANCH,
+                format!("The checkout is on other. Switch to {SPEC} first."),
+                vec![]
+            )
+        );
+        assert_nothing_committed(&repo, &base);
+    }
+
+    #[tokio::test]
+    async fn commit_all_is_refused_when_the_branch_is_not_at_the_expected_head() {
+        let (repo, base) = repo_on_spec_branch();
+        let expected = "0".repeat(40);
+
+        let err = commit_all(repo.path(), SPEC, &expected, "T001 · Add login")
+            .await
+            .unwrap_err();
+
+        let (code, message, _) = precondition(err);
+        assert_eq!(code, HEAD_MOVED);
+        assert!(message.contains(&format!("(expected 0000000, found {})", &base[..7])), "{message}");
+        assert_nothing_committed(&repo, &base);
+    }
+
+    #[tokio::test]
+    async fn commit_all_keeps_the_user_from_switching_branches_while_hooks_run() {
+        let (repo, base) = repo_on_spec_branch();
+        // The user's own `git switch` (its own index) during a slow hook.
+        repo.hook(
+            "pre-commit",
+            "unset GIT_INDEX_FILE\ngit switch other 2>.git/switch.log && touch .git/switched\nexit 0\n",
+        );
+
+        let sha = commit_all(repo.path(), SPEC, &base, "T001 · Add login")
+            .await
+            .unwrap();
+
+        assert!(!repo.path().join(".git/switched").exists(), "the switch went through");
+        let log = std::fs::read_to_string(repo.path().join(".git/switch.log")).unwrap();
+        assert!(log.contains("index.lock"), "{log}");
+        assert_eq!(current_branch(repo.path()).await.unwrap().as_deref(), Some(SPEC));
+        assert_eq!(tip(&repo, SPEC), sha);
+        assert_eq!(tip(&repo, "other"), base);
+        assert_eq!(repo.git(&["rev-parse", &format!("{sha}^")]), base);
+        assert_eq!(repo.git(&["show", "--format=", "--name-only", &sha]), "work.txt");
+        assert!(!repo.path().join(".git/index.lock").exists());
+    }
+
+    /// `git switch -c <new>` takes no index lock, and a `commit-msg` hook runs
+    /// after the guard: the one window left. The commit is then not reported as
+    /// the branch's.
+    #[tokio::test]
+    async fn commit_all_never_returns_a_commit_that_landed_on_another_branch() {
+        let (repo, base) = repo_on_spec_branch();
+        repo.hook("commit-msg", "unset GIT_INDEX_FILE\ngit switch -q -c mine\n");
+
+        let err = commit_all(repo.path(), SPEC, &base, "T001 · Add login")
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            precondition(err),
+            (
+                WRONG_BRANCH,
+                format!("The checkout moved to mine during the commit, which landed there. Switch to {SPEC} first."),
+                vec![]
+            )
+        );
+        assert_eq!(tip(&repo, SPEC), base);
+    }
+
+    #[tokio::test]
+    async fn commit_all_commits_what_a_pre_commit_hook_stages() {
+        let (repo, base) = repo_on_spec_branch();
+        // A formatter hook: rewrites a file and stages it again.
+        repo.hook("pre-commit", "echo formatted > work.txt\ngit add work.txt\n");
+
+        let sha = commit_all(repo.path(), SPEC, &base, "T001 · Add login")
+            .await
+            .unwrap();
+
+        assert_eq!(repo.git(&["show", &format!("{sha}:work.txt")]), "formatted");
+        assert_eq!(dirty_files(repo.path()).await.unwrap(), Vec::<String>::new());
+    }
+
+    fn message_of(repo: &TestRepo, sha: &str) -> String {
+        repo.git(&["log", "-1", "--format=%B", sha])
+    }
+
+    #[tokio::test]
+    async fn commit_all_keeps_the_message_verbatim() {
+        let (repo, mut head) = repo_on_spec_branch();
+        for message in [
+            "T001 · Add login",
+            "T002 · Fix the form\n\nSecond paragraph.\n- item\nlast line",
+            "# Heading, not a comment\n\n# another one\nbody",
+        ] {
+            // The first one commits work.txt, the others are empty.
+            let sha = commit_all(repo.path(), SPEC, &head, message).await.unwrap();
+            assert_eq!(message_of(&repo, &sha), message);
+            assert_eq!(repo.git(&["rev-parse", &format!("{sha}^")]), head);
+            head = sha;
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_all_does_not_depend_on_the_users_commit_config() {
+        let (repo, base) = repo_on_spec_branch();
+        repo.write(".git/template.txt", "Ticket:\n# Describe the change\n");
+        let template = repo.path().join(".git/template.txt");
+        repo.append_config(&format!(
+            "[commit]\n\tcleanup = scissors\n\tverbose = true\n\tstatus = true\n\ttemplate = \"{}\"\n",
+            template.display().to_string().replace('\\', "/")
+        ));
+        let message = "T001 · Add login\n\n# kept\nbody";
+
+        let sha = commit_all(repo.path(), SPEC, &base, message).await.unwrap();
+
+        assert_eq!(message_of(&repo, &sha), message);
+        assert_eq!(repo.git(&["show", "--format=", "--name-only", &sha]), "work.txt");
     }
 
     // --- changed_files / changes_data -------------------------------------
@@ -979,7 +1219,7 @@ mod tests {
         repo.write("keep.txt", "one\nTWO\nthree\n");
         repo.write("added.txt", "fresh\n");
         std::fs::remove_file(repo.path().join("gone.txt")).unwrap();
-        let to = commit_all(repo.path(), "T001 · Change files")
+        let to = commit_all(repo.path(), "main", &from, "T001 · Change files")
             .await
             .unwrap();
 
@@ -1116,7 +1356,9 @@ mod tests {
             .await
             .unwrap();
         repo.write("pushed.txt", "pushed\n");
-        let sha = commit_all(repo.path(), "T001 · Push me").await.unwrap();
+        let sha = commit_all(repo.path(), "spec/push-test-1234abcd", &base, "T001 · Push me")
+            .await
+            .unwrap();
 
         push_branch(repo.path(), "spec/push-test-1234abcd")
             .await
