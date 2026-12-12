@@ -32,7 +32,7 @@ It auto-detects the coding CLIs you already have installed:
 | **Codex** | `codex` | Requires OpenAI API key or CLI login |
 | **Gemini** | `gemini` | Requires Google API key or CLI login |
 | **GitHub Copilot** | `copilot` | Requires GitHub Copilot subscription |
-| **MiniMax** | _(API)_ | MiniMax-M2.5, M2.5-highspeed, M2.1, M2.1-highspeed, M2 |
+| **MiniMax** | _(API)_ | MiniMax-M4 (default), M3.1-Flash, M3 — list refreshed from your API key |
 | **OpenRouter** | _(API)_ | Use any model via OpenRouter API key |
 
 > No CLI installed? Use **MiniMax** or **OpenRouter** to access models through the API without any CLI setup.

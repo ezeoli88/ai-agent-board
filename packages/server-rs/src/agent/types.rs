@@ -17,6 +17,11 @@ pub struct AgentRunResult {
     pub summary: Option<String>,
     /// Serialized changes/diff data.
     pub changes_data: Option<String>,
+    /// The agent's final assistant text, whole (never truncated), read from
+    /// each CLI's own output format. Spec stages parse their machine-readable
+    /// block from it; `None` when the run failed or the CLI gave none.
+    #[serde(default)]
+    pub final_text: Option<String>,
 }
 
 /// Supported agent types (CLI and API-based).
@@ -82,44 +87,82 @@ pub struct CLICommand {
     /// agent sees EOF and starts processing. This is needed for agents like Claude
     /// Code whose `-p` flag reads stdin until EOF as the full prompt. When false
     /// and `use_stdin` is true, stdin is kept open for interactive feedback
-    /// (e.g., Gemini, Copilot).
+    /// (e.g., Copilot).
     pub close_stdin_after_prompt: bool,
+    /// What to write to stdin instead of the raw prompt, when the CLI expects
+    /// the prompt wrapped (e.g. agy's stream-json input message). A newline is
+    /// appended either way. Only used when `use_stdin` is true.
+    pub stdin_payload: Option<String>,
 }
 
 /// Options for constructing and running a CLI agent.
 #[derive(Debug, Clone)]
 pub struct CLIRunnerOptions {
-    /// The task ID this agent run is associated with.
-    pub task_id: String,
+    /// The entity ID (task or spec) this agent run is associated with.
+    pub entity_id: String,
     /// The type of CLI agent to spawn.
     pub agent_type: AgentType,
     /// The prompt text to send to the agent.
     pub prompt: String,
     /// Optional model override (e.g., "claude-opus-4-6").
     pub model: Option<String>,
+    /// Optional reasoning effort level (one of `utils::agent_validation::EFFORT_LEVELS`).
+    /// `None` means "Default": no effort flag is passed and the CLI uses its own config.
+    pub effort: Option<String>,
     /// Working directory for the spawned process.
     pub cwd: PathBuf,
     /// Additional environment variables to inject into the child process.
     pub env: HashMap<String, String>,
     /// Whether this is a plan-only run (read-only tools).
     pub plan_only: bool,
+    /// Extra directories outside `cwd` the agent may read (e.g. a spec's
+    /// attachments). Only plan-only runs use them; empty for tasks.
+    pub read_dirs: Vec<PathBuf>,
 }
 
 /// Options for constructing and running an API-based agent (e.g., MiniMax).
 #[derive(Debug, Clone)]
 pub struct APIRunnerOptions {
-    /// The task ID this agent run is associated with.
-    pub task_id: String,
+    /// The entity ID (task or spec) this agent run is associated with.
+    pub entity_id: String,
     /// The type of API agent to run.
     pub agent_type: AgentType,
     /// The prompt text to send to the agent.
     pub prompt: String,
     /// Optional model override (e.g., "MiniMax-M1").
     pub model: Option<String>,
+    /// Optional reasoning effort level (one of `utils::agent_validation::EFFORT_LEVELS`).
+    /// `None` means "Default": the runner uses the provider's default behavior.
+    pub effort: Option<String>,
     /// Working directory for tool execution.
     pub cwd: PathBuf,
     /// API key for the provider.
     pub api_key: String,
+}
+
+/// Identifies what entity an agent run is associated with.
+///
+/// Used by `AgentService` to dispatch completion logic (update task vs spec).
+#[derive(Debug, Clone)]
+pub enum AgentEntityContext {
+    Task { task_id: String },
+    Spec { spec_id: String },
+}
+
+impl AgentEntityContext {
+    pub fn entity_id(&self) -> &str {
+        match self {
+            Self::Task { task_id } => task_id,
+            Self::Spec { spec_id } => spec_id,
+        }
+    }
+
+    pub fn entity_type(&self) -> &str {
+        match self {
+            Self::Task { .. } => "task",
+            Self::Spec { .. } => "spec",
+        }
+    }
 }
 
 /// Auth/subscription error rule for detecting known failure patterns in stderr.

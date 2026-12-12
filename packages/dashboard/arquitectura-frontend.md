@@ -302,11 +302,21 @@ apiClient.delete<T>(endpoint, options)
 
 ```typescript
 tasksApi = {
-  getAll, getById, create, update, delete,
-  generateSpec, regenerateSpec, updateSpec, approveSpec,
+  getAll, getById, create, update, delete, getLogs, start,
   approvePlan, execute, approve, cancel, extend, feedback,
   requestChanges, markPRMerged, markPRClosed,
   getChanges, cleanupWorktree, getPRComments
+}
+```
+
+La spec ya no vive en la task: se escribe y se aprueba en `specsApi` (refine, brief, generate, validate). Una spec validada se manda a Tasks y su cadena de implementacion se maneja desde la spec, no desde las cards:
+
+```typescript
+specsApi = {
+  // ...
+  send,         // POST /specs/:id/send         crea la rama y las tasks de la cadena, y la arranca
+  resume,       // POST /specs/:id/resume       Retry de una cadena detenida ({ note?, keep_changes? }); un 200 puede volver con status 'failed'
+  cancelChain,  // POST /specs/:id/cancel-chain cancela las tasks que faltan; los commits hechos quedan en la rama
 }
 ```
 

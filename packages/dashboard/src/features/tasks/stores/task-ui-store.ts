@@ -2,6 +2,7 @@
 
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import type { AgentEffort } from '@dash-agent/shared'
 import type { TaskStatus, LogEntry } from '../types'
 
 interface TaskUIState {
@@ -50,7 +51,13 @@ interface TaskUIState {
   // Last used agent preferences (persisted)
   lastAgentType: string | null;
   lastAgentModel: string | null;
-  setLastAgent: (agentType: string | null, agentModel: string | null) => void;
+  /** null = "Default" (provider decides the effort) */
+  lastAgentEffort: AgentEffort | null;
+  setLastAgent: (
+    agentType: string | null,
+    agentModel: string | null,
+    agentEffort: AgentEffort | null
+  ) => void;
 }
 
 // Persisted state (stored in localStorage)
@@ -58,6 +65,7 @@ interface PersistedState {
   unreadComments: Record<string, number[]>;
   lastAgentType: string | null;
   lastAgentModel: string | null;
+  lastAgentEffort: AgentEffort | null;
 }
 
 export const useTaskUIStore = create<TaskUIState>()(
@@ -121,7 +129,12 @@ export const useTaskUIStore = create<TaskUIState>()(
       // Last used agent preferences (persisted)
       lastAgentType: null,
       lastAgentModel: null,
-      setLastAgent: (agentType, agentModel) => set({ lastAgentType: agentType, lastAgentModel: agentModel }),
+      lastAgentEffort: null,
+      setLastAgent: (agentType, agentModel, agentEffort) => set({
+        lastAgentType: agentType,
+        lastAgentModel: agentModel,
+        lastAgentEffort: agentEffort,
+      }),
 
       // Unread comments state
       unreadComments: {},
@@ -162,6 +175,7 @@ export const useTaskUIStore = create<TaskUIState>()(
         unreadComments: state.unreadComments,
         lastAgentType: state.lastAgentType,
         lastAgentModel: state.lastAgentModel,
+        lastAgentEffort: state.lastAgentEffort,
       }),
     }
   )

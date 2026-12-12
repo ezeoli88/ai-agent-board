@@ -18,6 +18,8 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::error::AppError;
+use crate::services::{spec_attachment_service, spec_service};
+use crate::utils::agent_validation;
 use crate::AppState;
 
 // ============================================================================
@@ -53,14 +55,16 @@ fn table_column_whitelist() -> HashMap<&'static str, &'static [&'static str]> {
             "pr_number",
             "agent_type",
             "agent_model",
+            "agent_effort",
             "changes_data",
             "conflict_files",
+            "spec_id",
         ]
         .as_slice(),
     );
     m.insert(
-        "task_logs",
-        ["id", "task_id", "timestamp", "level", "message", "event_type", "event_data"].as_slice(),
+        "event_logs",
+        ["id", "entity_id", "entity_type", "timestamp", "level", "message", "event_type", "event_data"].as_slice(),
     );
     m.insert(
         "repositories",
@@ -81,7 +85,7 @@ fn table_column_whitelist() -> HashMap<&'static str, &'static [&'static str]> {
 }
 
 /// The ordered list of tables that may be exported/imported.
-const VALID_TABLES: &[&str] = &["tasks", "task_logs", "repositories"];
+const VALID_TABLES: &[&str] = &["tasks", "event_logs", "repositories"];
 
 /// Export response structure.
 #[derive(Debug, Serialize)]
@@ -90,7 +94,7 @@ struct ExportData {
     version: i32,
     exported_at: String,
     tasks: Vec<HashMap<String, Value>>,
-    task_logs: Vec<HashMap<String, Value>>,
+    event_logs: Vec<HashMap<String, Value>>,
     repositories: Vec<HashMap<String, Value>>,
 }
 
@@ -103,6 +107,9 @@ struct ImportData {
     _exported_at: Option<String>,
     #[serde(default)]
     tasks: Vec<HashMap<String, Value>>,
+    #[serde(default)]
+    event_logs: Vec<HashMap<String, Value>>,
+    /// Legacy field for backward compatibility with old exports.
     #[serde(default)]
     task_logs: Vec<HashMap<String, Value>>,
     #[serde(default)]
@@ -134,7 +141,7 @@ struct ImportResponse {
 #[derive(Debug, Serialize)]
 struct ImportCounts {
     tasks: usize,
-    task_logs: usize,
+    event_logs: usize,
     repositories: usize,
 }
 
@@ -148,7 +155,7 @@ struct DeleteResponse {
 #[derive(Debug, Serialize)]
 struct DeleteCounts {
     tasks: i64,
-    task_logs: i64,
+    event_logs: i64,
     repositories: i64,
 }
 
@@ -178,12 +185,12 @@ async fn export_data(State(state): State<AppState>) -> Result<impl IntoResponse,
         .db
         .call(|conn| {
             let tasks = get_all_rows_from_table(conn, "tasks")?;
-            let task_logs = get_all_rows_from_table(conn, "task_logs")?;
+            let event_logs = get_all_rows_from_table(conn, "event_logs")?;
             let repositories = get_all_rows_from_table(conn, "repositories")?;
 
             info!(
                 tasks = tasks.len(),
-                task_logs = task_logs.len(),
+                event_logs = event_logs.len(),
                 repositories = repositories.len(),
                 "Export completed"
             );
@@ -192,7 +199,7 @@ async fn export_data(State(state): State<AppState>) -> Result<impl IntoResponse,
                 version: 1,
                 exported_at: chrono::Utc::now().to_rfc3339(),
                 tasks,
-                task_logs,
+                event_logs,
                 repositories,
             })
         })
@@ -204,7 +211,9 @@ async fn export_data(State(state): State<AppState>) -> Result<impl IntoResponse,
 /// POST /api/data/import
 ///
 /// Imports data from a JSON body. If `?merge=true`, data is merged with existing
-/// records. Otherwise, existing data is deleted first.
+/// records. Otherwise, existing data is deleted first, which is refused (409),
+/// changing nothing, while a spec's chain holds its checkout (see
+/// `spec_service::delete_all_specs`).
 async fn import_data(
     State(state): State<AppState>,
     Query(query): Query<ImportQuery>,
@@ -215,16 +224,24 @@ async fn import_data(
     let merge = query.merge.as_deref() == Some("true");
 
     let tasks_data = body.tasks;
-    let task_logs_data = body.task_logs;
+    // Accept both event_logs (new) and task_logs (legacy) for backward compatibility
+    let event_logs_data = if !body.event_logs.is_empty() {
+        body.event_logs
+    } else {
+        body.task_logs
+    };
     let repositories_data = body.repositories;
 
-    let imported = state
+    let (imported, deleted_specs) = state
         .db
         .with_transaction(move |conn| {
+            let mut deleted_specs = Vec::new();
             if !merge {
-                // Delete in correct order due to foreign key constraints
-                conn.execute("DELETE FROM task_logs", [])
+                // Delete in correct order due to foreign key constraints.
+                // Specs are not exported, so a full import drops them too.
+                conn.execute("DELETE FROM event_logs", [])
                     .map_err(AppError::Database)?;
+                deleted_specs = spec_service::delete_all_specs(conn)?;
                 conn.execute("DELETE FROM tasks", [])
                     .map_err(AppError::Database)?;
                 conn.execute("DELETE FROM repositories", [])
@@ -236,11 +253,11 @@ async fn import_data(
 
             let tasks_inserted =
                 insert_rows(conn, "tasks", &tasks_data, whitelist.get("tasks").unwrap())?;
-            let task_logs_inserted = insert_rows(
+            let event_logs_inserted = insert_rows(
                 conn,
-                "task_logs",
-                &task_logs_data,
-                whitelist.get("task_logs").unwrap(),
+                "event_logs",
+                &event_logs_data,
+                whitelist.get("event_logs").unwrap(),
             )?;
             let repos_inserted = insert_rows(
                 conn,
@@ -251,19 +268,23 @@ async fn import_data(
 
             info!(
                 tasks = tasks_inserted,
-                task_logs = task_logs_inserted,
+                event_logs = event_logs_inserted,
                 repositories = repos_inserted,
                 merged = merge,
                 "Import completed"
             );
 
-            Ok(ImportCounts {
+            let counts = ImportCounts {
                 tasks: tasks_inserted,
-                task_logs: task_logs_inserted,
+                event_logs: event_logs_inserted,
                 repositories: repos_inserted,
-            })
+            };
+            Ok((counts, deleted_specs))
         })
         .await?;
+
+    // Committed: remove the deleted specs' attachment files.
+    spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted_specs);
 
     Ok(Json(ImportResponse {
         success: true,
@@ -275,6 +296,8 @@ async fn import_data(
 /// DELETE /api/data
 ///
 /// Deletes all data from all tables. Requires body `{ "confirmation": "DELETE" }`.
+/// Refused (409), changing nothing, while a spec's chain holds its checkout
+/// (see `spec_service::delete_all_specs`).
 async fn delete_all_data(
     State(state): State<AppState>,
     Json(body): Json<DeleteConfirmation>,
@@ -287,23 +310,24 @@ async fn delete_all_data(
         ));
     }
 
-    let deleted = state
+    let (deleted, deleted_specs) = state
         .db
         .with_transaction(|conn| {
             // Count before deleting
             let count_tasks: i64 = conn
                 .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
                 .map_err(AppError::Database)?;
-            let count_task_logs: i64 = conn
-                .query_row("SELECT COUNT(*) FROM task_logs", [], |row| row.get(0))
+            let count_event_logs: i64 = conn
+                .query_row("SELECT COUNT(*) FROM event_logs", [], |row| row.get(0))
                 .map_err(AppError::Database)?;
             let count_repos: i64 = conn
                 .query_row("SELECT COUNT(*) FROM repositories", [], |row| row.get(0))
                 .map_err(AppError::Database)?;
 
             // Delete in correct order for foreign keys
-            conn.execute("DELETE FROM task_logs", [])
+            conn.execute("DELETE FROM event_logs", [])
                 .map_err(AppError::Database)?;
+            let deleted_specs = spec_service::delete_all_specs(conn)?;
             conn.execute("DELETE FROM tasks", [])
                 .map_err(AppError::Database)?;
             conn.execute("DELETE FROM repositories", [])
@@ -311,18 +335,23 @@ async fn delete_all_data(
 
             info!(
                 tasks = count_tasks,
-                task_logs = count_task_logs,
+                event_logs = count_event_logs,
                 repositories = count_repos,
+                specs = deleted_specs.len(),
                 "All data deleted"
             );
 
-            Ok(DeleteCounts {
+            let counts = DeleteCounts {
                 tasks: count_tasks,
-                task_logs: count_task_logs,
+                event_logs: count_event_logs,
                 repositories: count_repos,
-            })
+            };
+            Ok((counts, deleted_specs))
         })
         .await?;
+
+    // Committed: remove the deleted specs' attachment files.
+    spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted_specs);
 
     Ok(Json(DeleteResponse {
         success: true,
@@ -433,6 +462,10 @@ fn insert_rows(
             .iter()
             .map(|col| {
                 let val = &row[*col];
+                if table == "tasks" && is_invalid_agent_config_value(col, val) {
+                    warn!(column = *col, table = table, "Dropping invalid agent config value on import");
+                    return Box::new(None::<String>) as Box<dyn rusqlite::types::ToSql>;
+                }
                 json_value_to_sql(val)
             })
             .collect();
@@ -457,6 +490,18 @@ fn insert_rows(
     }
 
     Ok(inserted)
+}
+
+/// Returns true if an imported `agent_model` / `agent_effort` value would fail
+/// validation (such values are stored as NULL = "Default" instead).
+fn is_invalid_agent_config_value(column: &str, value: &Value) -> bool {
+    match (column, value) {
+        ("agent_model" | "agent_effort", Value::Null) => false,
+        ("agent_model", Value::String(s)) => !agent_validation::is_valid_model_id(s),
+        ("agent_effort", Value::String(s)) => !agent_validation::is_valid_effort(s),
+        ("agent_model" | "agent_effort", _) => true,
+        _ => false,
+    }
 }
 
 /// Converts a serde_json::Value to a boxed ToSql for rusqlite.

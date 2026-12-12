@@ -34,6 +34,7 @@ use crate::error::AppError;
 use crate::models::repository::{
     CreateRepositoryInput, LearnedPattern, Repository, UpdateRepositoryInput,
 };
+use crate::services::{spec_attachment_service, spec_service};
 use crate::AppState;
 
 // ============================================================================
@@ -402,6 +403,11 @@ async fn update_repo(
 }
 
 /// DELETE /api/repos/:id - Delete a repository.
+///
+/// Its specs go with it, with their chain tasks and PR cards, as a spec delete
+/// removes them; refused (409), changing nothing, while one of its chains
+/// holds the checkout (see `spec_service::delete_specs_for_repository`). Only
+/// database rows change: no git command runs.
 async fn delete_repo(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -410,9 +416,14 @@ async fn delete_repo(
 
     let id_for_emit = id.clone();
 
-    state
+    // One transaction: a missing repository rolls back the spec deletion.
+    let deleted = state
         .db
-        .call(move |conn| {
+        .with_transaction(move |conn| {
+            // Specs are disposable and `specs.repository_id` references the
+            // repository, so they go with it.
+            let deleted = spec_service::delete_specs_for_repository(conn, &id)?;
+
             let changes = conn
                 .execute("DELETE FROM repositories WHERE id = ?1", [&id])
                 .map_err(AppError::Database)?;
@@ -421,14 +432,29 @@ async fn delete_repo(
                 return Err(AppError::NotFound("Repository not found".to_string()));
             }
 
-            info!(id = %id, "Repository deleted");
-            Ok(())
+            info!(
+                id = %id,
+                deleted_specs = deleted.spec_ids.len(),
+                deleted_chain_tasks = deleted.deleted_tasks.len(),
+                "Repository deleted"
+            );
+            Ok(deleted)
         })
         .await?;
 
+    // The transaction committed: the attachment rows went with their specs
+    // (ON DELETE CASCADE), now remove their files.
+    spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted.spec_ids);
+
+    for task_id in &deleted.deleted_tasks {
+        state.data_emitter.emit_change("task", "deleted", Some(task_id));
+    }
     state
         .data_emitter
         .emit_change("repo", "deleted", Some(&id_for_emit));
+    if !deleted.spec_ids.is_empty() {
+        state.data_emitter.emit_change("spec", "deleted", None);
+    }
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

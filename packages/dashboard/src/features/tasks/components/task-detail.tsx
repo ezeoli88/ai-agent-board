@@ -111,7 +111,7 @@ export function TaskDetail({ task }: TaskDetailProps) {
               <TaskDescription task={task} showRebuildSpec />
 
               {/* Agent / Model selector */}
-              <AgentModelSelector task={task} />
+              {task.kind === 'standard' && <AgentModelSelector task={task} />}
 
               {/* Show pattern suggestion when changes were requested */}
               {task.status === 'changes_requested' && task.repository_id && (

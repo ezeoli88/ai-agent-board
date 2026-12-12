@@ -18,6 +18,12 @@ function normalizePath(s: string): string {
   return s.replace(/\\/g, '/')
 }
 
+/**
+ * Grid compartido por las tarjetas de repos registrados y escaneados (deben verse identicos).
+ * 1 columna en mobile; 4 desde `lg` (1024px), donde el contenedor `max-w-4xl` ya ocupa su ancho completo.
+ */
+const REPO_GRID_CLASS = 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3'
+
 export default function ReposPage() {
   const router = useRouter()
 
@@ -146,7 +152,7 @@ export default function ReposPage() {
               <Check className="size-4" />
               <span>{registeredRepos.length} repositorio(s) registrado(s)</span>
             </div>
-            <div className="grid grid-cols-4 gap-3">
+            <div className={REPO_GRID_CLASS}>
               {registeredRepos.map((repo) => (
                 <button
                   key={repo.id}
@@ -160,10 +166,7 @@ export default function ReposPage() {
                   <FolderSearch className="size-5 text-primary mb-2" />
                   <p className="text-sm font-medium truncate">{repo.name}</p>
                   <div className="mt-2 flex items-center gap-1.5">
-                    <Badge variant="secondary" className="gap-1 text-xs">
-                      <GitBranch className="size-3" />
-                      {repo.default_branch}
-                    </Badge>
+                    <BranchBadge branch={repo.default_branch} />
                   </div>
                 </button>
               ))}
@@ -217,7 +220,7 @@ export default function ReposPage() {
             {/* All repos */}
             {allRepos.length > 0 && (
               <div>
-                <div className="grid grid-cols-4 gap-3">
+                <div className={REPO_GRID_CLASS}>
                   {allRepos.map((repo) => (
                     <RepoCard
                       key={repo.path}
@@ -261,6 +264,24 @@ export default function ReposPage() {
 }
 
 /**
+ * Badge de rama que nunca desborda su tarjeta.
+ *
+ * El `Badge` compartido usa `w-fit whitespace-nowrap shrink-0`, asi que con ramas largas
+ * (p.ej. `claude/agent-harness-design-K469W`) el texto se salia del borde de la tarjeta.
+ * Aqui lo acotamos al ancho del contenedor (`max-w-full min-w-0`) y truncamos solo el texto;
+ * el icono queda con `shrink-0` para que siempre se vea. El nombre completo sigue en el DOM
+ * (lectores de pantalla) y en `title` (tooltip al hacer hover).
+ */
+function BranchBadge({ branch }: { branch: string }) {
+  return (
+    <Badge variant="secondary" className="max-w-full min-w-0 gap-1 text-xs" title={branch}>
+      <GitBranch className="size-3 shrink-0" />
+      <span className="min-w-0 truncate">{branch}</span>
+    </Badge>
+  )
+}
+
+/**
  * Selectable repo card
  */
 interface RepoCardProps {
@@ -292,10 +313,7 @@ function RepoCard({ repo, isSelected, isRegistered, onToggle }: RepoCardProps) {
       <FolderSearch className={cn('size-5 mb-2', isRegistered ? 'text-primary' : 'text-muted-foreground')} />
       <p className="text-sm font-medium truncate pr-6">{repo.name}</p>
       <div className="mt-2 flex items-center gap-1.5 flex-wrap">
-        <Badge variant="secondary" className="gap-1 text-xs">
-          <GitBranch className="size-3" />
-          {repo.current_branch}
-        </Badge>
+        <BranchBadge branch={repo.current_branch} />
         {repo.language && (
           <Badge variant="outline" className="text-xs">
             {repo.language}

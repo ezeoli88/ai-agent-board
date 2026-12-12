@@ -36,7 +36,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::error::AppError;
-use crate::services::secrets_service;
+use crate::services::{agent_detection_service, secrets_service};
 use crate::AppState;
 
 // ============================================================================
@@ -210,6 +210,10 @@ async fn save_ai_secret(
         })
         .await?;
 
+    // Agent detection reports per-provider auth and models (MiniMax, OpenRouter)
+    // based on stored keys, so cached results are now stale.
+    agent_detection_service::clear_agent_cache().await;
+
     info!(provider = %provider, "AI secret saved successfully");
 
     Ok(Json(json!({
@@ -230,6 +234,8 @@ async fn delete_ai_secret(
         .db
         .call(|conn| secrets_service::delete_secret(conn, "ai_api_key", None))
         .await?;
+
+    agent_detection_service::clear_agent_cache().await;
 
     Ok(Json(json!({
         "success": true,

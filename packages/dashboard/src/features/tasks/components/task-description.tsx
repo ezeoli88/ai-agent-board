@@ -62,6 +62,7 @@ export function TaskDescription({ task, showRebuildSpec = false }: TaskDescripti
             onSave={handleSaveDescription}
             isSaving={updateTaskMutation.isPending}
             disabled={!isEditable}
+            readOnly={task.kind !== 'standard'}
             multiline
             minLength={1}
             placeholder="Click to add a description..."

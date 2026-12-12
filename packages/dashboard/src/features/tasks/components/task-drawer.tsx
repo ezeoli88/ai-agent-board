@@ -19,6 +19,7 @@ import { TaskActions } from './task-actions'
 import { AgentModelSelector } from './agent-model-selector'
 import { InlineEdit } from './inline-edit'
 import { TaskChat } from './task-chat'
+import { SpecTaskInfo } from './spec-task-info'
 import { isTerminalStatus, isActiveStatus } from '../types'
 import type { Task } from '../types'
 
@@ -117,16 +118,29 @@ export function TaskDrawer() {
               <TaskActions task={task} variant="compact" />
             </div>
 
-            {/* Agent / Model Selector */}
-            <div className="px-4 py-3 border-b flex-shrink-0">
-              <AgentModelSelector task={task} variant="compact" />
-            </div>
+            {/* Spec chain details (commit, files, branch, verification) */}
+            {task.kind !== 'standard' && (
+              <div className="px-4 py-3 border-b flex-shrink-0">
+                <SpecTaskInfo task={task} />
+              </div>
+            )}
+
+            {/* Agent / Model Selector: the server manages spec cards' agent config */}
+            {task.kind === 'standard' && (
+              <div className="px-4 py-3 border-b flex-shrink-0">
+                <AgentModelSelector task={task} variant="compact" />
+              </div>
+            )}
 
             {/* Chat content */}
             <div className="flex flex-col flex-1 min-h-0">
               {task.status === 'draft' ? (
                 <div className="flex items-center justify-center h-48 text-muted-foreground">
-                  <p className="text-sm">Click Start to begin chatting with the agent.</p>
+                  <p className="text-sm">
+                    {task.kind === 'standard'
+                      ? 'Click Start to begin chatting with the agent.'
+                      : 'Waiting for the chain to run this task.'}
+                  </p>
                 </div>
               ) : (
                 <TaskChat
@@ -173,6 +187,7 @@ function DrawerDescription({ task }: { task: Task }) {
       onSave={handleSaveDescription}
       isSaving={updateTaskMutation.isPending}
       disabled={!isEditable}
+      readOnly={task.kind !== 'standard'}
       multiline
       minLength={1}
       placeholder="Click para agregar descripcion..."

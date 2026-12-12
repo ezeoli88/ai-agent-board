@@ -1,13 +1,24 @@
 'use client'
 
-import { Link } from '@tanstack/react-router'
+import { Link, useLocation } from '@tanstack/react-router'
 import { Plus, Layers, Settings } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ThemeToggle } from './theme-toggle'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
+import { useSpecUIStore } from '@/features/specs/stores/spec-ui-store'
 
 export function Header() {
-  const { openCreateModal } = useTaskUIStore()
+  const { pathname } = useLocation()
+  const openCreateTask = useTaskUIStore((state) => state.openCreateModal)
+  const openCreateSpec = useSpecUIStore((state) => state.openCreateModal)
+
+  // In the Specs section the primary action creates a spec instead of a task.
+  const inSpecs = pathname === '/specs' || pathname.startsWith('/specs/')
+  const createLabel = inSpecs ? 'New Spec' : 'New Task'
+
+  // The specs workspace mounts the New Spec dialog on /specs and on
+  // /specs/$specId alike, so it opens in place.
+  const handleCreate = inSpecs ? openCreateSpec : openCreateTask
 
   return (
     <header className="sticky top-0 z-50 w-full border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
@@ -27,20 +38,20 @@ export function Header() {
 
         {/* Right side actions */}
         <div className="ml-auto flex items-center gap-2">
-          {/* Create task button */}
+          {/* Create button: New Task, or New Spec in the Specs section */}
           <Button
             size="sm"
             className="hidden sm:inline-flex items-center gap-2"
-            onClick={openCreateModal}
+            onClick={handleCreate}
           >
             <Plus className="h-4 w-4" />
-            <span>New Task</span>
+            <span>{createLabel}</span>
           </Button>
           <Button
             size="icon"
             className="h-9 w-9 sm:hidden"
-            onClick={openCreateModal}
-            aria-label="Create new task"
+            onClick={handleCreate}
+            aria-label={inSpecs ? 'Create new spec' : 'Create new task'}
           >
             <Plus className="h-5 w-5" />
           </Button>

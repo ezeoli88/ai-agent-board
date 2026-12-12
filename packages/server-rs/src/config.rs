@@ -7,6 +7,7 @@ pub struct Config {
     pub database_path: PathBuf,
     pub repos_base_dir: PathBuf,
     pub worktrees_dir: PathBuf,
+    pub spec_attachments_dir: PathBuf,
     pub log_level: String,
     pub auth_enabled: bool,
     pub is_binary_mode: bool,
@@ -162,6 +163,14 @@ impl Config {
         } else {
             PathBuf::from(env_or("DATABASE_PATH", default_db.to_str().unwrap_or("")))
         };
+        let spec_attachments_dir = match env::var("SPEC_ATTACHMENTS_DIR") {
+            Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+            _ => database_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default()
+                .join("spec-attachments"),
+        };
         let port_env: u16 = env_or("PORT", "51767").parse().unwrap_or(51767);
         let port = port_override.unwrap_or(port_env);
 
@@ -176,6 +185,7 @@ impl Config {
             database_path,
             repos_base_dir,
             worktrees_dir,
+            spec_attachments_dir,
             log_level,
             auth_enabled,
             is_binary_mode,

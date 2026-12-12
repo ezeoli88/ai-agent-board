@@ -1,11 +1,76 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { screen, waitFor } from '@/test/test-utils'
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
+import { screen, waitFor, within } from '@/test/test-utils'
 import { renderWithProviders, userEvent } from '@/test/test-utils'
 import { http, HttpResponse } from 'msw'
 import { server } from '@/test/msw-server'
+import { installRadixSelectPolyfills } from '@/test/radix-select-polyfills'
+import type { AgentEffort, DetectedAgent, Repository } from '@dash-agent/shared'
 import { useTaskUIStore } from '../../stores/task-ui-store'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
 import { CreateTaskDialog } from '../create-task-dialog'
+
+// ---------------------------------------------------------------------------
+// Agent fixtures
+// ---------------------------------------------------------------------------
+
+/** Original fixture: a model without effort support (selector must stay hidden). */
+const CLAUDE_BASIC: DetectedAgent = {
+  id: 'claude-code',
+  name: 'Claude Code',
+  installed: true,
+  version: '1.0.0',
+  authenticated: true,
+  models: [{ id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' }],
+}
+
+/** Claude with per-model effort levels (low -> high). */
+const CLAUDE_WITH_EFFORT: DetectedAgent = {
+  ...CLAUDE_BASIC,
+  models: [
+    {
+      id: 'claude-opus-4-5',
+      name: 'Claude Opus 4.5',
+      effort_levels: ['low', 'medium', 'high', 'xhigh', 'max'],
+      default_effort: 'high',
+    },
+    {
+      id: 'claude-sonnet-4-5',
+      name: 'Claude Sonnet 4.5',
+      effort_levels: ['low', 'medium', 'high'],
+      default_effort: 'medium',
+    },
+    { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' },
+  ],
+}
+
+const CODEX_WITH_EFFORT: DetectedAgent = {
+  id: 'codex',
+  name: 'Codex',
+  installed: true,
+  version: '1.0.0',
+  authenticated: true,
+  models: [
+    {
+      id: 'gpt-5.1-codex',
+      name: 'GPT-5.1 Codex',
+      effort_levels: ['low', 'medium', 'high', 'xhigh'],
+      default_effort: 'medium',
+    },
+  ],
+}
+
+const GEMINI_WITH_NOTICE: DetectedAgent = {
+  id: 'gemini',
+  name: 'Gemini',
+  installed: true,
+  version: '1.0.0',
+  authenticated: true,
+  models: [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' }],
+  notice: 'Gemini CLI no longer supports personal Google accounts.',
+}
+
+// Mutable agents list returned by the mocked hook (hoisted so vi.mock can see it)
+const detectedAgentsMock = vi.hoisted(() => ({ current: [] as DetectedAgent[] }))
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -22,16 +87,7 @@ vi.mock('sonner', () => ({
 // Mock detected agents hook to return controlled agent data
 vi.mock('@/features/setup/hooks/use-detected-agents', () => ({
   useDetectedAgents: () => ({
-    data: [
-      {
-        id: 'claude-code',
-        name: 'Claude Code',
-        installed: true,
-        models: [
-          { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' },
-        ],
-      },
-    ],
+    data: detectedAgentsMock.current,
     isLoading: false,
     isError: false,
   }),
@@ -64,17 +120,19 @@ function setupStores(overrides?: {
   isCreateModalOpen?: boolean
   selectedRepoId?: string | null
   selectedRepo?: { id: string; name: string; url: string; default_branch: string } | null
+  lastAgent?: { type: string | null; model: string | null; effort: AgentEffort | null }
 }) {
   useTaskUIStore.setState({
     isCreateModalOpen: overrides?.isCreateModalOpen ?? true,
-    lastAgentType: null,
-    lastAgentModel: null,
+    lastAgentType: overrides?.lastAgent?.type ?? null,
+    lastAgentModel: overrides?.lastAgent?.model ?? null,
+    lastAgentEffort: overrides?.lastAgent?.effort ?? null,
   })
 
   if (overrides?.selectedRepoId !== undefined) {
     useRepoStore.setState({
       selectedRepoId: overrides.selectedRepoId,
-      selectedRepo: overrides.selectedRepo ?? null,
+      selectedRepo: (overrides.selectedRepo ?? null) as Repository | null,
     })
   } else {
     useRepoStore.setState({
@@ -124,12 +182,64 @@ function mockCreateTaskEndpoint(response?: object, statusCode?: number) {
   )
 }
 
+/**
+ * Replaces the create endpoint with one that records the request body.
+ * Read `captured.body` after the submit has settled.
+ */
+function captureCreateTaskPayload() {
+  const captured: { body: Record<string, unknown> | null } = { body: null }
+  server.use(
+    http.post('*/api/tasks', async ({ request }) => {
+      captured.body = (await request.json()) as Record<string, unknown>
+      return HttpResponse.json({
+        id: 'new-task-captured',
+        title: 'Captured',
+        status: 'draft',
+        description: 'Captured',
+        user_input: 'Captured',
+        repository_id: 'repo-1',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        pr_url: null,
+        pr_number: null,
+        branch_name: null,
+        agent_type: 'claude-code',
+        agent_model: null,
+        agent_effort: null,
+        context_files: [],
+        target_branch: 'main',
+        repo_url: '',
+      })
+    })
+  )
+  return captured
+}
+
+type User = ReturnType<typeof userEvent.setup>
+
+/** Opens a Radix Select by its label and picks an option by accessible name. */
+async function chooseOption(user: User, label: string, option: string | RegExp) {
+  await user.click(screen.getByLabelText(label))
+  const listbox = await screen.findByRole('listbox')
+  await user.click(within(listbox).getByRole('option', { name: option }))
+}
+
+async function fillAndSubmit(user: User, text = 'Implement the effort selector') {
+  await user.type(screen.getByLabelText('What do you need?'), text)
+  await user.click(screen.getByRole('button', { name: /Create Task/i }))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 describe('CreateTaskDialog', () => {
+  beforeAll(() => {
+    installRadixSelectPolyfills()
+  })
+
   beforeEach(() => {
+    detectedAgentsMock.current = [CLAUDE_BASIC]
     setupStores()
     // Default MSW handler for task creation
     mockCreateTaskEndpoint()
@@ -313,5 +423,245 @@ describe('CreateTaskDialog', () => {
 
     // Verify description mirrors user_input
     expect(capturedPayload!.description).toBe('Add a date filter')
+  })
+
+  // -------------------------------------------------------------------------
+  // Reasoning effort
+  // -------------------------------------------------------------------------
+
+  describe('effort selection', () => {
+    it('hides the Effort select when the model exposes no effort levels', () => {
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.getByLabelText('Model')).toBeInTheDocument()
+      expect(screen.queryByLabelText('Effort')).not.toBeInTheDocument()
+    })
+
+    it('sends agent_effort null when the model has no effort levels', async () => {
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({ agent_type: 'claude-code', agent_effort: null })
+    })
+
+    it('shows "Default (<provider default>)" followed by the model levels', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      const effortTrigger = screen.getByLabelText('Effort')
+      expect(effortTrigger).toHaveTextContent('Default (High)')
+
+      await user.click(effortTrigger)
+      const listbox = await screen.findByRole('listbox')
+      const optionLabels = within(listbox)
+        .getAllByRole('option')
+        .map((option) => option.textContent?.trim())
+
+      expect(optionLabels).toEqual(['Default (High)', 'Low', 'Medium', 'High', 'Extra high', 'Max'])
+    })
+
+    it('sends the chosen agent_effort and remembers it', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Effort', 'Max')
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('Max')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({
+        agent_type: 'claude-code',
+        agent_model: 'claude-opus-4-5',
+        agent_effort: 'max',
+      })
+      await waitFor(() => {
+        const state = useTaskUIStore.getState()
+        expect(state.lastAgentModel).toBe('claude-opus-4-5')
+        expect(state.lastAgentEffort).toBe('max')
+      })
+    })
+
+    it('sends agent_effort null when "Default" is kept', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({ agent_model: 'claude-opus-4-5', agent_effort: null })
+    })
+
+    it('resets effort to Default when the new model does not support it', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Effort', 'Max')
+      // Sonnet only supports low/medium/high
+      await chooseOption(user, 'Model', 'Claude Sonnet 4.5')
+
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('Default (Medium)')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({ agent_model: 'claude-sonnet-4-5', agent_effort: null })
+    })
+
+    it('does not bring back the discarded effort when returning to the original model', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Effort', 'Max')
+      await chooseOption(user, 'Model', 'Claude Sonnet 4.5')
+      await chooseOption(user, 'Model', 'Claude Opus 4.5')
+
+      // The reset is real state, not just hidden: Opus supports 'max' but it was discarded
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('Default (High)')
+    })
+
+    it('keeps effort when the new model supports it', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Effort', 'High')
+      await chooseOption(user, 'Model', 'Claude Sonnet 4.5')
+
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('High')
+    })
+
+    it('carries the effort over when switching agents if the new model supports it', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT, CODEX_WITH_EFFORT]
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Effort', 'High')
+      await chooseOption(user, 'Agent', /codex/i)
+
+      expect(screen.getByLabelText('Model')).toHaveTextContent('GPT-5.1 Codex')
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('High')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({
+        agent_type: 'codex',
+        agent_model: 'gpt-5.1-codex',
+        agent_effort: 'high',
+      })
+    })
+
+    it('resets effort when switching agents if the new model does not support it', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT, CODEX_WITH_EFFORT]
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Effort', 'Max')
+      await chooseOption(user, 'Agent', /codex/i)
+
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('Default (Medium)')
+    })
+
+    it('hides the Effort select after switching to a model without levels', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Effort', 'Max')
+      await chooseOption(user, 'Model', 'Claude Haiku 4.5')
+
+      expect(screen.queryByLabelText('Effort')).not.toBeInTheDocument()
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({ agent_model: 'claude-haiku-4-5', agent_effort: null })
+    })
+
+    it('restores a remembered effort that the remembered model supports', () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      setupStores({ lastAgent: { type: 'claude-code', model: 'claude-sonnet-4-5', effort: 'high' } })
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.getByLabelText('Model')).toHaveTextContent('Claude Sonnet 4.5')
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('High')
+    })
+
+    it('self-heals a remembered effort that the model does not support', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      // 'max' is not offered by Sonnet
+      setupStores({ lastAgent: { type: 'claude-code', model: 'claude-sonnet-4-5', effort: 'max' } })
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('Default (Medium)')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({ agent_model: 'claude-sonnet-4-5', agent_effort: null })
+      await waitFor(() => expect(useTaskUIStore.getState().lastAgentEffort).toBeNull())
+    })
+
+    it('falls back to the default agent when the remembered agent is not installed', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT]
+      setupStores({ lastAgent: { type: 'codex', model: 'gpt-5-codex', effort: 'high' } })
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.getByLabelText('Agent')).toHaveTextContent('Claude Code')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      // Opus supports 'high', so the remembered effort carries over
+      expect(captured.body).toMatchObject({
+        agent_type: 'claude-code',
+        agent_model: 'claude-opus-4-5',
+        agent_effort: 'high',
+      })
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // Agent notice
+  // -------------------------------------------------------------------------
+
+  describe('agent notice', () => {
+    it('shows the notice only while an agent that has one is selected', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT, GEMINI_WITH_NOTICE]
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.queryByText(GEMINI_WITH_NOTICE.notice!)).not.toBeInTheDocument()
+
+      await chooseOption(user, 'Agent', /gemini/i)
+
+      expect(screen.getByText(GEMINI_WITH_NOTICE.notice!)).toBeInTheDocument()
+      expect(screen.getByLabelText('Agent')).toHaveAccessibleDescription(GEMINI_WITH_NOTICE.notice!)
+      // Gemini's model has no effort levels
+      expect(screen.queryByLabelText('Effort')).not.toBeInTheDocument()
+
+      await chooseOption(user, 'Agent', /claude code/i)
+
+      expect(screen.queryByText(GEMINI_WITH_NOTICE.notice!)).not.toBeInTheDocument()
+    })
   })
 })

@@ -50,6 +50,8 @@ import { useOpenEditor } from '../hooks/use-open-editor'
 import { useResolveConflicts } from '../hooks/use-resolve-conflicts'
 import { FeedbackForm } from './feedback-form'
 import { EditTaskDialog } from './edit-task-dialog'
+import { RetryChainDialog } from '@/features/specs/components/workspace/retry-chain-dialog'
+import { isChainTask } from '../utils/spec-chain'
 import type { Task, TaskStatus } from '../types'
 
 interface TaskActionsProps {
@@ -65,6 +67,7 @@ type ActionType =
   | 'delete'
   | 'extend'
   | 'retry'
+  | 'retry_chain'
   | 'view_pr'
   | 'request_changes'
   | 'mark_merged'
@@ -85,7 +88,90 @@ type ActionConfig = {
   href?: string
 }
 
+const CANCEL_ACTION: ActionConfig = {
+  type: 'cancel',
+  label: 'Cancel',
+  icon: <XCircle className="h-4 w-4" />,
+  variant: 'destructive',
+  isDestructive: true,
+}
+
+const VIEW_PR_ACTIONS = (task: Task): ActionConfig[] =>
+  task.pr_url
+    ? [
+        {
+          type: 'view_pr',
+          label: 'View PR',
+          icon: <ExternalLink className="h-4 w-4" />,
+          variant: 'outline',
+          isExternal: true,
+          href: task.pr_url,
+        },
+      ]
+    : []
+
+/**
+ * Actions of the cards a spec chain owns. The server refuses edit, start, execute and
+ * delete on them (409), so they are never offered; retrying goes through the chain.
+ */
+function getChainActions(task: Task): ActionConfig[] {
+  if (task.kind === 'spec_task') {
+    switch (task.status) {
+      case 'coding':
+        return [CANCEL_ACTION]
+      case 'failed':
+      case 'canceled':
+        return [
+          {
+            type: 'retry_chain',
+            label: 'Retry',
+            icon: <RefreshCw className="h-4 w-4" />,
+            variant: 'default',
+          },
+        ]
+      default:
+        return []
+    }
+  }
+
+  switch (task.status) {
+    case 'coding':
+      return [CANCEL_ACTION]
+    case 'awaiting_review':
+      return [
+        {
+          type: 'approve',
+          label: 'Create PR',
+          icon: <GitMerge className="h-4 w-4" />,
+          variant: 'default',
+        },
+      ]
+    case 'pr_created':
+      return [
+        ...VIEW_PR_ACTIONS(task),
+        {
+          type: 'mark_merged',
+          label: 'Mark as Merged',
+          icon: <GitMerge className="h-4 w-4" />,
+          variant: 'default',
+        },
+        {
+          type: 'mark_closed',
+          label: 'Mark as Closed',
+          icon: <Ban className="h-4 w-4" />,
+          variant: 'destructive',
+          isDestructive: true,
+        },
+      ]
+    case 'done':
+      return VIEW_PR_ACTIONS(task)
+    default:
+      return []
+  }
+}
+
 function getActionsForStatus(task: Task): ActionConfig[] {
+  if (isChainTask(task)) return getChainActions(task)
   const status = task.status
 
   const actionsByStatus: Record<TaskStatus, ActionConfig[]> = {
@@ -423,6 +509,8 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
   const openEditorMutation = useOpenEditor(task.id)
   const resolveConflictsMutation = useResolveConflicts(task.id)
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false)
+  const [isRetryChainOpen, setIsRetryChainOpen] = useState(false)
+  const isChain = isChainTask(task)
 
   // Helper to check if any action is pending
   const isAnyActionPending =
@@ -466,6 +554,8 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
           handler: () => { requestPermission(); startTaskMutation.mutate(task.id) },
           isPending: startTaskMutation.isPending,
         }
+      case 'retry_chain':
+        return { handler: () => setIsRetryChainOpen(true), isPending: false }
       case 'open_editor':
         return {
           handler: () => openEditorMutation.mutate(),
@@ -490,7 +580,9 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
     const content = (
       <div className="flex items-center gap-2 text-muted-foreground">
         <Loader2 className="h-4 w-4 animate-spin" />
-        <span className="text-sm">Dev Agent is starting...</span>
+        <span className="text-sm">
+          {task.kind === 'spec_pr' ? 'Creating the pull request...' : 'Dev Agent is starting...'}
+        </span>
       </div>
     )
     if (isCompact) return content
@@ -629,7 +721,7 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
                 <AlertDialogAction
                   onClick={handler}
                   disabled={isPending}
-                  className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                  variant="destructive"
                 >
                   {isPending ? (
                     <>
@@ -662,6 +754,20 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
       )
     })
 
+  // Edit applies to standard tasks only; chain cards retry through their spec.
+  const chainDialogs = isChain ? (
+    task.spec_id && (
+      <RetryChainDialog
+        specId={task.spec_id}
+        order={task.spec_order}
+        open={isRetryChainOpen}
+        onOpenChange={setIsRetryChainOpen}
+      />
+    )
+  ) : (
+    <EditTaskDialog task={task} open={isEditDialogOpen} onOpenChange={setIsEditDialogOpen} />
+  )
+
   // Compact variant: flat flex layout, no Card wrapper
   const showDiffButton = task.status !== 'canceled' && task.status !== 'failed' && task.status !== 'draft' && task.status !== 'backlog'
 
@@ -679,11 +785,7 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
           )}
           {renderActionButtons()}
         </div>
-        <EditTaskDialog
-          task={task}
-          open={isEditDialogOpen}
-          onOpenChange={setIsEditDialogOpen}
-        />
+        {chainDialogs}
       </>
     )
   }
@@ -701,12 +803,7 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
         {task.status === 'in_progress' && <FeedbackForm task={task} />}
       </CardContent>
 
-      {/* Edit Task Dialog */}
-      <EditTaskDialog
-        task={task}
-        open={isEditDialogOpen}
-        onOpenChange={setIsEditDialogOpen}
-      />
+      {chainDialogs}
     </Card>
   )
 }
