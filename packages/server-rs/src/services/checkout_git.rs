@@ -28,6 +28,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[cfg(windows)]
 use crate::agent::cli_runner::kill_process_tree;
@@ -62,9 +63,12 @@ const GUARD_REF: &str = "AGENT_BOARD_COMMIT_REF";
 /// The commit [`COMMIT_GUARD`] requires `HEAD` to be at.
 const GUARD_PARENT: &str = "AGENT_BOARD_COMMIT_PARENT";
 
-/// How long a push may take: long enough to answer a credential manager's
-/// window, but a prompt nobody sees must not hold the PR card forever.
-const PUSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How long a push may take: enough for a `pre-push` hook that runs the whole
+/// test suite, but a prompt nobody sees must not hold the PR card forever.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long after git exits its output is still read: a process one of its
+/// hooks left running can hold it open for as long as it lives.
+const OUTPUT_GRACE: Duration = Duration::from_secs(3);
 
 /// Same per-file content limit as `agent_service::get_changed_file_list`.
 const MAX_CONTENT_SIZE: usize = 500_000;
@@ -647,9 +651,10 @@ pub(crate) async fn origin_url(repo: &Path) -> Result<Option<String>, AppError> 
 
 /// Pushes `refs/heads/<name>` to the same ref on `origin` (never forced).
 /// Git never prompts for credentials on the terminal (`GIT_TERMINAL_PROMPT=0`);
-/// what may still wait for an answer (a credential manager, SSH) has
-/// [`PUSH_TIMEOUT`] to get it, then the push is stopped and fails. Pushing
-/// again is safe: it is the same ref.
+/// what may still wait for an answer (a credential manager, SSH) and the
+/// `pre-push` hook have [`PUSH_TIMEOUT`], then the push is stopped and fails.
+/// Pushing again is safe: it is the same ref. The push is over when git exits,
+/// whatever its hooks left running.
 pub(crate) async fn push_branch(repo: &Path, name: &str) -> Result<(), AppError> {
     push_branch_within(repo, name, PUSH_TIMEOUT).await
 }
@@ -657,36 +662,63 @@ pub(crate) async fn push_branch(repo: &Path, name: &str) -> Result<(), AppError>
 /// [`push_branch`] with its time limit, for tests.
 async fn push_branch_within(repo: &Path, name: &str, limit: Duration) -> Result<(), AppError> {
     let refspec = format!("refs/heads/{name}:refs/heads/{name}");
-    let child = tokio::process::Command::from(git_command(repo, &["push", "origin", &refspec]))
+    let mut child = tokio::process::Command::from(git_command(repo, &["push", "origin", &refspec]))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| run_error("push", e))?;
-    #[cfg(windows)]
-    let pid = child.id();
+    let (stdout_pipe, stderr_pipe) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
 
-    // Pinned here, so the child outlives the timeout: it is dropped (and
-    // killed, if it still runs) only when this function returns.
-    let mut pushing = std::pin::pin!(child.wait_with_output());
-    let Ok(finished) = tokio::time::timeout(limit, &mut pushing).await else {
+    let exited = {
+        let mut reading = std::pin::pin!(async {
+            tokio::join!(read_into(stdout_pipe, &mut stdout), read_into(stderr_pipe, &mut stderr));
+        });
+        let mut all_read = false;
+        // Read while git runs, or a full pipe would stop it.
+        let exited = tokio::time::timeout(limit, async {
+            loop {
+                tokio::select! {
+                    status = child.wait() => return status,
+                    _ = &mut reading, if !all_read => all_read = true,
+                }
+            }
+        })
+        .await;
+        if exited.is_ok() && !all_read {
+            let _ = tokio::time::timeout(OUTPUT_GRACE, reading).await;
+        }
+        exited
+    };
+    let Ok(status) = exited else {
         // Windows: git's children (its helpers, hooks, SSH) outlive it unless
-        // the whole tree is killed, which needs git still running.
+        // the whole tree is killed, which needs git still running. It is: it
+        // was not waited for (`id` is `None` after that), so its pid can't be
+        // another process's. Dropping `child` stops git itself everywhere.
         #[cfg(windows)]
-        if let Some(pid) = pid {
+        if let Some(pid) = child.id() {
             let _ = tokio::task::spawn_blocking(move || kill_process_tree(pid)).await;
         }
         return Err(AppError::Internal(anyhow::anyhow!(
-            "Push timed out after {} minutes. Check that git can reach origin without asking for credentials, then try again.",
+            "Push timed out after {} minutes. Check that git can reach origin without asking for credentials and that no pre-push hook is stuck, then try again.",
             PUSH_TIMEOUT.as_secs() / 60
         )));
     };
-    let output: GitOutput = finished.map_err(|e| run_error("push", e))?.into();
+    let status = status.map_err(|e| run_error("push", e))?;
+    let output: GitOutput = std::process::Output { status, stdout, stderr }.into();
     if output.ok() {
         Ok(())
     } else {
         Err(output.failure("Push failed"))
     }
+}
+
+/// Reads `pipe` into `read` until it closes. Given up half way, `read` has
+/// what came until then.
+async fn read_into(pipe: Option<impl AsyncRead + Unpin>, read: &mut Vec<u8>) {
+    let Some(mut pipe) = pipe else { return };
+    while matches!(pipe.read_buf(read).await, Ok(n) if n > 0) {}
 }
 
 /// Checks that the checkout is on `branch`, at `expected_head` when given, and
@@ -1805,7 +1837,7 @@ mod tests {
         assert!(matches!(err, AppError::Internal(_)), "{err:?}");
         assert_eq!(
             err.to_string(),
-            "Internal error: Push timed out after 5 minutes. Check that git can reach origin without asking for credentials, then try again."
+            "Internal error: Push timed out after 30 minutes. Check that git can reach origin without asking for credentials and that no pre-push hook is stuck, then try again."
         );
         assert_eq!(repo.git(&["ls-remote", "origin"]), "", "nothing was pushed");
         // On Windows git's children are stopped with it.
@@ -1816,6 +1848,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(2500)).await;
             assert_eq!(ticks(), at_timeout, "the push's hook still runs");
         }
+    }
+
+    /// What a hook leaves running keeps git's output open after git exits.
+    #[tokio::test]
+    async fn a_push_is_over_when_git_exits_whatever_its_hook_left_running() {
+        let remote = TestRepo::new_bare();
+        let (repo, _) = repo_on_spec_branch();
+        repo.git(&["remote", "add", "origin", remote.path().to_str().unwrap()]);
+        // It ends when the test says so, or after about 40 seconds.
+        const LEFT_RUNNING: &str =
+            "(i=0; while [ $i -lt 40 ] && [ ! -e .git/stop ]; do sleep 1; i=$((i+1)); done; echo over >> .git/over) &\n";
+        let push = || push_branch_within(repo.path(), SPEC, Duration::from_secs(12));
+
+        repo.hook("pre-push", &format!("{LEFT_RUNNING}echo 'No pushes today.' >&2\nexit 1\n"));
+        let refused = push().await;
+        repo.hook("pre-push", LEFT_RUNNING);
+        let started = std::time::Instant::now();
+        let pushed = push().await;
+        let took = started.elapsed();
+        // Both end before the repo is removed under them.
+        repo.write(".git/stop", "");
+        let over = || std::fs::read_to_string(repo.path().join(".git/over")).unwrap_or_default();
+        while over().lines().count() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Git's own failure, with what was read of its output.
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("Push failed: No pushes today."), "{refused}");
+        pushed.unwrap();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert!(repo.git(&["ls-remote", "origin"]).ends_with(&format!("refs/heads/{SPEC}")));
     }
 
     // --- ensure_clean_on_branch / ensure_on_branch -------------------------

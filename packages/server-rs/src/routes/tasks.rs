@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::agent::cli_prompts;
 use crate::agent::types::AgentType;
@@ -1266,12 +1266,15 @@ async fn answered_within<T>(
 /// (`CHAIN_RUNNING`, no checkout, `WRONG_BRANCH` / `HEAD_MOVED` /
 /// `DIRTY_TREE`) or the card can't be claimed (409). Then the card is
 /// `approved` and, in order: `origin` must be a GitHub or GitLab repository
-/// whose token is set; the branch is pushed; the PR is opened. Neither the
-/// push (`checkout_git::push_branch`) nor the provider
-/// ([`PR_PROVIDER_TIMEOUT`]) can hold the card forever. Success: the card is
-/// `pr_created` with the PR's url and number. Any failure: the card returns to
-/// `awaiting_review` with the error (nothing was pushed when the provider or
-/// token is wrong).
+/// whose token is set; the branch is pushed; the PR is opened
+/// ([`push_and_open_spec_pr`]). Neither the push (`checkout_git::push_branch`)
+/// nor the provider ([`PR_PROVIDER_TIMEOUT`]) can hold the card forever.
+/// Success: the card is `pr_created` with the PR's url and number. Any
+/// failure: the card returns to `awaiting_review` with the error (nothing was
+/// pushed when the provider or token is wrong).
+///
+/// Once claimed, the card settles even if this request is dropped, as when the
+/// page is reloaded ([`create_claimed_pr`]).
 pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<serde_json::Value>, AppError> {
     let id = card.id.clone();
     let spec_id = card
@@ -1286,46 +1289,93 @@ pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<
         )));
     }
     spec_chain::ensure_pr_checkout(state, &chain, None).await?;
-    let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
     let base = chain
         .spec
         .base_branch
         .clone()
         .ok_or_else(|| AppError::Conflict("The spec has no base branch.".to_string()))?;
 
-    let card_id = id.clone();
-    state
+    let opening = push_and_open_spec_pr(state.clone(), chain, card, base);
+    let pr_url = create_claimed_pr(state, &id, &spec_id, opening).await?;
+    Ok(Json(json!({ "status": "approved", "pr_url": pr_url })))
+}
+
+/// Pushes the spec branch and opens its PR into `base` for the PR `card`.
+/// Returns the PR's url and number.
+async fn push_and_open_spec_pr(
+    state: AppState,
+    chain: spec_chain::Chain,
+    card: Task,
+    base: String,
+) -> Result<(String, i64), AppError> {
+    let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
+    let origin = checkout_git::origin_url(repo)
+        .await?
+        .ok_or_else(|| AppError::Validation(NO_ORIGIN.to_string()))?;
+    let repo_url = crate::services::gitlab_service::strip_credentials_from_url(&origin);
+    let target = pr_target(&state, &repo_url).await?;
+    let spec_id = chain.spec.id.clone();
+    let tasks = state
         .db
-        .call(move |conn| spec_chain_service::begin_pr_creation(conn, &card_id))
+        .call(move |conn| task_service::list_spec_tasks(conn, &spec_id))
         .await?;
-    state.sse_emitter.emit_status(&id, "approved").await;
-    state.data_emitter.emit_change("task", "updated", Some(&id));
+    state
+        .sse_emitter
+        .emit_log(&card.id, "info", &format!("Pushing {branch} to origin"), None)
+        .await;
+    checkout_git::push_branch(repo, branch).await?;
+    let body = spec_pr_body(&card, &tasks);
+    let opening = open_pr(&state, &card.id, &target, branch, &base, &card.title, &body);
+    answered_within(PR_PROVIDER_TIMEOUT, opening).await
+}
 
-    let opened: Result<(String, i64), AppError> = async {
-        let origin = checkout_git::origin_url(repo)
-            .await?
-            .ok_or_else(|| AppError::Validation(NO_ORIGIN.to_string()))?;
-        let repo_url = crate::services::gitlab_service::strip_credentials_from_url(&origin);
-        let target = pr_target(state, &repo_url).await?;
-        let sid = spec_id.clone();
-        let tasks = state
-            .db
-            .call(move |conn| task_service::list_spec_tasks(conn, &sid))
-            .await?;
+/// Claims the PR card (`approved`, 409 when it can't be), runs `opening`, and
+/// settles the card with its result: `pr_created`, or `awaiting_review` with
+/// the error. Returns the PR's url.
+///
+/// All of it runs in a task of its own. The server drops a request whose
+/// client disconnects: run by the request, `opening` would stop half way and
+/// nothing would settle the card until a restart.
+pub(crate) async fn create_claimed_pr(
+    state: &AppState,
+    card_id: &str,
+    spec_id: &str,
+    opening: impl std::future::Future<Output = Result<(String, i64), AppError>> + Send + 'static,
+) -> Result<String, AppError> {
+    let (state, id, spec_id) = (state.clone(), card_id.to_string(), spec_id.to_string());
+    let creating = tokio::spawn(async move {
+        let claimed = id.clone();
         state
-            .sse_emitter
-            .emit_log(&id, "info", &format!("Pushing {branch} to origin"), None)
-            .await;
-        checkout_git::push_branch(repo, branch).await?;
-        let body = spec_pr_body(&card, &tasks);
-        let opening = open_pr(state, &id, &target, branch, &base, &card.title, &body);
-        answered_within(PR_PROVIDER_TIMEOUT, opening).await
-    }
-    .await;
+            .db
+            .call(move |conn| spec_chain_service::begin_pr_creation(conn, &claimed))
+            .await?;
+        state.sse_emitter.emit_status(&id, "approved").await;
+        state.data_emitter.emit_change("task", "updated", Some(&id));
 
+        // Another task, so that a panic in it is one more error here.
+        let opened = tokio::spawn(opening).await.unwrap_or_else(|e| {
+            error!(task_id = %id, error = %e, "Creating the spec PR stopped");
+            Err(AppError::Internal(anyhow::anyhow!(
+                "It stopped unexpectedly. Check whether the PR was created before trying again."
+            )))
+        });
+        settle_pr_creation(&state, &id, &spec_id, opened).await
+    });
+    creating
+        .await
+        .unwrap_or_else(|e| Err(AppError::Internal(anyhow::anyhow!("Creating the PR stopped: {e}"))))
+}
+
+/// Records on the claimed card how its PR creation ended, and announces it.
+async fn settle_pr_creation(
+    state: &AppState,
+    id: &str,
+    spec_id: &str,
+    opened: Result<(String, i64), AppError>,
+) -> Result<String, AppError> {
     match opened {
         Ok((pr_url, pr_number)) => {
-            let (task_id, url) = (id.clone(), pr_url.clone());
+            let (task_id, url) = (id.to_string(), pr_url.clone());
             state
                 .db
                 .call(move |conn| {
@@ -1344,22 +1394,22 @@ pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<
                 .await?;
             state
                 .sse_emitter
-                .emit_log(&id, "info", &format!("PR created: {pr_url}"), None)
+                .emit_log(id, "info", &format!("PR created: {pr_url}"), None)
                 .await;
             state
                 .sse_emitter
-                .emit_complete(&id, Some(&pr_url), Some(&format!("PR #{pr_number} created.")))
+                .emit_complete(id, Some(&pr_url), Some(&format!("PR #{pr_number} created.")))
                 .await;
-            state.sse_emitter.emit_status(&id, "pr_created").await;
-            state.data_emitter.emit_change("task", "updated", Some(&id));
-            state.data_emitter.emit_change("spec", "updated", Some(&spec_id));
-            Ok(Json(json!({ "status": "approved", "pr_url": pr_url })))
+            state.sse_emitter.emit_status(id, "pr_created").await;
+            state.data_emitter.emit_change("task", "updated", Some(id));
+            state.data_emitter.emit_change("spec", "updated", Some(spec_id));
+            Ok(pr_url)
         }
         Err(e) => {
             let err_msg = format!("Failed to create PR: {e}");
             warn!(task_id = %id, error = %err_msg, "Spec PR not created");
-            revert_to_awaiting_review(state, &id, &err_msg).await;
-            state.data_emitter.emit_change("task", "updated", Some(&id));
+            revert_to_awaiting_review(state, id, &err_msg).await;
+            state.data_emitter.emit_change("task", "updated", Some(id));
             Err(AppError::Internal(anyhow::anyhow!(err_msg)))
         }
     }

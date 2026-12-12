@@ -1403,6 +1403,7 @@ mod router_tests {
     mod chain {
         use super::*;
         use crate::models::task::{Task, TaskKind, TaskStatus};
+        use crate::routes::tasks::create_claimed_pr;
         use crate::services::agent_service::CapturedStart;
         use crate::services::checkout_git::{self, test_support::TestRepo};
         use crate::services::spec_chain_service::{self, SendPlan};
@@ -3534,6 +3535,93 @@ mod router_tests {
             let spec = load_spec(&state, &id).await;
             assert_eq!((spec.stage, spec.status), (SpecStage::Sent, SpecStatus::Ready));
             assert_eq!((current_branch(&repo), head(&repo)), (branch, tip));
+        }
+
+        /// A page reload during Create PR: the server drops the request.
+        #[tokio::test]
+        async fn create_pr_settles_the_card_after_its_request_is_dropped() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (_, _, card, _) = reviewing_card(&state, &repo).await;
+            let origin = TestRepo::new_bare();
+            repo.git(&["remote", "add", "origin", origin.path().to_str().unwrap()]);
+
+            // Dropped as soon as the card is claimed.
+            tokio::select! {
+                biased;
+                _ = async {
+                    while !statuses(&state, &card.id).await.contains(&"approved".to_string()) {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+                _ = post_task(&state, &card.id, "approve", None) => {}
+            }
+
+            wait_until("the card to settle", || async {
+                load_task(&state, &card.id).await.status == TaskStatus::AwaitingReview
+            })
+            .await;
+            let error = load_task(&state, &card.id).await.error.unwrap_or_default();
+            assert!(error.contains("Cannot parse GitHub owner/repo from URL"), "{error}");
+        }
+
+        /// The same with the push held, through [`create_claimed_pr`]: the
+        /// route would need a GitHub or GitLab origin to get that far.
+        #[tokio::test]
+        async fn a_dropped_create_pr_still_pushes_and_settles_the_card() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, tip) = reviewing_card(&state, &repo).await;
+            let origin = TestRepo::new_bare();
+            repo.git(&["remote", "add", "origin", origin.path().to_str().unwrap()]);
+            // Held until the test lets it go, or for about 30 seconds.
+            repo.hook(
+                "pre-push",
+                "touch .git/held\ni=0\nwhile [ ! -e .git/go ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\n",
+            );
+            let (path, branch) = (repo.path().to_path_buf(), current_branch(&repo));
+            let opening = async move {
+                checkout_git::push_branch(&path, &branch).await?;
+                Ok(("https://example.invalid/pr/7".to_string(), 7))
+            };
+
+            tokio::select! {
+                _ = create_claimed_pr(&state, &card.id, &id, opening) => panic!("the push was not held"),
+                _ = wait_until("the push to start", || async { repo.path().join(".git/held").exists() }) => {}
+            }
+            assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::Approved);
+            repo.write(".git/go", "");
+
+            wait_until("the card to settle", || async {
+                load_task(&state, &card.id).await.status != TaskStatus::Approved
+            })
+            .await;
+            let after = load_task(&state, &card.id).await;
+            assert_eq!((after.status, after.error), (TaskStatus::PrCreated, None));
+            assert_eq!(
+                (after.pr_url.as_deref(), after.pr_number),
+                (Some("https://example.invalid/pr/7"), Some(7))
+            );
+            assert!(repo.git(&["ls-remote", "origin"]).starts_with(&tip));
+        }
+
+        #[tokio::test]
+        async fn a_create_pr_that_panics_returns_the_card_to_review() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, _) = reviewing_card(&state, &repo).await;
+
+            let created = create_claimed_pr(&state, &card.id, &id, async { panic!("on purpose") }).await;
+
+            let after = load_task(&state, &card.id).await;
+            assert_eq!(after.status, TaskStatus::AwaitingReview);
+            let error = after.error.unwrap_or_default();
+            assert_eq!(
+                error,
+                "Failed to create PR: Internal error: It stopped unexpectedly. Check whether the PR was created before trying again."
+            );
+            assert_eq!(created.unwrap_err().to_string(), format!("Internal error: {error}"));
+            assert_eq!(statuses(&state, &card.id).await.last().map(String::as_str), Some("awaiting_review"));
         }
 
         #[tokio::test]
