@@ -119,7 +119,12 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
   const isTerminal = TERMINAL_STATUSES.includes(task.status)
   const isDraft = task.status === 'draft'
   const hasHistory = !isDraft
-  const canChat = !isDraft && !isTerminal
+  const isSpecTask = task.kind === 'spec_task'
+  const isSpecPr = task.kind === 'spec_pr'
+  // Spec tasks only take messages while the agent runs; the spec PR card also takes the
+  // changes request (feedback) while it awaits review. Other statuses are read-only.
+  const specCanChat = task.status === 'coding' || (isSpecPr && task.status === 'awaiting_review')
+  const canChat = isSpecTask || isSpecPr ? specCanChat : !isDraft && !isTerminal
 
   // Compute a reason to show when the chat input is disabled
   const disabledReason = isFailed
@@ -131,9 +136,11 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
         : undefined
 
   // Custom placeholder for plan_review status
-  const chatPlaceholder = task.status === 'plan_review'
-    ? 'Type to approve the plan and start implementation...'
-    : undefined
+  const chatPlaceholder = isSpecPr && task.status === 'awaiting_review'
+    ? 'Ask for changes on the whole branch…'
+    : task.status === 'plan_review'
+      ? 'Type to approve the plan and start implementation...'
+      : undefined
 
   // Invalidate task query when SSE reports a status change so the UI refreshes
   const handleStatusChange = useCallback(() => {

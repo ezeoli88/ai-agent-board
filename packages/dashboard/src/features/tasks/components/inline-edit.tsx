@@ -24,6 +24,8 @@ interface InlineEditProps {
   inputClassName?: string
   /** Whether editing is disabled (e.g., task is in a terminal state) */
   disabled?: boolean
+  /** Renders plain text with no edit affordance at all (not even a disabled button). */
+  readOnly?: boolean
 }
 
 export function InlineEdit({
@@ -36,6 +38,7 @@ export function InlineEdit({
   displayClassName,
   inputClassName,
   disabled = false,
+  readOnly = false,
 }: InlineEditProps) {
   const [isEditing, setIsEditing] = useState(false)
   const [editValue, setEditValue] = useState(value)
@@ -171,6 +174,15 @@ export function InlineEdit({
           )}
         </div>
       </div>
+    )
+  }
+
+  // Read-only: plain text
+  if (readOnly) {
+    return (
+      <span className={cn('block w-full whitespace-pre-wrap text-left', !value && 'text-muted-foreground italic', displayClassName)}>
+        {value || placeholder}
+      </span>
     )
   }
 

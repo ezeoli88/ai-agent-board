@@ -58,6 +58,7 @@ export function TaskHeader({ task }: TaskHeaderProps) {
               onSave={handleSaveTitle}
               isSaving={updateTaskMutation.isPending}
               disabled={!isTitleEditable}
+              readOnly={task.kind !== 'standard'}
               minLength={1}
               placeholder="Enter task title..."
               inputClassName="text-2xl lg:text-3xl font-bold tracking-tight h-auto py-1"

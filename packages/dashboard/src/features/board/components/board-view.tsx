@@ -21,6 +21,7 @@ import { BOARD_COLUMNS } from '../types'
 import { BoardHeader } from './board-header'
 import { BoardColumn, BoardColumnSkeleton } from './board-column'
 import { BoardCard } from './board-card'
+import { ChainBanner } from './chain-banner'
 import type { Task } from '@/features/tasks/types'
 
 /**
@@ -54,8 +55,9 @@ export function BoardView() {
 
   const handleDragEnd = useCallback((event: DragEndEvent) => {
     const droppedOverId = event.over?.id
-    // Only start the task when a draft card is dropped onto the "In Progress" column
-    if (droppedOverId === 'inProgress' && activeTask?.status === 'draft') {
+    // Only start the task when a standard draft card is dropped onto the "In Progress" column
+    // (spec chain cards are started by the server, never by a drag)
+    if (droppedOverId === 'inProgress' && activeTask?.status === 'draft' && activeTask.kind === 'standard') {
       startTask.mutate(activeTask.id)
     }
     setActiveTask(null)
@@ -90,6 +92,7 @@ export function BoardView() {
   return (
     <div className="flex flex-col flex-1 gap-6">
       <BoardHeader />
+      <ChainBanner repositoryId={selectedRepoId ?? undefined} />
 
       <DndContext
         sensors={sensors}
