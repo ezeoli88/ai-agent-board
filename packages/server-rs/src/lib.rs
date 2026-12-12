@@ -322,8 +322,9 @@ async fn find_available_port(start: u16, max_attempts: u16) -> anyhow::Result<u1
 /// No agent survives a restart: rows a crashed or killed server left
 /// `coding` or `generating` would show as running forever. Put them back to a
 /// status they can be retried from. Spec chains go first: their tasks and PR
-/// cards are settled and their specs released (`failed`, or `ready` with a PR
-/// card). Then every other spec run is reset; that reset leaves sent specs
+/// cards are settled (a PR card cut while creating its PR returns to review)
+/// and their specs released (`failed`, or `ready` with a PR card). Then every
+/// other spec run is reset; that reset leaves sent specs
 /// alone, so a chain is never processed twice. Neither step is fatal.
 async fn reset_interrupted_runs(db: &Database) {
     match db.call(services::spec_chain_service::reset_interrupted_chains).await {
@@ -2635,6 +2636,445 @@ mod router_tests {
             // changes stay.
             assert_eq!((current_branch(&repo), head(&repo)), (branch, sha1));
             assert_eq!(std::fs::read_to_string(repo.path().join("src/t2.rs")).unwrap(), "half done\n");
+        }
+
+        // ---------------------------------------- spec cards in the task routes
+
+        const CHAIN_OWNED: &str = "This task belongs to a spec chain. Use Retry on the spec.";
+
+        /// The `changes_data` the tests store on the PR card.
+        const CARD_CHANGES: &str =
+            r#"{"files":[{"path":"src/t1.rs","status":"added","additions":1,"deletions":0}],"diff":"+done"}"#;
+
+        /// A one-task chain whose PR card awaits review after passing checks:
+        /// T001 committed, the checkout clean on the spec branch at its commit,
+        /// no agent running. Returns the spec id, T001, the card and the tip.
+        async fn reviewing_card(state: &AppState, repo: &TestRepo) -> (String, Task, Task, String) {
+            let (id, tasks, _) = sent_chain(state, repo, 1).await;
+            routes::spec_chain::advance_chain(state, &id).await;
+            let tip = commit_task(state, repo, &tasks[0]).await;
+            run_finished(state, &tasks[0].id).await;
+            let card = chain_tasks(state, &id).await.pop().unwrap();
+            assert_eq!((card.kind, card.status.clone()), (TaskKind::SpecPr, TaskStatus::Coding));
+            // The verification run ends as its completion handler records it.
+            let card_id = card.id.clone();
+            state
+                .db
+                .call(move |conn| {
+                    let checks = crate::models::task::SpecPrVerification {
+                        result: "done".into(),
+                        tests: "pass".into(),
+                        notes: "All checks pass.".into(),
+                        dirty_files: vec![],
+                    };
+                    spec_chain_service::record_verification(conn, &card_id, &checks, CARD_CHANGES)
+                })
+                .await
+                .unwrap();
+            for run in [&tasks[0].id, &card.id] {
+                state.agent_service.untrack_for_test(run).await;
+            }
+            assert_eq!(load_spec(state, &id).await.status, SpecStatus::Ready);
+            (id, load_task(state, &tasks[0].id).await, load_task(state, &card.id).await, tip)
+        }
+
+        async fn post_task(state: &AppState, id: &str, action: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+            call(state, Method::POST, &format!("/api/tasks/{id}/{action}"), body).await
+        }
+
+        fn chat_messages(history: &[SSEEvent]) -> Vec<serde_json::Value> {
+            history
+                .iter()
+                .filter(|e| e.event_type == SSEEventType::ChatMessage)
+                .map(|e| e.data.clone())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn spec_cards_refuse_the_standard_task_actions() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, t1, card, _) = reviewing_card(&state, &repo).await;
+            let before = snapshot(&state, &repo, &id).await;
+
+            for (task, which) in [(&t1, "T001"), (&card, "the PR card")] {
+                let path = |action: &str| format!("/api/tasks/{}{action}", task.id);
+                let refused = [
+                    (Method::PATCH, path(""), Some(json!({ "title": "Renamed" })), "Spec tasks are managed by their spec."),
+                    (Method::POST, path("/execute"), None, CHAIN_OWNED),
+                    (Method::POST, path("/start"), None, CHAIN_OWNED),
+                    (Method::POST, path("/approve-plan"), None, CHAIN_OWNED),
+                    (Method::POST, path("/extend"), None, CHAIN_OWNED),
+                    (Method::POST, path("/resolve-conflicts"), None, CHAIN_OWNED),
+                    (Method::POST, path("/open-editor"), None, CHAIN_OWNED),
+                    (Method::DELETE, path(""), None, "Spec tasks are removed with their spec."),
+                ];
+                for (method, path, body, message) in refused {
+                    let (status, body) = call(&state, method.clone(), &path, body).await;
+                    assert_eq!(status, StatusCode::CONFLICT, "{which} {method} {path}: {body}");
+                    assert_eq!(body["message"], message, "{which} {method} {path}");
+                }
+            }
+
+            let feedback = Some(json!({ "feedback": "Rename it", "message": "Rename it" }));
+            for (task, action, message) in [
+                (&card, "request-changes", "Send the change request in the chat before creating the PR."),
+                (&t1, "request-changes", CHAIN_OWNED),
+                (&t1, "feedback", "Use Retry on the spec."),
+                (&t1, "approve", CHAIN_OWNED),
+                (&t1, "pr-merged", CHAIN_OWNED),
+                (&t1, "pr-closed", CHAIN_OWNED),
+            ] {
+                let (status, body) = post_task(&state, &task.id, action, feedback.clone()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{action}: {body}");
+                assert_eq!(body["message"], message, "{action}");
+            }
+            // No agent runs for either card: nothing to cancel.
+            for task in [&t1, &card] {
+                let (status, body) = post_task(&state, &task.id, "cancel", None).await;
+                assert_eq!(status, StatusCode::CONFLICT, "cancel: {body}");
+            }
+
+            // Nothing changed: no status, no agent, no git, both cards kept.
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            assert_eq!(load_task(&state, &t1.id).await.title, t1.title);
+            let after = load_task(&state, &card.id).await;
+            assert_eq!((after.title, after.error, after.run_note), (card.title.clone(), None, None));
+            assert!(chat_messages(&state.sse_emitter.get_history(&card.id).await).is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_orphaned_spec_task_is_deleted_without_git() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            state
+                .db
+                .call(|conn| {
+                    conn.execute(
+                        "INSERT INTO tasks (id, title, description, repo_url, repository_id, kind, spec_order, status) \
+                         VALUES ('orphan-1', 't', 'd', 'u', 'repo-1', 'spec_task', 1, 'failed')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            repo.write("README.md", "# the user's edit\n");
+            let base = head(&repo);
+
+            let (status, body) = call(&state, Method::DELETE, "/api/tasks/orphan-1", None).await;
+
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            let gone = state
+                .db
+                .call(|conn| {
+                    Ok(matches!(
+                        task_service::get_task_by_id(conn, "orphan-1"),
+                        Err(crate::error::AppError::NotFound(_))
+                    ))
+                })
+                .await
+                .unwrap();
+            assert!(gone);
+            assert_eq!((current_branch(&repo), head(&repo)), ("main".to_string(), base));
+            assert_eq!(std::fs::read_to_string(repo.path().join("README.md")).unwrap(), "# the user's edit\n");
+        }
+
+        #[tokio::test]
+        async fn the_changes_of_a_spec_card_are_only_what_it_stored() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (_, t1, card, _) = reviewing_card(&state, &repo).await;
+            // The user's own edits never show as the cards' work.
+            repo.write("mine.txt", "the user's work\n");
+            repo.write("src/t1.rs", "edited by hand\n");
+
+            let (status, body) = call(&state, Method::GET, &format!("/api/tasks/{}/changes", card.id), None).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, serde_json::from_str::<serde_json::Value>(CARD_CHANGES).unwrap());
+
+            // Nothing stored: no changes, never the working tree.
+            let t1_id = t1.id.clone();
+            state
+                .db
+                .call(move |conn| {
+                    conn.execute("UPDATE tasks SET changes_data = NULL WHERE id = ?1", [&t1_id])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (status, body) = call(&state, Method::GET, &format!("/api/tasks/{}/changes", t1.id), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, json!({ "files": [], "diff": "" }));
+        }
+
+        #[tokio::test]
+        async fn a_change_request_on_a_dirty_checkout_is_refused() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, _) = reviewing_card(&state, &repo).await;
+            repo.write("mine.txt", "the user's work\n");
+            let before = snapshot(&state, &repo, &id).await;
+
+            let (status, body) =
+                post_task(&state, &card.id, "feedback", Some(json!({ "message": "Rename it" }))).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "DIRTY_TREE");
+            assert_eq!(body["details"][0]["message"], "mine.txt");
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            assert_eq!(before.status, SpecStatus::Ready);
+            assert_eq!(load_task(&state, &card.id).await.error, None);
+            assert!(chat_messages(&state.sse_emitter.get_history(&card.id).await).is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_change_request_runs_the_changes_agent_on_the_spec_branch() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, tip) = reviewing_card(&state, &repo).await;
+            let branch = current_branch(&repo);
+            let starts = captured(&state).len();
+            let mut changes = state.data_emitter.subscribe();
+
+            let (status, body) =
+                post_task(&state, &card.id, "feedback", Some(json!({ "message": "Rename the greeting" }))).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let running = load_task(&state, &card.id).await;
+            assert_eq!(running.status, TaskStatus::Coding);
+            assert_eq!(running.run_note.as_deref(), Some("Rename the greeting"));
+            assert_eq!(running.error, None);
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Generating);
+
+            let all = captured(&state);
+            assert_eq!(all.len(), starts + 1);
+            let start = all.last().unwrap();
+            assert_eq!(start.entity_id, card.id);
+            assert_eq!(start.cwd, repo.path());
+            assert_eq!(start.plan_only, Some(false));
+            for needle in ["You are the review-changes agent", "Rename the greeting", "Task 1", &tip[..7], "npm test"] {
+                assert!(start.prompt.contains(needle), "missing {needle}");
+            }
+
+            assert_eq!(statuses(&state, &card.id).await.last().map(String::as_str), Some("coding"));
+            let chat = chat_messages(&state.sse_emitter.get_history(&card.id).await);
+            assert_eq!(chat.len(), 1, "{chat:?}");
+            assert_eq!((chat[0]["role"].as_str(), chat[0]["content"].as_str()), (Some("user"), Some("Rename the greeting")));
+            let seen = drain(&mut changes);
+            assert!(seen.contains(&("task".into(), "updated".into(), card.id.clone())), "{seen:?}");
+            assert!(seen.contains(&("spec".into(), "updated".into(), id.clone())), "{seen:?}");
+            // The checkout is not touched.
+            assert_eq!((current_branch(&repo), head(&repo)), (branch, tip));
+        }
+
+        #[tokio::test]
+        async fn a_change_request_starts_from_the_cards_last_commit() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (_, _, card, _) = reviewing_card(&state, &repo).await;
+            // A first change request was committed by its run.
+            let card_id = card.id.clone();
+            state
+                .db
+                .call(move |conn| spec_chain_service::begin_pr_changes(conn, &card_id, "First"))
+                .await
+                .unwrap();
+            repo.write("src/t1.rs", "first\n");
+            let first = repo.commit("Review changes: First");
+            let (card_id, sha) = (card.id.clone(), first.clone());
+            state
+                .db
+                .call(move |conn| spec_chain_service::record_pr_changes(conn, &card_id, Ok((sha, CARD_CHANGES.into()))))
+                .await
+                .unwrap();
+
+            // From the card's own commit: accepted.
+            let (status, body) = post_task(&state, &card.id, "feedback", Some(json!({ "message": "Second" }))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::Coding);
+
+            // That run ends without a commit; then a commit by hand moves the
+            // branch past the card's commit: refused.
+            let card_id = card.id.clone();
+            state
+                .db
+                .call(move |conn| spec_chain_service::record_pr_changes(conn, &card_id, Err("Stopped.".into())))
+                .await
+                .unwrap();
+            state.agent_service.untrack_for_test(&card.id).await;
+            repo.write("hand.txt", "mine\n");
+            let by_hand = repo.commit("By hand");
+
+            let (status, body) = post_task(&state, &card.id, "feedback", Some(json!({ "message": "Third" }))).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "HEAD_MOVED");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains(&first[..7]) && message.contains(&by_hand[..7]), "{message}");
+            assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::AwaitingReview);
+        }
+
+        #[tokio::test]
+        async fn create_pr_needs_a_clean_checkout_on_the_spec_branch() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, _) = reviewing_card(&state, &repo).await;
+            let origin = TestRepo::new_bare();
+            repo.git(&["remote", "add", "origin", origin.path().to_str().unwrap()]);
+
+            repo.write("mine.txt", "the user's work\n");
+            let (status, body) = post_task(&state, &card.id, "approve", None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "DIRTY_TREE");
+
+            std::fs::remove_file(repo.path().join("mine.txt")).unwrap();
+            repo.git(&["switch", "-q", "main"]);
+            let before = snapshot(&state, &repo, &id).await;
+            let (status, body) = post_task(&state, &card.id, "approve", None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "WRONG_BRANCH");
+
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            let after = load_task(&state, &card.id).await;
+            assert_eq!((after.status, after.error), (TaskStatus::AwaitingReview, None));
+            assert!(!statuses(&state, &card.id).await.contains(&"approved".to_string()));
+            assert_eq!(repo.git(&["ls-remote", "origin"]), "", "nothing was pushed");
+        }
+
+        #[tokio::test]
+        async fn create_pr_without_a_github_or_gitlab_origin_returns_the_card_to_review() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, tip) = reviewing_card(&state, &repo).await;
+            let branch = current_branch(&repo);
+
+            // No origin at all.
+            let (status, body) = post_task(&state, &card.id, "approve", None).await;
+
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            let after = load_task(&state, &card.id).await;
+            assert_eq!(after.status, TaskStatus::AwaitingReview);
+            let error = after.error.clone().unwrap_or_default();
+            assert!(error.starts_with("Failed to create PR: ") && error.contains("origin"), "{error}");
+            assert_eq!(errors(&state, &card.id).await.last(), Some(&error));
+            assert_eq!(statuses(&state, &card.id).await.last().map(String::as_str), Some("awaiting_review"));
+
+            // An origin that is neither GitHub nor GitLab: a bare repo by path.
+            let origin = TestRepo::new_bare();
+            repo.git(&["remote", "add", "origin", origin.path().to_str().unwrap()]);
+
+            let (status, body) = post_task(&state, &card.id, "approve", None).await;
+
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            let after = load_task(&state, &card.id).await;
+            assert_eq!(after.status, TaskStatus::AwaitingReview);
+            let error = after.error.unwrap_or_default();
+            assert!(error.contains("Cannot parse GitHub owner/repo from URL"), "{error}");
+            assert_eq!(repo.git(&["ls-remote", "origin"]), "", "nothing was pushed");
+            assert_eq!(after.pr_url, None);
+            let spec = load_spec(&state, &id).await;
+            assert_eq!((spec.stage, spec.status), (SpecStage::Sent, SpecStatus::Ready));
+            assert_eq!((current_branch(&repo), head(&repo)), (branch, tip));
+        }
+
+        #[tokio::test]
+        async fn marking_the_spec_pr_merged_or_closed_closes_the_spec() {
+            for (action, merged) in [("pr-merged", true), ("pr-closed", false)] {
+                let repo = TestRepo::new();
+                let state = chain_state(&repo).await;
+                let (id, _, card, _) = reviewing_card(&state, &repo).await;
+                let card_id = card.id.clone();
+                state
+                    .db
+                    .call(move |conn| {
+                        conn.execute(
+                            "UPDATE tasks SET status = 'pr_created', pr_url = 'https://example.invalid/pr/7' WHERE id = ?1",
+                            [&card_id],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                let mut changes = state.data_emitter.subscribe();
+
+                let (status, body) = post_task(&state, &card.id, action, None).await;
+
+                assert_eq!(status, StatusCode::OK, "{action}: {body}");
+                let (task_status, spec_status) = if merged {
+                    (TaskStatus::Done, SpecStatus::Ready)
+                } else {
+                    (TaskStatus::Canceled, SpecStatus::Cancelled)
+                };
+                assert_eq!(load_task(&state, &card.id).await.status, task_status, "{action}");
+                let spec = load_spec(&state, &id).await;
+                assert_eq!((spec.stage, spec.status), (SpecStage::Closed, spec_status), "{action}");
+                let seen = drain(&mut changes);
+                assert!(seen.contains(&("task".into(), "updated".into(), card.id.clone())), "{seen:?}");
+                assert!(seen.contains(&("spec".into(), "updated".into(), id.clone())), "{seen:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_spec_pr_is_not_marked_merged_before_its_pr_exists() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, _) = reviewing_card(&state, &repo).await;
+
+            let (status, body) = post_task(&state, &card.id, "pr-merged", None).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::AwaitingReview);
+            let spec = load_spec(&state, &id).await;
+            assert_eq!((spec.stage, spec.status), (SpecStage::Sent, SpecStatus::Ready));
+        }
+
+        #[tokio::test]
+        async fn cancel_of_a_running_spec_task_only_stops_its_agent() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = sent_chain(&state, &repo, 2).await;
+            routes::spec_chain::advance_chain(&state, &id).await;
+            let t1 = tasks[0].id.clone();
+            assert!(state.agent_service.is_running(&t1).await);
+
+            let (status, body) = post_task(&state, &t1, "cancel", None).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(state.agent_service.cancel_requested_for_test(&t1).await);
+            // The run's completion records the outcome, not the route.
+            let task = load_task(&state, &t1).await;
+            assert_eq!((task.status, task.error), (TaskStatus::Coding, None));
+            assert!(!statuses(&state, &t1).await.contains(&"canceled".to_string()));
+            assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Generating);
+        }
+
+        #[tokio::test]
+        async fn the_mcp_tools_refuse_spec_tasks_like_the_routes() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, t1, card, _) = reviewing_card(&state, &repo).await;
+            let before = snapshot(&state, &repo, &id).await;
+
+            for (tool, task, expected) in [
+                ("execute_task", &t1, CHAIN_OWNED),
+                ("execute_task", &card, CHAIN_OWNED),
+                ("start_task", &t1, CHAIN_OWNED),
+                ("delete_task", &t1, "Spec tasks are removed with their spec."),
+                ("delete_task", &card, "Spec tasks are removed with their spec."),
+                ("update_task", &t1, "Spec tasks are managed by their spec."),
+                ("request_changes", &card, "Send the change request in the chat before creating the PR."),
+            ] {
+                let args = json!({ "task_id": task.id, "title": "Renamed", "feedback": "Rename it" });
+                let result = crate::mcp::tools::call_tool(&state, tool, args).await;
+                assert_eq!(result["isError"], true, "{tool}: {result}");
+                let text = result["content"][0]["text"].as_str().unwrap_or_default();
+                assert!(text.contains(expected), "{tool}: {text}");
+            }
+
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+            assert_eq!(load_task(&state, &t1.id).await.title, t1.title);
         }
 
         // ---------------------------------------------------------- startup

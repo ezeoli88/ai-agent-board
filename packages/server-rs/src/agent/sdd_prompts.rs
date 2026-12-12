@@ -586,7 +586,6 @@ pub struct VerificationPromptInput<'a> {
 }
 
 /// Everything one changes run (the user's review request on the branch) needs.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 #[derive(Debug, Clone, Copy)]
 pub struct ChangesPromptInput<'a> {
     pub brief: &'a str,
@@ -760,7 +759,6 @@ pub fn build_verification_prompt(input: &VerificationPromptInput) -> String {
 /// Builds the prompt for a changes run: the agent applies the user's review
 /// request to the whole branch like an implement run and ends with a
 /// `TASK_RESULT` block.
-#[allow(dead_code)] // Wired by the implement chain (a later phase 3 task).
 pub fn build_changes_prompt(input: &ChangesPromptInput) -> String {
     let [brief, spec] = brief_and_spec_sections(input.brief, input.spec_doc);
     [

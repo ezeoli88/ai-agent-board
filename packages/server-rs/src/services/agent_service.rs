@@ -270,10 +270,12 @@ impl AgentService {
                 RunnerKind::CLI(mut runner) => runner.run(&sse).await,
                 RunnerKind::API(mut runner) => runner.run(&sse).await,
             };
+            // Only `cancel_agent` fires the token: the user canceled the run.
+            let canceled = cancel_token.is_cancelled();
 
             match &entity_context_bg {
                 AgentEntityContext::Task { task_id } => {
-                    handle_task_completion(&result, task_id, &workspace_path, &sse, &data_emitter, &db).await;
+                    handle_task_completion(&result, task_id, canceled, &workspace_path, &sse, &data_emitter, &db).await;
                 }
                 AgentEntityContext::Spec { spec_id } => {
                     handle_spec_completion(&result, spec_id, &sse, &db).await;
@@ -325,6 +327,17 @@ impl AgentService {
                 feedback_tx,
             },
         );
+    }
+
+    /// Test-only: whether a cancel was requested for the agent tracked for
+    /// `entity_id` (its cancel token fired).
+    #[cfg(test)]
+    pub(crate) async fn cancel_requested_for_test(&self, entity_id: &str) -> bool {
+        self.active_agents
+            .read()
+            .await
+            .get(entity_id)
+            .is_some_and(|agent| agent.cancel_token.is_cancelled())
     }
 
     /// Test-only: forgets the agent tracked for `entity_id`, as a run's end
@@ -462,14 +475,17 @@ impl AgentService {
     }
 }
 
-/// Handles completion of a task agent run.
+/// Handles completion of a task agent run. `canceled`: the user canceled the
+/// run (`cancel_agent` fired its cancel token before it ended).
 ///
 /// Runs of a spec's implement chain (`spec_task` and `spec_pr` rows) finish in
 /// the repository's checkout: see [`handle_chain_completion`]. Every other
-/// task takes [`handle_standard_completion`], unchanged.
+/// task takes [`handle_standard_completion`], unchanged (its cancel route
+/// writes `canceled` itself).
 async fn handle_task_completion(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     task_id: &str,
+    canceled: bool,
     workspace_path: &Path,
     sse: &Arc<SSEEmitter>,
     data_emitter: &DataEventEmitter,
@@ -477,7 +493,7 @@ async fn handle_task_completion(
 ) {
     if let Some(db) = db {
         if let Some(run) = load_chain_run(db, task_id).await {
-            handle_chain_completion(result, run, sse, data_emitter, db).await;
+            handle_chain_completion(result, run, canceled, sse, data_emitter, db).await;
             return;
         }
     }
@@ -607,9 +623,10 @@ struct ChainContext {
     branch: String,
     /// The spec's base commit: the PR card's diffs start there.
     spec_base: String,
-    /// Verification run only: the commit the spec branch was at when the
-    /// checks began (the last task's commit).
-    checks_from: Option<String>,
+    /// PR card runs only: the commit the spec branch was at when the run began
+    /// (`spec_chain_service::pr_tip`: the last task's commit for the
+    /// verification, the card's last review-changes commit after one).
+    card_tip: Option<String>,
 }
 
 /// The chain run `task_id` belongs to, or `None` for a standard task (or one
@@ -646,9 +663,10 @@ fn chain_context(conn: &rusqlite::Connection, task: &Task) -> Result<ChainContex
         .as_ref()
         .and_then(repo_service::get_repo_local_path)
         .ok_or(NO_CHECKOUT)?;
-    let checks_from = if task.kind == TaskKind::SpecPr && task.verification.is_none() {
-        // The same commit the verification run was started from.
-        spec_chain_service::chain_tip(conn, spec_id).map_err(|e| e.to_string())?
+    let card_tip = if task.kind == TaskKind::SpecPr {
+        // The same commit the card's run was started from: the card's commit
+        // changes only once this run's outcome is recorded.
+        spec_chain_service::pr_tip(conn, spec_id).map_err(|e| e.to_string())?
     } else {
         None
     };
@@ -656,7 +674,7 @@ fn chain_context(conn: &rusqlite::Connection, task: &Task) -> Result<ChainContex
         repo,
         branch,
         spec_base,
-        checks_from,
+        card_tip,
     })
 }
 
@@ -665,6 +683,12 @@ fn chain_context(conn: &rusqlite::Connection, task: &Task) -> Result<ChainContex
 /// - the PR card's first run (`verification` NULL) stores the checks' result;
 /// - a later PR card run (a change request) is committed on success, and the
 ///   card returns to review either way.
+///
+/// A run the user `canceled` is never committed, whatever it reported: a spec
+/// task becomes `canceled` (its listener then stops the chain), the
+/// verification is recorded as blocked and a change request returns to review,
+/// both with [`spec_chain_service::RUN_CANCELED`]. Its changes stay in the
+/// checkout.
 ///
 /// Nothing happens for a task that is no longer `coding` (e.g. canceled):
 /// nothing is committed and its changes stay in the checkout. Every recorded
@@ -675,6 +699,7 @@ fn chain_context(conn: &rusqlite::Connection, task: &Task) -> Result<ChainContex
 async fn handle_chain_completion(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     run: ChainRun,
+    canceled: bool,
     sse: &Arc<SSEEmitter>,
     data_emitter: &DataEventEmitter,
     db: &Database,
@@ -685,9 +710,12 @@ async fn handle_chain_completion(
         return;
     }
     let recorded = match task.kind {
+        TaskKind::SpecTask if canceled => cancel_spec_task(&run, sse, db).await,
         TaskKind::SpecTask => finish_spec_task(result, &run, sse, db).await,
-        TaskKind::SpecPr if task.verification.is_none() => finish_verification(result, &run, sse, db).await,
-        TaskKind::SpecPr => finish_pr_changes(result, &run, sse, db).await,
+        TaskKind::SpecPr if task.verification.is_none() => {
+            finish_verification(result, &run, canceled, sse, db).await
+        }
+        TaskKind::SpecPr => finish_pr_changes(result, &run, canceled, sse, db).await,
         // `load_chain_run` sends standard tasks to the standard path.
         TaskKind::Standard => false,
     };
@@ -763,6 +791,32 @@ async fn finish_spec_task(
     }
 }
 
+/// Records a spec task run the user canceled as `canceled`, uncommitted.
+/// Returns whether the task changed; it doesn't when it left `coding` meanwhile.
+async fn cancel_spec_task(run: &ChainRun, sse: &Arc<SSEEmitter>, db: &Database) -> bool {
+    let task_id = run.task.id.as_str();
+    let id = task_id.to_string();
+    match db
+        .call(move |conn| spec_chain_service::record_task_canceled(conn, &id))
+        .await
+    {
+        Ok(true) => {
+            info!(task_id = %task_id, "Spec task canceled by the user; nothing is committed");
+            sse.emit_error(task_id, spec_chain_service::RUN_CANCELED).await;
+            sse.emit_status(task_id, "canceled").await;
+            true
+        }
+        Ok(false) => {
+            info!(task_id = %task_id, "Task was no longer running, ignoring agent completion");
+            false
+        }
+        Err(e) => {
+            error!(task_id = %task_id, error = %e, "Failed to record the canceled spec task");
+            false
+        }
+    }
+}
+
 /// Commits a successful spec task run as `T00N · <title>`, after checking
 /// that the checkout is still on the spec branch at the commit the run
 /// started from. Otherwise returns why the task fails; nothing is committed.
@@ -794,16 +848,22 @@ async fn commit_spec_task(
 }
 
 /// Records the PR card's verification run and returns the card to review.
-/// The checks never commit; a run that failed or gave no usable report is
-/// recorded as `blocked`. Returns whether the card changed.
+/// The checks never commit; a run that failed, gave no usable report or was
+/// `canceled` is recorded as `blocked`. Returns whether the card changed.
 async fn finish_verification(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     run: &ChainRun,
+    canceled: bool,
     sse: &Arc<SSEEmitter>,
     db: &Database,
 ) -> bool {
     let task_id = run.task.id.as_str();
-    let (verification, changes_data) = checks_result(result, run).await;
+    let verdict = if canceled {
+        Err(spec_chain_service::RUN_CANCELED.to_string())
+    } else {
+        run_verdict(result)
+    };
+    let (verification, changes_data) = checks_result(verdict, run).await;
     let id = task_id.to_string();
     match db
         .call(move |conn| spec_chain_service::record_verification(conn, &id, &verification, &changes_data))
@@ -820,16 +880,17 @@ async fn finish_verification(
     }
 }
 
-/// What the verification found, and the spec branch's changes since its base.
+/// What the verification found (its `verdict`, or why there is none), and the
+/// spec branch's changes since its base.
 async fn checks_result(
-    result: &Result<crate::agent::AgentRunResult, AppError>,
+    verdict: Result<TaskVerdict, String>,
     run: &ChainRun,
 ) -> (SpecPrVerification, String) {
     let ctx = match &run.context {
         Ok(ctx) => ctx,
         Err(reason) => return (blocked_checks(reason.clone()), NO_CHANGES.to_string()),
     };
-    let mut verification = match run_verdict(result) {
+    let mut verification = match verdict {
         Ok(v) => SpecPrVerification {
             result: verdict_result_name(v.result).to_string(),
             tests: verdict_tests_name(v.tests).to_string(),
@@ -843,7 +904,7 @@ async fn checks_result(
         Ok(files) => verification.dirty_files = files,
         Err(e) => append_note(&mut verification.notes, &error_text(&e)),
     }
-    match checkout_git::ensure_on_branch(&ctx.repo, &ctx.branch, ctx.checks_from.as_deref()).await {
+    match checkout_git::ensure_on_branch(&ctx.repo, &ctx.branch, ctx.card_tip.as_deref()).await {
         Ok(()) => {}
         Err(AppError::Precondition { .. }) => append_note(&mut verification.notes, BRANCH_MOVED_NOTE),
         Err(e) => append_note(&mut verification.notes, &error_text(&e)),
@@ -855,7 +916,7 @@ async fn checks_result(
         Ok(tip) => Some(tip),
         Err(e) => {
             warn!(task_id = %run.task.id, error = %e, "Could not resolve the spec branch");
-            ctx.checks_from.clone()
+            ctx.card_tip.clone()
         }
     };
     let changes_data = match tip {
@@ -866,16 +927,22 @@ async fn checks_result(
 }
 
 /// Records a change request's run on the PR card: committed as `Review
-/// changes: …` on success, else the reason in `error`. The card returns to
-/// review either way. Returns whether the card changed.
+/// changes: …` on success, else the reason in `error` (a `canceled` run is
+/// never committed). The card returns to review either way. Returns whether
+/// the card changed.
 async fn finish_pr_changes(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     run: &ChainRun,
+    canceled: bool,
     sse: &Arc<SSEEmitter>,
     db: &Database,
 ) -> bool {
     let task_id = run.task.id.as_str();
-    let outcome = commit_pr_changes(result, run, sse).await;
+    let outcome = if canceled {
+        Err(spec_chain_service::RUN_CANCELED.to_string())
+    } else {
+        commit_pr_changes(result, run, sse).await
+    };
     let failure = outcome.as_ref().err().cloned();
     let id = task_id.to_string();
     match db
@@ -897,8 +964,10 @@ async fn finish_pr_changes(
     }
 }
 
-/// Commits a successful change request run. Returns the commit and the spec
-/// branch's changes since its base, or why the run failed.
+/// Commits a successful change request run, once the checkout is checked to
+/// be on the spec branch at the commit the run started from (the card's tip).
+/// Returns the commit and the spec branch's changes since its base, or why
+/// the run failed.
 async fn commit_pr_changes(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     run: &ChainRun,
@@ -907,9 +976,7 @@ async fn commit_pr_changes(
     successful_verdict(result)?;
     let ctx = run.context.as_ref().map_err(Clone::clone)?;
     let message = changes_commit_message(run.task.run_note.as_deref());
-    // Only the branch is checked: no branch tip is stored when a change
-    // request starts (the route that starts it may pass one later).
-    let sha = commit_on_branch(ctx, None, &message, &run.task.id, sse).await?;
+    let sha = commit_on_branch(ctx, ctx.card_tip.as_deref(), &message, &run.task.id, sse).await?;
     let changes_data = changes_between(&ctx.repo, &ctx.spec_base, &sha).await;
     Ok((sha, changes_data))
 }
@@ -2233,11 +2300,38 @@ mod tests {
                 task_id: &str,
                 result: Result<AgentRunResult, AppError>,
             ) -> (Vec<SSEEvent>, Vec<DataChangeEvent>) {
+                self.complete(task_id, result, false).await
+            }
+
+            /// [`Self::finish`] for a run the user canceled (its cancel token
+            /// fired before the run ended).
+            async fn finish_canceled(
+                &self,
+                task_id: &str,
+                result: Result<AgentRunResult, AppError>,
+            ) -> (Vec<SSEEvent>, Vec<DataChangeEvent>) {
+                self.complete(task_id, result, true).await
+            }
+
+            async fn complete(
+                &self,
+                task_id: &str,
+                result: Result<AgentRunResult, AppError>,
+                canceled: bool,
+            ) -> (Vec<SSEEvent>, Vec<DataChangeEvent>) {
                 let sse = Arc::new(SSEEmitter::new());
                 let data = DataEventEmitter::new();
                 let mut rx = data.subscribe();
-                handle_task_completion(&result, task_id, self.repo.path(), &sse, &data, &Some(self.db.clone()))
-                    .await;
+                handle_task_completion(
+                    &result,
+                    task_id,
+                    canceled,
+                    self.repo.path(),
+                    &sse,
+                    &data,
+                    &Some(self.db.clone()),
+                )
+                .await;
                 let mut changes = Vec::new();
                 while let Ok(event) = rx.try_recv() {
                     changes.push(event);
@@ -2721,6 +2815,149 @@ mod tests {
             assert_eq!(card.status, TaskStatus::AwaitingReview);
             let error = card.error.unwrap();
             assert!(error.starts_with("The checkout is on ") && error.contains(SPEC_BRANCH), "{error}");
+        }
+
+        // ------------------------------------------- PR card: its tip
+
+        /// A reviewing card whose first change request was committed, now
+        /// `coding` for a second one. Returns its id and the first change's
+        /// commit (the card's tip).
+        async fn changed_card(chain: &Chain) -> (String, String) {
+            let (card_id, _) = chain.reviewing_card("First change").await;
+            chain.repo.write("src/t1.rs", "first\n");
+            chain.finish(&card_id, verdict("done", "pass", "First.")).await;
+            let first = chain.head();
+            assert_eq!(chain.task(&card_id).await.commit_sha.as_deref(), Some(first.as_str()));
+            let id = card_id.clone();
+            chain
+                .db
+                .call(move |conn| spec_chain_service::begin_pr_changes(conn, &id, "Second change"))
+                .await
+                .unwrap();
+            (card_id, first)
+        }
+
+        #[tokio::test]
+        async fn a_second_changes_run_is_committed_on_the_cards_last_commit() {
+            let chain = Chain::new(1).await;
+            let (card_id, first) = changed_card(&chain).await;
+            chain.repo.write("src/t1.rs", "second\n");
+
+            chain.finish(&card_id, verdict("done", "pass", "Second.")).await;
+
+            let sha = chain.head();
+            assert_eq!(chain.repo.git(&["rev-parse", "HEAD^"]), first);
+            assert_eq!(chain.repo.git(&["log", "-1", "--format=%s"]), "Review changes: Second change");
+            let card = chain.task(&card_id).await;
+            assert_eq!((card.status, card.error), (TaskStatus::AwaitingReview, None));
+            assert_eq!(card.commit_sha.as_deref(), Some(sha.as_str()));
+        }
+
+        #[tokio::test]
+        async fn a_changes_run_after_a_commit_by_hand_returns_to_review_with_head_moved() {
+            let chain = Chain::new(1).await;
+            let (card_id, tip) = chain.reviewing_card("Rename it").await;
+            chain.repo.write("hand.txt", "not reviewed by agent-board\n");
+            let by_hand = chain.repo.commit("By hand");
+            chain.repo.write("src/t1.rs", "agent work\n");
+
+            let (events, _) = chain.finish(&card_id, verdict("done", "pass", "Renamed.")).await;
+
+            assert_eq!(chain.head(), by_hand, "nothing else is committed");
+            assert_eq!(chain.status(), "M src/t1.rs", "the agent's change stays");
+            let card = chain.task(&card_id).await;
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            assert_eq!(card.commit_sha, None);
+            let expected = format!(
+                "The spec branch moved outside agent-board (expected {}, found {}). Nothing was committed.",
+                &tip[..7],
+                &by_hand[..7]
+            );
+            assert_eq!(card.error.as_deref(), Some(expected.as_str()));
+            assert_eq!(events_of(&events, SSEEventType::Error), vec![&json!({ "message": expected })]);
+        }
+
+        // ------------------------------------------------ user cancel
+
+        #[tokio::test]
+        async fn a_run_the_user_canceled_cancels_the_spec_task_without_committing() {
+            let chain = Chain::new(2).await;
+            let id = chain.start(0, &chain.base).await;
+            chain.repo.write("src/t1.rs", "partial\n");
+
+            // Even a run that reports success: the user stopped it.
+            let (events, changes) = chain.finish_canceled(&id, verdict("done", "pass", "ok")).await;
+
+            assert_eq!(chain.head(), chain.base);
+            assert_eq!(chain.status(), "?? src/t1.rs", "the changes stay");
+            let task = chain.task(&id).await;
+            assert_eq!(task.status, TaskStatus::Canceled);
+            assert_eq!(task.error.as_deref(), Some(spec_chain_service::RUN_CANCELED));
+            assert_eq!(task.commit_sha, None);
+            assert_eq!(
+                events_of(&events, SSEEventType::Error),
+                vec![&json!({ "message": spec_chain_service::RUN_CANCELED })]
+            );
+            assert_eq!(events_of(&events, SSEEventType::Status), vec![&json!({ "status": "canceled" })]);
+            chain.assert_spec_changed(&changes);
+            assert_eq!(chain.task(&chain.tasks[1].id).await.status, TaskStatus::Draft);
+        }
+
+        #[tokio::test]
+        async fn a_verification_the_user_canceled_is_recorded_as_blocked() {
+            let chain = Chain::new(1).await;
+            let (card_id, tip) = chain.verifying_card().await;
+            chain.repo.write("build/out.txt", "artifact\n");
+
+            let (events, changes) =
+                chain.finish_canceled(&card_id, runner_failed("Agent was cancelled")).await;
+
+            assert_eq!(chain.head(), tip);
+            let card = chain.task(&card_id).await;
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            assert_eq!(
+                card.verification,
+                Some(SpecPrVerification {
+                    result: "blocked".into(),
+                    tests: "n/a".into(),
+                    notes: spec_chain_service::RUN_CANCELED.into(),
+                    dirty_files: vec!["build/out.txt".into()],
+                })
+            );
+            assert_eq!(changed_paths(card.changes_data.as_deref()), vec!["src/t1.rs"]);
+            assert_eq!(chain.spec().await.status, SpecStatus::Ready);
+            assert_eq!(
+                events_of(&events, SSEEventType::Status),
+                vec![&json!({ "status": "awaiting_review" })]
+            );
+            chain.assert_spec_changed(&changes);
+        }
+
+        #[tokio::test]
+        async fn a_changes_run_the_user_canceled_returns_to_review_without_committing() {
+            let chain = Chain::new(1).await;
+            let (card_id, tip) = chain.reviewing_card("Rename it").await;
+            chain.repo.write("src/t1.rs", "half done\n");
+
+            let (events, changes) = chain.finish_canceled(&card_id, verdict("done", "pass", "Renamed.")).await;
+
+            assert_eq!(chain.head(), tip);
+            assert!(chain.status().contains("src/t1.rs"), "the change stays");
+            let card = chain.task(&card_id).await;
+            assert_eq!(card.status, TaskStatus::AwaitingReview);
+            assert_eq!(card.error.as_deref(), Some(spec_chain_service::RUN_CANCELED));
+            assert_eq!(card.commit_sha, None);
+            assert_eq!(card.verification, Some(passed_checks()));
+            assert_eq!(chain.spec().await.status, SpecStatus::Ready);
+            assert_eq!(
+                events_of(&events, SSEEventType::Error),
+                vec![&json!({ "message": spec_chain_service::RUN_CANCELED })]
+            );
+            assert_eq!(
+                events_of(&events, SSEEventType::Status),
+                vec![&json!({ "status": "awaiting_review" })]
+            );
+            chain.assert_spec_changed(&changes);
         }
 
         // ---------------------------------------------- standard tasks

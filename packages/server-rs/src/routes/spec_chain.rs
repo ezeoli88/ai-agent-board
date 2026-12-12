@@ -7,7 +7,9 @@
 //! card. The run-finished listener calls [`chain_run_finished`] after every
 //! task run, once its outcome is recorded, so the chain moves on or stops.
 //! A stopped chain is retried with [`resume_spec`] or given up with
-//! [`cancel_spec_chain`].
+//! [`cancel_spec_chain`]. Once the PR card awaits review, the task routes ask
+//! for changes on it ([`request_pr_changes`]) or create its PR
+//! (`tasks::create_spec_pr`), after [`ensure_pr_checkout`].
 //!
 //! Chain runs work in the repository's own checkout (never a worktree), with
 //! the spec's agent. Every git command goes through `services::checkout_git`;
@@ -27,8 +29,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::agent::sdd_output::{project_commands, ProjectCommands};
 use crate::agent::sdd_prompts::{
-    build_implement_prompt, build_verification_prompt, DoneTask, ImplementPromptInput,
-    VerificationPromptInput,
+    build_changes_prompt, build_implement_prompt, build_verification_prompt, ChangesPromptInput,
+    DoneTask, ImplementPromptInput, VerificationPromptInput,
 };
 use crate::agent::{AgentEntityContext, CLIRunnerOptions};
 use crate::error::AppError;
@@ -662,6 +664,108 @@ async fn branch_changes(repo: &FsPath, base: &str, branch: &str) -> String {
         warn!(base, tip = %tip, error = %e, "Could not compute the spec branch's changes");
         NO_CHANGES.to_string()
     })
+}
+
+// ============================================================================
+// The PR card
+// ============================================================================
+
+/// The precheck before an action on the PR card (a change request, Create PR).
+/// Refuses with the first failure, in order:
+/// 1. another spec's chain runs in the checkout (409 `CHAIN_RUNNING`), first
+///    checked so a running chain's files are not reported as the user's;
+/// 2. the repository has no local checkout (400);
+/// 3. the checkout is not on the spec branch at the card's tip (`pr_tip`), or
+///    has uncommitted changes (409 `WRONG_BRANCH` / `HEAD_MOVED` /
+///    `DIRTY_TREE`).
+pub(crate) async fn ensure_pr_checkout(state: &AppState, chain: &Chain) -> Result<(), AppError> {
+    let (repository_id, spec_id) = (chain.spec.repository_id.clone(), chain.spec.id.clone());
+    let tip = state
+        .db
+        .call(move |conn| {
+            spec_chain_service::ensure_no_other_chain_running(conn, &repository_id, &spec_id)?;
+            spec_chain_service::pr_tip(conn, &spec_id)
+        })
+        .await?;
+    let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
+    checkout_git::ensure_clean_on_branch(repo, branch, tip.as_deref()).await
+}
+
+/// A change request on the spec PR card: the user's chat `request` while the
+/// card awaits review. After [`ensure_pr_checkout`] (which refuses, changing
+/// nothing), the card runs again with the request as its `run_note` and the
+/// spec holds the checkout (`begin_pr_changes`, which re-checks the card and
+/// the lock atomically); the user's message joins the card's chat; the
+/// review-changes run starts in the checkout. A run that can't start returns
+/// the card to review with the reason (`record_pr_changes`), and the request
+/// still succeeds: the card shows why.
+pub(crate) async fn request_pr_changes(state: &AppState, card: &Task, request: &str) -> Result<(), AppError> {
+    let spec_id = card
+        .spec_id
+        .clone()
+        .ok_or_else(|| AppError::Conflict("The PR card has no spec.".to_string()))?;
+    let chain = load_chain(state, &spec_id).await?;
+    ensure_pr_checkout(state, &chain).await?;
+
+    let (id, note) = (card.id.clone(), request.to_string());
+    let running = state
+        .db
+        .call(move |conn| spec_chain_service::begin_pr_changes(conn, &id, &note))
+        .await?;
+    task_changed(state, &spec_id, &running.id, "coding").await;
+    state
+        .sse_emitter
+        .store_event(&running.id, crate::routes::tasks::user_chat_event(request))
+        .await;
+
+    match launch_pr_changes(state, &chain, &running, request).await {
+        Ok(()) => info!(spec_id = %spec_id, task_id = %running.id, "Review-changes run started"),
+        Err(reason) => record_changes_not_started(state, &spec_id, &running.id, &reason).await,
+    }
+    Ok(())
+}
+
+/// Starts the review-changes run on `card` (already marked running) in the
+/// checkout. Returns why it could not start.
+async fn launch_pr_changes(state: &AppState, chain: &Chain, card: &Task, request: &str) -> Result<(), String> {
+    let (repo, _) = chain.workspace()?;
+    let (spec_doc, commands) = spec_doc_and_commands(&chain.spec)?;
+    let spec_id = chain.spec.id.clone();
+    let tasks = state
+        .db
+        .call(move |conn| task_service::list_spec_tasks(conn, &spec_id))
+        .await
+        .map_err(|e| reason_text(&e))?;
+    let done = done_tasks(&tasks, i64::MAX);
+    let prompt = build_changes_prompt(&ChangesPromptInput {
+        brief: chain.spec.brief.as_deref().unwrap_or_default(),
+        spec_doc,
+        done: &done,
+        commands: &commands,
+        request,
+    });
+    let options = runner_options(state, &chain.spec, &card.id, repo.to_path_buf(), prompt)
+        .await
+        .map_err(|e| reason_text(&e))?;
+    start_run(state, &card.id, options).await
+}
+
+/// A review-changes run that could not start: the card returns to review with
+/// `reason` and the spec is released.
+async fn record_changes_not_started(state: &AppState, spec_id: &str, card_id: &str, reason: &str) {
+    warn!(spec_id, task_id = card_id, reason, "Review-changes run could not start");
+    let (id, error) = (card_id.to_string(), reason.to_string());
+    match state
+        .db
+        .call(move |conn| spec_chain_service::record_pr_changes(conn, &id, Err(error)))
+        .await
+    {
+        Ok(()) => {
+            state.sse_emitter.emit_error(card_id, reason).await;
+            task_changed(state, spec_id, card_id, "awaiting_review").await;
+        }
+        Err(e) => error!(spec_id, task_id = card_id, error = %e, "Could not record the review-changes run that did not start"),
+    }
 }
 
 // ============================================================================

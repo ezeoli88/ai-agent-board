@@ -11,12 +11,16 @@
 //! - Review: `get_changes`, `approve_changes`, `request_changes`
 //! - PR lifecycle: `mark_pr_merged`, `mark_pr_closed`
 //! - Status: `get_setup_status`
+//!
+//! Spec chain cards (`spec_task`, `spec_pr`) follow the same rules as in the
+//! task routes, through the same guard (`routes::tasks::guard_spec_task`).
 
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::error::AppError;
-use crate::models::task::TaskStatus;
+use crate::models::task::{Task, TaskKind, TaskStatus};
+use crate::routes::tasks::{guard_spec_task, TaskAction};
 use crate::services::task_service::{self, CreateTaskServiceInput};
 use crate::utils::agent_validation;
 use crate::AppState;
@@ -452,6 +456,19 @@ fn tool_app_error(context: &str, err: AppError) -> Value {
     tool_error(&format!("{context}: {err}"))
 }
 
+/// Loads a task for a tool and checks it with [`guard_spec_task`]: the error
+/// result when it is missing or refused.
+async fn load_guarded(state: &AppState, context: &str, task_id: &str, action: TaskAction) -> Result<Task, Value> {
+    let tid = task_id.to_string();
+    let task = state
+        .db
+        .call(move |conn| task_service::get_task_by_id(conn, &tid))
+        .await
+        .map_err(|e| tool_app_error(context, e))?;
+    guard_spec_task(&task, action).map_err(|e| tool_app_error(context, e))?;
+    Ok(task)
+}
+
 /// Reads an optional, nullable string argument.
 ///
 /// Returns `Ok(None)` when absent, `Ok(Some(None))` for an explicit `null`,
@@ -776,6 +793,9 @@ async fn handle_update_task(state: &AppState, args: Value) -> Value {
             .collect();
         update.context_files = Some(files_vec);
     }
+    if let Err(refused) = load_guarded(state, "Error updating task", &task_id, TaskAction::Update).await {
+        return refused;
+    }
 
     let tid = task_id.clone();
     let result = state
@@ -811,10 +831,9 @@ async fn handle_start_task(state: &AppState, args: Value) -> Value {
     };
 
     // Load task
-    let tid = task_id.clone();
-    let task = match state.db.call(move |conn| task_service::get_task_by_id(conn, &tid)).await {
+    let task = match load_guarded(state, "start_task", &task_id, TaskAction::Run).await {
         Ok(t) => t,
-        Err(e) => return tool_app_error("start_task", e),
+        Err(refused) => return refused,
     };
 
     // Validate status
@@ -892,14 +911,9 @@ async fn handle_execute_task(state: &AppState, args: Value) -> Value {
     };
 
     // Load task
-    let tid = task_id.clone();
-    let task = match state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &tid))
-        .await
-    {
+    let task = match load_guarded(state, "execute_task", &task_id, TaskAction::Run).await {
         Ok(t) => t,
-        Err(e) => return tool_app_error("execute_task", e),
+        Err(refused) => return refused,
     };
 
     // Validate status
@@ -1001,6 +1015,9 @@ async fn handle_approve_spec(state: &AppState, args: Value) -> Value {
     };
 
     let final_spec = args["final_spec"].as_str().map(String::from);
+    if let Err(refused) = load_guarded(state, "Error approving spec", &task_id, TaskAction::Run).await {
+        return refused;
+    }
 
     let result = state
         .db
@@ -1059,6 +1076,21 @@ async fn handle_send_feedback(state: &AppState, args: Value) -> Value {
             .emit_change("task", "updated", Some(&task_id));
         info!(id = %task_id, "send_feedback direct (MCP)");
         return tool_result(&json!({ "status": "feedback_sent" }));
+    }
+
+    // Agent is NOT running: a spec chain card takes it only as the PR card's
+    // change request.
+    if let Err(e) = guard_spec_task(&task, TaskAction::Feedback { running: false }) {
+        return tool_app_error("send_feedback", e);
+    }
+    if task.kind == TaskKind::SpecPr {
+        return match crate::routes::spec_chain::request_pr_changes(state, &task, &message).await {
+            Ok(()) => {
+                info!(id = %task_id, "send_feedback change request (MCP)");
+                tool_result(&crate::routes::tasks::changes_requested_body())
+            }
+            Err(e) => tool_app_error("send_feedback", e),
+        };
     }
 
     // Agent is NOT running — check if task is in a terminal/draft state
@@ -1252,13 +1284,8 @@ async fn handle_extend_task_timeout(state: &AppState, args: Value) -> Value {
     };
 
     // Verify task exists
-    let tid = task_id.clone();
-    if let Err(e) = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &tid))
-        .await
-    {
-        return tool_app_error("extend_task_timeout", e);
+    if let Err(refused) = load_guarded(state, "extend_task_timeout", &task_id, TaskAction::Run).await {
+        return refused;
     }
 
     if !state.agent_service.is_running(&task_id).await {
@@ -1298,6 +1325,17 @@ async fn handle_cancel_task(state: &AppState, args: Value) -> Value {
         Ok(t) => t,
         Err(e) => return tool_app_error("cancel_task", e),
     };
+
+    // A spec chain card only has its running agent stopped.
+    if task.kind != TaskKind::Standard {
+        return match crate::routes::tasks::cancel_chain_run(state, &task).await {
+            Ok(body) => {
+                info!(id = %task_id, "cancel_task spec chain run (MCP)");
+                tool_result(&body)
+            }
+            Err(e) => tool_app_error("cancel_task", e),
+        };
+    }
 
     // If agent is running, cancel it
     if state.agent_service.is_running(&task_id).await {
@@ -1366,6 +1404,9 @@ async fn handle_get_changes(state: &AppState, args: Value) -> Value {
         .db
         .call(move |conn| {
             let task = task_service::get_task_by_id(conn, &task_id)?;
+            if task.kind != TaskKind::Standard {
+                return Ok(crate::routes::tasks::spec_changes(&task));
+            }
 
             // Try to parse persisted changes_data
             if let Some(ref changes_json) = task.changes_data {
@@ -1400,11 +1441,19 @@ async fn handle_approve_changes(state: &AppState, args: Value) -> Value {
     };
 
     // Load task
-    let tid = task_id.clone();
-    let task = match state.db.call(move |conn| task_service::get_task_by_id(conn, &tid)).await {
+    let task = match load_guarded(state, "approve_changes", &task_id, TaskAction::Approve).await {
         Ok(t) => t,
-        Err(e) => return tool_app_error("approve_changes", e),
+        Err(refused) => return refused,
     };
+    if task.kind == TaskKind::SpecPr {
+        return match crate::routes::tasks::create_spec_pr(state, task).await {
+            Ok(body) => {
+                info!(id = %task_id, "approve_changes spec PR (MCP)");
+                tool_result(&body.0)
+            }
+            Err(e) => tool_app_error("approve_changes", e),
+        };
+    }
 
     // Validate status
     if task.status != TaskStatus::AwaitingReview && task.status != TaskStatus::Review {
@@ -1447,6 +1496,9 @@ async fn handle_request_changes(state: &AppState, args: Value) -> Value {
         Some(f) if !f.is_empty() => f.to_string(),
         _ => return tool_error("Missing required parameter: feedback"),
     };
+    if let Err(refused) = load_guarded(state, "Error requesting changes", &task_id, TaskAction::RequestChanges).await {
+        return refused;
+    }
 
     let result = state
         .db
@@ -1509,8 +1561,14 @@ async fn handle_delete_task(state: &AppState, args: Value) -> Value {
         crate::services::task_service::get_task_by_id(conn, &tid)
     }).await;
 
-    if let Err(e) = &task {
-        return tool_app_error("delete_task", AppError::NotFound(format!("Task not found (id: {task_id}): {e}")));
+    let task = match task {
+        Ok(task) => task,
+        Err(e) => {
+            return tool_app_error("delete_task", AppError::NotFound(format!("Task not found (id: {task_id}): {e}")));
+        }
+    };
+    if let Err(e) = crate::routes::tasks::guard_delete(state, &task).await {
+        return tool_app_error("delete_task", e);
     }
 
     // Cancel running agent if any
@@ -1531,14 +1589,16 @@ async fn handle_delete_task(state: &AppState, args: Value) -> Value {
                 state.data_emitter.emit_change("spec", "updated", Some(spec_id));
             }
 
-            // Fire-and-forget worktree cleanup
-            let git_service = std::sync::Arc::clone(&state.git_service);
-            let tid = task_id.clone();
-            tokio::spawn(async move {
-                if let Ok(true) = git_service.worktree_exists(&tid).await {
-                    let _ = git_service.cleanup_worktree(&tid, true).await;
-                }
-            });
+            // Fire-and-forget worktree cleanup (spec chain cards never have one)
+            if task.kind == TaskKind::Standard {
+                let git_service = std::sync::Arc::clone(&state.git_service);
+                let tid = task_id.clone();
+                tokio::spawn(async move {
+                    if let Ok(true) = git_service.worktree_exists(&tid).await {
+                        let _ = git_service.cleanup_worktree(&tid, true).await;
+                    }
+                });
+            }
 
             state.data_emitter.emit_change("task", "deleted", Some(&task_id));
             info!(id = %task_id, "delete_task (MCP)");
@@ -1548,32 +1608,24 @@ async fn handle_delete_task(state: &AppState, args: Value) -> Value {
     }
 }
 
-/// `mark_pr_merged` / `mark_pr_closed` - Update task status directly.
+/// `mark_pr_merged` / `mark_pr_closed` - Update task status directly (a spec
+/// PR card also closes its spec), as the pr-merged / pr-closed routes do.
 async fn handle_pr_lifecycle(state: &AppState, args: Value, action: &str) -> Value {
     let task_id = match args.get("task_id").and_then(|v| v.as_str()) {
         Some(id) => id.to_string(),
         None => return tool_error("task_id is required"),
     };
 
-    let (new_status, status_str, message) = match action {
-        "pr-merged" => (TaskStatus::Done, "done", "PR marked as merged."),
-        "pr-closed" => (TaskStatus::Canceled, "canceled", "PR marked as closed."),
+    let merged = match action {
+        "pr-merged" => true,
+        "pr-closed" => false,
         _ => return tool_error(&format!("Unknown action: {action}")),
     };
 
-    let tid = task_id.clone();
-    let result = state.db.call(move |conn| {
-        task_service::update_task(conn, &tid, &crate::models::task::UpdateTaskInput {
-            status: Some(new_status),
-            ..Default::default()
-        })
-    }).await;
-
-    match result {
-        Ok(_) => {
-            state.data_emitter.emit_change("task", "updated", Some(&task_id));
+    match crate::routes::tasks::mark_pr_outcome(state, &task_id, merged).await {
+        Ok(body) => {
             info!(id = %task_id, action = action, "pr_lifecycle (MCP)");
-            tool_result(&json!({ "status": status_str, "message": message }))
+            tool_result(&body)
         }
         Err(e) => tool_app_error(action, e),
     }

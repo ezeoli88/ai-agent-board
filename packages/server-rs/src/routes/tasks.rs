@@ -6,6 +6,11 @@
 //!
 //! Several endpoints are stubs that return 202/501 because they depend on
 //! subsystems not yet ported (Agent System = Phase 4, Git+PR = Phase 3).
+//!
+//! Spec chain cards (`spec_task`, `spec_pr`) follow their own rules here and
+//! in the MCP tools alike, through [`guard_spec_task`]: their chain owns their
+//! runs, the PR card's change requests come through `feedback`, and its PR is
+//! created from the spec branch by [`create_spec_pr`].
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -33,9 +38,10 @@ use crate::agent::types::AgentType;
 use crate::agent::{APIRunnerOptions, CLIRunnerOptions, AgentEntityContext};
 use crate::services::agent_service::RunnerOptions;
 use crate::error::AppError;
-use crate::models::task::{CreateTaskInput, TaskStatus, UpdateTaskInput};
+use crate::models::task::{CreateTaskInput, Task, TaskKind, TaskStatus, UpdateTaskInput};
+use crate::routes::spec_chain;
 use crate::services::git_service::GitService;
-use crate::services::{repo_service, task_service};
+use crate::services::{checkout_git, repo_service, spec_chain_service, spec_service, task_service};
 use crate::utils::agent_validation;
 use crate::utils::{SSEEvent, SSEEventType};
 use crate::AppState;
@@ -108,6 +114,197 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/regenerate-spec", post(deprecated_gone))
         .route("/{id}/spec", patch(deprecated_gone))
         .route("/{id}/approve-spec", post(deprecated_gone))
+}
+
+// ============================================================================
+// Spec chain cards
+// ============================================================================
+
+const CHAIN_OWNED: &str = "This task belongs to a spec chain. Use Retry on the spec.";
+const SPEC_MANAGED: &str = "Spec tasks are managed by their spec.";
+const REMOVED_WITH_SPEC: &str = "Spec tasks are removed with their spec.";
+const RETRY_ON_SPEC: &str = "Use Retry on the spec.";
+const CHANGES_IN_CHAT: &str = "Send the change request in the chat before creating the PR.";
+const NO_RUN_TO_CANCEL: &str = "No agent is running for this task.";
+
+/// Why Create PR fails when the checkout has no `origin` remote.
+const NO_ORIGIN: &str = "The checkout has no `origin` remote to push the spec branch to.";
+
+/// A task action that spec chain cards (`spec_task`, `spec_pr`) restrict.
+/// Each HTTP route and its MCP tool check it with [`guard_spec_task`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskAction {
+    /// Edit the task (PATCH; MCP `update_task`).
+    Update,
+    /// Run the task's agent outside its chain: execute, start, approve-plan
+    /// and extend (MCP `execute_task`, `start_task`, `approve_spec`,
+    /// `extend_task_timeout`).
+    Run,
+    /// Delete the task. `orphaned`: it no longer belongs to an existing spec.
+    Delete { orphaned: bool },
+    /// resolve-conflicts and open-editor.
+    ResolveConflicts,
+    /// request-changes (MCP `request_changes`).
+    RequestChanges,
+    /// feedback (MCP `send_feedback`), with the task's agent running or not.
+    Feedback { running: bool },
+    /// cancel (MCP `cancel_task`), with the task's agent running or not.
+    Cancel { running: bool },
+    /// approve: create the PR (MCP `approve_changes`).
+    Approve,
+    /// pr-merged and pr-closed (MCP `mark_pr_merged`, `mark_pr_closed`).
+    PrOutcome,
+}
+
+/// The rules spec chain cards follow in the task routes and MCP tools. A
+/// standard task passes every action. A spec task or PR card is refused (409):
+/// - any edit ([`SPEC_MANAGED`]): its spec manages it;
+/// - running its agent outside the chain, and resolving conflicts
+///   ([`CHAIN_OWNED`]): the chain runs it, Retry on the spec runs it again;
+/// - delete while it belongs to an existing spec ([`REMOVED_WITH_SPEC`]);
+/// - cancel with no agent running ([`NO_RUN_TO_CANCEL`]).
+///
+/// A running agent takes feedback and cancel as a standard task's does. With
+/// no agent running, a spec task takes no feedback ([`RETRY_ON_SPEC`]) and no
+/// review action ([`CHAIN_OWNED`]); the PR card takes feedback (its change
+/// request) and approve only while it awaits review, and request-changes never
+/// ([`CHANGES_IN_CHAT`]). Its PR outcome is checked by
+/// `spec_chain_service::record_pr_outcome`.
+pub(crate) fn guard_spec_task(task: &Task, action: TaskAction) -> Result<(), AppError> {
+    use TaskAction as A;
+    let refuse = |message: &str| Err(AppError::Conflict(message.to_string()));
+    match (task.kind, action) {
+        (TaskKind::Standard, _) => Ok(()),
+        (_, A::Update) => refuse(SPEC_MANAGED),
+        (_, A::Run | A::ResolveConflicts) => refuse(CHAIN_OWNED),
+        (_, A::Delete { orphaned: true }) => Ok(()),
+        (_, A::Delete { orphaned: false }) => refuse(REMOVED_WITH_SPEC),
+        (_, A::Feedback { running: true } | A::Cancel { running: true }) => Ok(()),
+        (_, A::Cancel { running: false }) => refuse(NO_RUN_TO_CANCEL),
+        (TaskKind::SpecTask, A::Feedback { running: false }) => refuse(RETRY_ON_SPEC),
+        (TaskKind::SpecTask, A::RequestChanges | A::Approve | A::PrOutcome) => refuse(CHAIN_OWNED),
+        (TaskKind::SpecPr, A::RequestChanges) => refuse(CHANGES_IN_CHAT),
+        (TaskKind::SpecPr, A::Feedback { running: false } | A::Approve)
+            if task.status != TaskStatus::AwaitingReview =>
+        {
+            refuse(&format!("The PR card is not awaiting review (status: {}).", task.status))
+        }
+        (TaskKind::SpecPr, A::Feedback { running: false } | A::Approve | A::PrOutcome) => Ok(()),
+    }
+}
+
+/// [`guard_spec_task`] for a delete: a spec chain card is orphaned when it has
+/// no spec, or its spec is gone.
+pub(crate) async fn guard_delete(state: &AppState, task: &Task) -> Result<(), AppError> {
+    let orphaned = match (task.kind, task.spec_id.clone()) {
+        (TaskKind::Standard, _) | (_, None) => true,
+        (_, Some(spec_id)) => match state
+            .db
+            .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
+            .await
+        {
+            Ok(_) => false,
+            Err(AppError::NotFound(_)) => true,
+            Err(e) => return Err(e),
+        },
+    };
+    guard_spec_task(task, TaskAction::Delete { orphaned })
+}
+
+/// The changes of a spec chain card: only what its runs stored (between
+/// commits), else none. Never the working tree: the checkout is the user's,
+/// and their own edits must not show as the agent's work.
+pub(crate) fn spec_changes(task: &Task) -> serde_json::Value {
+    task.changes_data
+        .as_deref()
+        .and_then(|stored| serde_json::from_str::<serde_json::Value>(stored).ok())
+        .filter(|changes| changes.get("files").is_some_and(|files| files.is_array()))
+        .unwrap_or_else(|| json!({ "files": [], "diff": "" }))
+}
+
+/// The user's chat message as the task's log stores it. It is stored, not
+/// broadcast: the dashboard shows its own message optimistically.
+pub(crate) fn user_chat_event(message: &str) -> SSEEvent {
+    SSEEvent {
+        event_type: SSEEventType::ChatMessage,
+        data: json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "role": "user",
+            "content": message,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        }),
+    }
+}
+
+/// The answer to a change request on the PR card.
+pub(crate) fn changes_requested_body() -> serde_json::Value {
+    json!({
+        "status": "agent_resumed",
+        "message": "Agent started on your change request",
+    })
+}
+
+/// Cancel on a spec chain card: only its running agent is stopped. The run's
+/// completion records the outcome (a spec task `canceled`, which stops its
+/// chain; the PR card back in review), so no status is written here.
+pub(crate) async fn cancel_chain_run(state: &AppState, task: &Task) -> Result<serde_json::Value, AppError> {
+    let running = state.agent_service.is_running(&task.id).await;
+    guard_spec_task(task, TaskAction::Cancel { running })?;
+    state
+        .agent_service
+        .cancel_agent(&task.id)
+        .await
+        .map_err(|_| AppError::Conflict(NO_RUN_TO_CANCEL.to_string()))?;
+    Ok(json!({
+        "status": "cancel_requested",
+        "message": "The agent is stopping. The card updates when its run ends.",
+    }))
+}
+
+/// pr-merged / pr-closed, for the routes and the MCP tools: the task is
+/// `done` or `canceled`. The spec PR card also closes its spec (`ready` when
+/// merged, else `cancelled`) in the same transaction
+/// (`spec_chain_service::record_pr_outcome`).
+pub(crate) async fn mark_pr_outcome(state: &AppState, id: &str, merged: bool) -> Result<serde_json::Value, AppError> {
+    let task = load_task(state, id).await?;
+    guard_spec_task(&task, TaskAction::PrOutcome)?;
+    let status = if merged { TaskStatus::Done } else { TaskStatus::Canceled };
+    let (task_id, kind) = (id.to_string(), task.kind);
+    state
+        .db
+        .call(move |conn| match kind {
+            TaskKind::SpecPr => spec_chain_service::record_pr_outcome(conn, &task_id, merged),
+            _ => task_service::update_task(
+                conn,
+                &task_id,
+                &UpdateTaskInput {
+                    status: Some(status),
+                    ..Default::default()
+                },
+            )
+            .map(|_| ()),
+        })
+        .await?;
+
+    state.data_emitter.emit_change("task", "updated", Some(id));
+    if kind == TaskKind::SpecPr {
+        if let Some(spec_id) = task.spec_id.as_deref() {
+            state.data_emitter.emit_change("spec", "updated", Some(spec_id));
+        }
+    }
+    Ok(if merged {
+        json!({ "status": "done", "message": "PR marked as merged." })
+    } else {
+        json!({ "status": "canceled", "message": "PR marked as closed." })
+    })
+}
+
+async fn load_task(state: &AppState, id: &str) -> Result<Task, AppError> {
+    let id = id.to_string();
+    state
+        .db
+        .call(move |conn| task_service::get_task_by_id(conn, &id))
+        .await
 }
 
 // ============================================================================
@@ -192,6 +389,7 @@ async fn update_task(
         input.agent_model.as_ref().and_then(|m| m.as_deref()),
         input.agent_effort.as_ref().and_then(|e| e.as_deref()),
     )?;
+    guard_spec_task(&load_task(&state, &id).await?, TaskAction::Update)?;
 
     let task_id = id.clone();
     let task = state
@@ -211,6 +409,8 @@ async fn update_task(
 /// Also cancels any running agent and removes the task's own worktree.
 /// It never touches the repository's local checkout: that directory is the
 /// user's, and may hold uncommitted work that has nothing to do with the task.
+/// A spec chain card is removed with its spec (409), unless it is orphaned;
+/// then only its row goes: it never had a worktree, so no git command runs.
 async fn delete_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -218,11 +418,10 @@ async fn delete_task(
     info!(id = %id, "DELETE /tasks/:id");
 
     // 1. Load task to get repository info for cleanup
-    let task_id = id.clone();
-    let task = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
-        .await;
+    let task = load_task(&state, &id).await;
+    if let Ok(task) = &task {
+        guard_delete(&state, task).await?;
+    }
 
     // 2. Cancel running agent if any
     if state.agent_service.is_running(&id).await {
@@ -235,7 +434,7 @@ async fn delete_task(
     //    is nothing of the task's to revert in the local checkout. Never run
     //    `checkout -- .` or `clean` there: it would destroy the user's own
     //    uncommitted work. Same behaviour as the MCP `delete_task` tool.
-    if task.is_ok() {
+    if task.is_ok_and(|task| task.kind == TaskKind::Standard) {
         let git_service = Arc::clone(&state.git_service);
         let task_id = id.clone();
         tokio::spawn(async move {
@@ -277,11 +476,8 @@ async fn execute_task(
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /tasks/:id/execute");
 
-    let task_id = id.clone();
-    let task = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
-        .await?;
+    let task = load_task(&state, &id).await?;
+    guard_spec_task(&task, TaskAction::Run)?;
 
     // Validate status
     let valid_statuses = [
@@ -382,7 +578,10 @@ async fn execute_task(
 ///
 /// If the agent is running, sends the message directly to its stdin.
 /// If the agent is NOT running, resumes the agent with the message as context
-/// (matching the TypeScript server behavior).
+/// (matching the TypeScript server behavior). For a spec chain card with no
+/// agent running: the PR card awaiting review takes it as a change request
+/// (`spec_chain::request_pr_changes`); a spec task refuses it (Retry on the
+/// spec runs it again).
 async fn send_feedback(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -398,22 +597,14 @@ async fn send_feedback(
     // Build the user chat event for history storage.
     // We use store_event (not emit) because the frontend already shows user messages
     // optimistically. Broadcasting would cause duplicates in the chat UI.
-    let user_chat_event = SSEEvent {
-        event_type: SSEEventType::ChatMessage,
-        data: json!({
-            "id": uuid::Uuid::new_v4().to_string(),
-            "role": "user",
-            "content": message,
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-        }),
-    };
+    let chat_event = user_chat_event(&message);
 
     // If agent is running, send feedback directly
     if state.agent_service.is_running(&id).await {
         state.agent_service.send_feedback(&id, &message).await?;
 
         // Store user message in history for replay (don't broadcast)
-        state.sse_emitter.store_event(&id, user_chat_event).await;
+        state.sse_emitter.store_event(&id, chat_event).await;
 
         state
             .data_emitter
@@ -423,11 +614,12 @@ async fn send_feedback(
     }
 
     // Agent is NOT running — resume the agent with the user's message
-    let task_id = id.clone();
-    let task = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
-        .await?;
+    let task = load_task(&state, &id).await?;
+    guard_spec_task(&task, TaskAction::Feedback { running: false })?;
+    if task.kind == TaskKind::SpecPr {
+        spec_chain::request_pr_changes(&state, &task, &message).await?;
+        return Ok(Json(changes_requested_body()));
+    }
 
     // Don't allow resume for terminal/draft statuses
     let terminal = [TaskStatus::Done, TaskStatus::Failed, TaskStatus::Draft];
@@ -439,7 +631,7 @@ async fn send_feedback(
     }
 
     // Store user message in history for replay (don't broadcast)
-    state.sse_emitter.store_event(&id, user_chat_event).await;
+    state.sse_emitter.store_event(&id, chat_event).await;
 
     // Update status to planning so startAgent accepts it
     let task_id = id.clone();
@@ -509,11 +701,17 @@ async fn send_feedback(
 /// POST /api/tasks/:id/cancel - Cancel task execution.
 ///
 /// Updates the task status to `canceled` and emits SSE error + data-change events.
+/// A spec chain card only has its running agent stopped ([`cancel_chain_run`]).
 async fn cancel_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /tasks/:id/cancel");
+
+    let task = load_task(&state, &id).await?;
+    if task.kind != TaskKind::Standard {
+        return Ok(Json(cancel_chain_run(&state, &task).await?));
+    }
 
     let task_id = id.clone();
     let update = UpdateTaskInput {
@@ -550,11 +748,11 @@ async fn approve_task(
     info!(id = %id, "POST /tasks/:id/approve");
 
     // 1. Load task & validate status
-    let task_id = id.clone();
-    let task = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
-        .await?;
+    let task = load_task(&state, &id).await?;
+    guard_spec_task(&task, TaskAction::Approve)?;
+    if task.kind == TaskKind::SpecPr {
+        return create_spec_pr(&state, task).await;
+    }
 
     if task.status != TaskStatus::AwaitingReview && task.status != TaskStatus::Review {
         return Err(AppError::Validation(format!(
@@ -884,75 +1082,9 @@ pub async fn push_and_create_pr(
     );
 
     // 9. Create PR/MR based on provider
-    let is_gitlab = crate::services::gitlab_service::is_gitlab_url(&pr_repo_url);
-
     let pr_result: Result<(String, i64), AppError> = async {
-        if is_gitlab {
-            state
-                .sse_emitter
-                .emit_log(&id, "info", "Creating GitLab Merge Request", None)
-                .await;
-
-            let gl_token = state
-                .db
-                .call(|conn| crate::services::secrets_service::get_gitlab_credentials(conn))
-                .await
-                .map_err(|e| AppError::Internal(anyhow::anyhow!(
-                    "Failed to read GitLab token (you may need to re-save it in Settings > Connections): {e}"
-                )))?
-                .ok_or_else(|| AppError::Validation(
-                    "GitLab token not configured. Set it in Settings > Connections.".to_string(),
-                ))?;
-
-            let mr = crate::services::gitlab_service::create_merge_request(
-                &gl_token,
-                &pr_repo_url,
-                &branch_name,
-                &target_branch,
-                &task.title,
-                &pr_body,
-            )
-            .await?;
-
-            Ok((mr.url, mr.number))
-        } else {
-            state
-                .sse_emitter
-                .emit_log(&id, "info", "Creating GitHub Pull Request", None)
-                .await;
-
-            let gh_token = state
-                .db
-                .call(|conn| crate::services::secrets_service::get_github_credentials(conn))
-                .await
-                .map_err(|e| AppError::Internal(anyhow::anyhow!(
-                    "Failed to read GitHub token (you may need to re-save it in Settings > Connections): {e}"
-                )))?
-                .ok_or_else(|| AppError::Validation(
-                    "GitHub token not configured. Set it in Settings > Connections.".to_string(),
-                ))?;
-
-            // Parse owner/repo from URL
-            let re = regex_lite::Regex::new(r"github\.com[/:]([^/]+)/([^/\s.]+)").unwrap();
-            let caps = re.captures(&pr_repo_url).ok_or_else(|| {
-                AppError::Validation(format!("Cannot parse GitHub owner/repo from URL: {pr_repo_url}"))
-            })?;
-            let owner = caps.get(1).unwrap().as_str();
-            let repo = caps.get(2).unwrap().as_str().trim_end_matches(".git");
-
-            let pr = crate::services::github_service::create_pull_request(
-                &gh_token,
-                owner,
-                repo,
-                &branch_name,
-                &target_branch,
-                &task.title,
-                &pr_body,
-            )
-            .await?;
-
-            Ok((pr.html_url, pr.number))
-        }
+        let target = pr_target(&state, &pr_repo_url).await?;
+        open_pr(&state, &id, &target, &branch_name, &target_branch, &task.title, &pr_body).await
     }
     .await;
 
@@ -1002,6 +1134,244 @@ pub async fn push_and_create_pr(
     }
 }
 
+/// Where a PR is created, read from the repository's remote URL.
+#[derive(Debug, PartialEq, Eq)]
+enum PrProvider {
+    /// A GitLab merge request on this (credential-free) repository URL.
+    GitLab { url: String },
+    /// A GitHub pull request on `owner/repo`.
+    GitHub { owner: String, repo: String },
+}
+
+/// The provider of a credential-free `repo_url`: GitLab when it names
+/// gitlab.com, else GitHub. Either way the owner and repository must parse
+/// from it, with the errors PR creation has always given.
+fn pr_provider(repo_url: &str) -> Result<PrProvider, AppError> {
+    if crate::services::gitlab_service::is_gitlab_url(repo_url) {
+        crate::services::gitlab_service::parse_gitlab_url(repo_url)?;
+        return Ok(PrProvider::GitLab { url: repo_url.to_string() });
+    }
+    let re = regex_lite::Regex::new(r"github\.com[/:]([^/]+)/([^/\s.]+)").unwrap();
+    let caps = re.captures(repo_url).ok_or_else(|| {
+        AppError::Validation(format!("Cannot parse GitHub owner/repo from URL: {repo_url}"))
+    })?;
+    Ok(PrProvider::GitHub {
+        owner: caps[1].to_string(),
+        repo: caps[2].trim_end_matches(".git").to_string(),
+    })
+}
+
+/// A provider and its token (Settings > Connections): everything a PR needs
+/// besides its content. Never logged: it holds the token.
+struct PrTarget {
+    provider: PrProvider,
+    token: String,
+}
+
+/// Parses the provider of `repo_url` and reads its token. Fails, before
+/// anything is pushed, when either is missing.
+async fn pr_target(state: &AppState, repo_url: &str) -> Result<PrTarget, AppError> {
+    let provider = pr_provider(repo_url)?;
+    let token = match provider {
+        PrProvider::GitLab { .. } => state
+            .db
+            .call(|conn| crate::services::secrets_service::get_gitlab_credentials(conn))
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(
+                "Failed to read GitLab token (you may need to re-save it in Settings > Connections): {e}"
+            )))?
+            .ok_or_else(|| AppError::Validation(
+                "GitLab token not configured. Set it in Settings > Connections.".to_string(),
+            ))?,
+        PrProvider::GitHub { .. } => state
+            .db
+            .call(|conn| crate::services::secrets_service::get_github_credentials(conn))
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(
+                "Failed to read GitHub token (you may need to re-save it in Settings > Connections): {e}"
+            )))?
+            .ok_or_else(|| AppError::Validation(
+                "GitHub token not configured. Set it in Settings > Connections.".to_string(),
+            ))?,
+    };
+    Ok(PrTarget { provider, token })
+}
+
+/// Opens the PR (GitHub) or MR (GitLab) from `head` into `base`, logged on
+/// `task_id`'s stream. Returns its url and number. Both PR paths (a task's
+/// worktree and a spec's branch) create it here.
+async fn open_pr(
+    state: &AppState,
+    task_id: &str,
+    target: &PrTarget,
+    head: &str,
+    base: &str,
+    title: &str,
+    body: &str,
+) -> Result<(String, i64), AppError> {
+    match &target.provider {
+        PrProvider::GitLab { url } => {
+            state
+                .sse_emitter
+                .emit_log(task_id, "info", "Creating GitLab Merge Request", None)
+                .await;
+            let mr = crate::services::gitlab_service::create_merge_request(
+                &target.token, url, head, base, title, body,
+            )
+            .await?;
+            Ok((mr.url, mr.number))
+        }
+        PrProvider::GitHub { owner, repo } => {
+            state
+                .sse_emitter
+                .emit_log(task_id, "info", "Creating GitHub Pull Request", None)
+                .await;
+            let pr = crate::services::github_service::create_pull_request(
+                &target.token, owner, repo, head, base, title, body,
+            )
+            .await?;
+            Ok((pr.html_url, pr.number))
+        }
+    }
+}
+
+/// Approve on the spec PR card (awaiting review, see [`guard_spec_task`]):
+/// pushes the spec branch by name and opens its PR into the spec's base
+/// branch. The checkout is never merged into, committed to or reconfigured.
+///
+/// Refuses, changing nothing, when [`spec_chain::ensure_pr_checkout`] does
+/// (`CHAIN_RUNNING`, no checkout, `WRONG_BRANCH` / `HEAD_MOVED` /
+/// `DIRTY_TREE`) or the card can't be claimed (409). Then the card is
+/// `approved` and, in order: `origin` must be a GitHub or GitLab repository
+/// whose token is set; the branch is pushed; the PR is opened. Success: the
+/// card is `pr_created` with the PR's url and number. Any failure: the card
+/// returns to `awaiting_review` with the error (nothing was pushed when the
+/// provider or token is wrong).
+pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<serde_json::Value>, AppError> {
+    let id = card.id.clone();
+    let spec_id = card
+        .spec_id
+        .clone()
+        .ok_or_else(|| AppError::Conflict("The PR card has no spec.".to_string()))?;
+    let chain = spec_chain::load_chain(state, &spec_id).await?;
+    spec_chain::ensure_pr_checkout(state, &chain).await?;
+    let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
+    let base = chain
+        .spec
+        .base_branch
+        .clone()
+        .ok_or_else(|| AppError::Conflict("The spec has no base branch.".to_string()))?;
+
+    let card_id = id.clone();
+    state
+        .db
+        .call(move |conn| spec_chain_service::begin_pr_creation(conn, &card_id))
+        .await?;
+    state.sse_emitter.emit_status(&id, "approved").await;
+    state.data_emitter.emit_change("task", "updated", Some(&id));
+
+    let opened: Result<(String, i64), AppError> = async {
+        let origin = checkout_git::origin_url(repo)
+            .await?
+            .ok_or_else(|| AppError::Validation(NO_ORIGIN.to_string()))?;
+        let repo_url = crate::services::gitlab_service::strip_credentials_from_url(&origin);
+        let target = pr_target(state, &repo_url).await?;
+        let sid = spec_id.clone();
+        let tasks = state
+            .db
+            .call(move |conn| task_service::list_spec_tasks(conn, &sid))
+            .await?;
+        state
+            .sse_emitter
+            .emit_log(&id, "info", &format!("Pushing {branch} to origin"), None)
+            .await;
+        checkout_git::push_branch(repo, branch).await?;
+        open_pr(state, &id, &target, branch, &base, &card.title, &spec_pr_body(&card, &tasks)).await
+    }
+    .await;
+
+    match opened {
+        Ok((pr_url, pr_number)) => {
+            let (task_id, url) = (id.clone(), pr_url.clone());
+            state
+                .db
+                .call(move |conn| {
+                    task_service::update_task(
+                        conn,
+                        &task_id,
+                        &UpdateTaskInput {
+                            status: Some(TaskStatus::PrCreated),
+                            pr_url: Some(Some(url)),
+                            pr_number: Some(Some(pr_number)),
+                            error: Some(None),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .await?;
+            state
+                .sse_emitter
+                .emit_log(&id, "info", &format!("PR created: {pr_url}"), None)
+                .await;
+            state
+                .sse_emitter
+                .emit_complete(&id, Some(&pr_url), Some(&format!("PR #{pr_number} created.")))
+                .await;
+            state.sse_emitter.emit_status(&id, "pr_created").await;
+            state.data_emitter.emit_change("task", "updated", Some(&id));
+            state.data_emitter.emit_change("spec", "updated", Some(&spec_id));
+            Ok(Json(json!({ "status": "approved", "pr_url": pr_url })))
+        }
+        Err(e) => {
+            let err_msg = format!("Failed to create PR: {e}");
+            warn!(task_id = %id, error = %err_msg, "Spec PR not created");
+            revert_to_awaiting_review(state, &id, &err_msg).await;
+            state.data_emitter.emit_change("task", "updated", Some(&id));
+            Err(AppError::Internal(anyhow::anyhow!(err_msg)))
+        }
+    }
+}
+
+/// The body of a spec's PR: its tasks with their commits, then what the
+/// verification found.
+fn spec_pr_body(card: &Task, tasks: &[Task]) -> String {
+    let listed: Vec<String> = tasks
+        .iter()
+        .filter(|t| t.kind == TaskKind::SpecTask)
+        .map(|t| {
+            let label = t.spec_order.map(|order| format!("T{order:03}")).unwrap_or_default();
+            let sha = t
+                .commit_sha
+                .as_deref()
+                .map(|sha| sha.get(..7).unwrap_or(sha))
+                .unwrap_or("not committed");
+            format!("- {label} · {} (`{sha}`)", t.title)
+        })
+        .collect();
+    let checks = match &card.verification {
+        Some(v) => {
+            let notes = v.notes.trim();
+            if notes.is_empty() {
+                format!("**Result:** {} · **Tests:** {}", v.result, v.tests)
+            } else {
+                format!("**Result:** {} · **Tests:** {}\n\n{notes}", v.result, v.tests)
+            }
+        }
+        None => "No verification was recorded.".to_string(),
+    };
+    format!(
+        "## Summary\n\n\
+         This PR was generated by Agent Board from a spec: one commit per task, on the spec branch.\n\n\
+         ## Tasks\n\n\
+         {}\n\n\
+         ## Verification\n\n\
+         {checks}\n\n\
+         ---\n\
+         *Generated by Agent Board*\n",
+        listed.join("\n")
+    )
+}
+
 /// Reverts a task to `awaiting_review` after a PR creation failure.
 async fn revert_to_awaiting_review(state: &AppState, task_id: &str, error_msg: &str) {
     let tid = task_id.to_string();
@@ -1045,6 +1415,7 @@ async fn request_changes(
         .feedback
         .filter(|f| !f.is_empty())
         .ok_or_else(|| AppError::Validation("Feedback is required".to_string()))?;
+    guard_spec_task(&load_task(&state, &id).await?, TaskAction::RequestChanges)?;
 
     let task_id = id.clone();
     let update = UpdateTaskInput {
@@ -1069,15 +1440,20 @@ async fn request_changes(
     })))
 }
 
-/// POST /api/tasks/:id/approve-plan - STUB (Agent System, Phase 4).
-async fn approve_plan_stub() -> impl IntoResponse {
-    (
+/// POST /api/tasks/:id/approve-plan - STUB (Agent System, Phase 4). A spec
+/// chain card is refused first.
+async fn approve_plan_stub(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    guard_spec_task(&load_task(&state, &id).await?, TaskAction::Run)?;
+    Ok((
         StatusCode::NOT_IMPLEMENTED,
         Json(json!({
             "error": "Not Implemented",
             "message": "Plan approval requires Agent service (Phase 4)"
         })),
-    )
+    ))
 }
 
 /// GET /api/tasks/:id/logs - SSE stream of task log events.
@@ -1257,15 +1633,15 @@ async fn task_logs_stream(
 ///
 /// First tries persisted `changes_data` from the DB, then falls back to
 /// reading the live workspace directory (matching the TS server behavior).
+/// A spec chain card only ever returns what it stored ([`spec_changes`]).
 async fn get_changes(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    let task_id = id.clone();
-    let task = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
-        .await?;
+    let task = load_task(&state, &id).await?;
+    if task.kind != TaskKind::Standard {
+        return Ok(Json(spec_changes(&task)).into_response());
+    }
 
     // 1. Try persisted changes_data from DB
     if let Some(ref changes_json) = task.changes_data {
@@ -1550,60 +1926,24 @@ async fn read_file_at_ref(workspace_path: &std::path::Path, file_path: &str, git
     }
 }
 
-/// POST /api/tasks/:id/pr-merged - Mark PR as merged, set status to done.
+/// POST /api/tasks/:id/pr-merged - Mark PR as merged, set status to done
+/// (a spec PR card also closes its spec, see [`mark_pr_outcome`]).
 async fn pr_merged(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /tasks/:id/pr-merged");
-
-    let task_id = id.clone();
-    let update = UpdateTaskInput {
-        status: Some(TaskStatus::Done),
-        ..Default::default()
-    };
-
-    state
-        .db
-        .call(move |conn| task_service::update_task(conn, &task_id, &update))
-        .await?;
-
-    state
-        .data_emitter
-        .emit_change("task", "updated", Some(&id));
-
-    Ok(Json(json!({
-        "status": "done",
-        "message": "PR marked as merged."
-    })))
+    Ok(Json(mark_pr_outcome(&state, &id, true).await?))
 }
 
-/// POST /api/tasks/:id/pr-closed - Mark PR as closed, set status to canceled.
+/// POST /api/tasks/:id/pr-closed - Mark PR as closed, set status to canceled
+/// (a spec PR card also closes its spec, see [`mark_pr_outcome`]).
 async fn pr_closed(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /tasks/:id/pr-closed");
-
-    let task_id = id.clone();
-    let update = UpdateTaskInput {
-        status: Some(TaskStatus::Canceled),
-        ..Default::default()
-    };
-
-    state
-        .db
-        .call(move |conn| task_service::update_task(conn, &task_id, &update))
-        .await?;
-
-    state
-        .data_emitter
-        .emit_change("task", "updated", Some(&id));
-
-    Ok(Json(json!({
-        "status": "canceled",
-        "message": "PR marked as closed."
-    })))
+    Ok(Json(mark_pr_outcome(&state, &id, false).await?))
 }
 
 /// POST /api/tasks/:id/start - Start task execution directly (chat mode).
@@ -1617,11 +1957,8 @@ async fn start_task(
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /tasks/:id/start");
 
-    let task_id = id.clone();
-    let task = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
-        .await?;
+    let task = load_task(&state, &id).await?;
+    guard_spec_task(&task, TaskAction::Run)?;
 
     // Validate status - only draft or failed
     if task.status != TaskStatus::Draft && task.status != TaskStatus::Failed {
@@ -1712,15 +2049,20 @@ async fn start_task(
     Ok(Json(json!({ "status": "started", "message": "Agent started" })))
 }
 
-/// POST /api/tasks/:id/extend - STUB (Agent System, Phase 4).
-async fn extend_stub() -> impl IntoResponse {
-    (
+/// POST /api/tasks/:id/extend - STUB (Agent System, Phase 4). A spec chain
+/// card is refused first.
+async fn extend_stub(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    guard_spec_task(&load_task(&state, &id).await?, TaskAction::Run)?;
+    Ok((
         StatusCode::NOT_IMPLEMENTED,
         Json(json!({
             "error": "Not Implemented",
             "message": "Timeout extension requires Agent service (Phase 4)"
         })),
-    )
+    ))
 }
 
 /// POST /api/tasks/:id/cleanup-worktree - STUB (Git service, Phase 3).
@@ -1741,11 +2083,8 @@ async fn open_editor(
     info!(id = %id, "POST /tasks/:id/open-editor");
 
     // 1. Load task
-    let task_id = id.clone();
-    let task = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
-        .await?;
+    let task = load_task(&state, &id).await?;
+    guard_spec_task(&task, TaskAction::ResolveConflicts)?;
 
     // 2. Validate status
     if task.status != TaskStatus::MergeConflicts {
@@ -1817,11 +2156,8 @@ async fn resolve_conflicts(
     info!(id = %id, "POST /tasks/:id/resolve-conflicts");
 
     // 1. Load task & validate status
-    let task_id = id.clone();
-    let task = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
-        .await?;
+    let task = load_task(&state, &id).await?;
+    guard_spec_task(&task, TaskAction::ResolveConflicts)?;
 
     if task.status != TaskStatus::MergeConflicts {
         return Err(AppError::Validation(format!(
@@ -2300,4 +2636,179 @@ async fn deprecated_gone() -> impl IntoResponse {
             "message": "This endpoint has been removed. Use the two-agent workflow instead."
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::task::{SpecPrVerification, Task, TaskKind};
+
+    const CHAIN: &str = "This task belongs to a spec chain. Use Retry on the spec.";
+
+    fn task(kind: TaskKind, status: TaskStatus) -> Task {
+        serde_json::from_value(json!({
+            "id": "t1",
+            "title": "Task 1",
+            "description": "",
+            "repo_url": "",
+            "target_branch": "main",
+            "context_files": [],
+            "was_spec_edited": false,
+            "kind": kind,
+            "touches": [],
+            "extra_files": [],
+            "status": status,
+            "created_at": "",
+            "updated_at": "",
+        }))
+        .unwrap()
+    }
+
+    /// The guard's refusal message, or `None` when it lets the action through.
+    fn refusal(task: &Task, action: TaskAction) -> Option<String> {
+        match guard_spec_task(task, action) {
+            Ok(()) => None,
+            Err(AppError::Conflict(message)) => Some(message),
+            Err(other) => panic!("{action:?}: not a conflict: {other}"),
+        }
+    }
+
+    fn every_action() -> Vec<TaskAction> {
+        vec![
+            TaskAction::Update,
+            TaskAction::Run,
+            TaskAction::Delete { orphaned: false },
+            TaskAction::Delete { orphaned: true },
+            TaskAction::ResolveConflicts,
+            TaskAction::RequestChanges,
+            TaskAction::Feedback { running: true },
+            TaskAction::Feedback { running: false },
+            TaskAction::Cancel { running: true },
+            TaskAction::Cancel { running: false },
+            TaskAction::Approve,
+            TaskAction::PrOutcome,
+        ]
+    }
+
+    #[test]
+    fn standard_tasks_pass_every_guard() {
+        for status in [TaskStatus::Draft, TaskStatus::Coding, TaskStatus::AwaitingReview, TaskStatus::PrCreated] {
+            let standard = task(TaskKind::Standard, status);
+            for action in every_action() {
+                assert_eq!(refusal(&standard, action), None, "{action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn spec_cards_refuse_what_their_chain_owns() {
+        for kind in [TaskKind::SpecTask, TaskKind::SpecPr] {
+            let card = task(kind, TaskStatus::AwaitingReview);
+            assert_eq!(refusal(&card, TaskAction::Update).as_deref(), Some("Spec tasks are managed by their spec."));
+            assert_eq!(refusal(&card, TaskAction::Run).as_deref(), Some(CHAIN), "{kind}");
+            assert_eq!(refusal(&card, TaskAction::ResolveConflicts).as_deref(), Some(CHAIN), "{kind}");
+            assert_eq!(
+                refusal(&card, TaskAction::Delete { orphaned: false }).as_deref(),
+                Some("Spec tasks are removed with their spec.")
+            );
+            assert_eq!(refusal(&card, TaskAction::Delete { orphaned: true }), None, "{kind}");
+            // A running agent takes feedback and cancel as before.
+            assert_eq!(refusal(&card, TaskAction::Feedback { running: true }), None, "{kind}");
+            assert_eq!(refusal(&card, TaskAction::Cancel { running: true }), None, "{kind}");
+            assert!(refusal(&card, TaskAction::Cancel { running: false }).is_some(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_spec_task_takes_no_review_actions() {
+        for status in [TaskStatus::Failed, TaskStatus::Done, TaskStatus::AwaitingReview] {
+            let spec_task = task(TaskKind::SpecTask, status);
+            assert_eq!(
+                refusal(&spec_task, TaskAction::Feedback { running: false }).as_deref(),
+                Some("Use Retry on the spec.")
+            );
+            for action in [TaskAction::RequestChanges, TaskAction::Approve, TaskAction::PrOutcome] {
+                assert_eq!(refusal(&spec_task, action).as_deref(), Some(CHAIN), "{action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pr_card_takes_review_actions_while_it_awaits_review() {
+        let card = task(TaskKind::SpecPr, TaskStatus::AwaitingReview);
+        assert_eq!(
+            refusal(&card, TaskAction::RequestChanges).as_deref(),
+            Some("Send the change request in the chat before creating the PR.")
+        );
+        assert_eq!(refusal(&card, TaskAction::Feedback { running: false }), None);
+        assert_eq!(refusal(&card, TaskAction::Approve), None);
+        assert_eq!(refusal(&card, TaskAction::PrOutcome), None);
+
+        let created = task(TaskKind::SpecPr, TaskStatus::PrCreated);
+        for action in [TaskAction::Feedback { running: false }, TaskAction::Approve] {
+            assert_eq!(
+                refusal(&created, action).as_deref(),
+                Some("The PR card is not awaiting review (status: pr_created)."),
+                "{action:?}"
+            );
+        }
+        // Its PR's outcome: the service checks the card's status atomically.
+        assert_eq!(refusal(&created, TaskAction::PrOutcome), None);
+    }
+
+    #[test]
+    fn pr_provider_parses_github_and_gitlab_urls_as_before() {
+        for url in ["https://github.com/acme/app.git", "git@github.com:acme/app.git", "https://github.com/acme/app"] {
+            assert_eq!(
+                pr_provider(url).unwrap(),
+                PrProvider::GitHub { owner: "acme".into(), repo: "app".into() },
+                "{url}"
+            );
+        }
+        assert_eq!(
+            pr_provider("https://gitlab.com/acme/app.git").unwrap(),
+            PrProvider::GitLab { url: "https://gitlab.com/acme/app.git".into() }
+        );
+
+        let not_github = "/tmp/agent-board-git-test-x/origin";
+        match pr_provider(not_github) {
+            Err(AppError::Validation(message)) => {
+                assert_eq!(message, format!("Cannot parse GitHub owner/repo from URL: {not_github}"))
+            }
+            other => panic!("expected the GitHub parse error, got {other:?}"),
+        }
+        assert!(matches!(pr_provider("https://gitlab.com/acme"), Err(AppError::Validation(_))));
+    }
+
+    #[test]
+    fn spec_pr_body_lists_the_tasks_and_the_checks() {
+        let mut card = task(TaskKind::SpecPr, TaskStatus::AwaitingReview);
+        card.title = "Email alerts".into();
+        card.verification = Some(SpecPrVerification {
+            result: "done".into(),
+            tests: "fail".into(),
+            notes: "2 tests fail.".into(),
+            dirty_files: vec![],
+        });
+        let tasks: Vec<Task> = (1..=2)
+            .map(|n| {
+                let mut t = task(TaskKind::SpecTask, TaskStatus::Done);
+                t.title = format!("Task {n}");
+                t.spec_order = Some(n);
+                t.commit_sha = Some(format!("{n}{n}{n}{n}{n}{n}{n}abcdef0123"));
+                t
+            })
+            .chain(std::iter::once(card.clone()))
+            .collect();
+
+        let body = spec_pr_body(&card, &tasks);
+
+        assert!(body.contains("- T001 · Task 1 (`1111111`)\n- T002 · Task 2 (`2222222`)\n"), "{body}");
+        assert!(body.contains("**Result:** done · **Tests:** fail"), "{body}");
+        assert!(body.contains("2 tests fail."), "{body}");
+        assert!(!body.contains("Email alerts ("), "the card is not a task: {body}");
+
+        card.verification = None;
+        assert!(spec_pr_body(&card, &tasks).contains("No verification was recorded."));
+    }
 }
