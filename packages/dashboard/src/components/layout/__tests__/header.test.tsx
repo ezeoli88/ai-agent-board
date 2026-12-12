@@ -4,6 +4,15 @@ import { useSpecUIStore } from '@/features/specs/stores/spec-ui-store'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import { Header } from '../header'
 
+describe('Header height', () => {
+  // The pages below are `100vh - 56px` tall. A border outside the 56px makes the
+  // document 1px taller than the window, and every page gets a scrollbar.
+  it('includes the border', async () => {
+    renderWithRouterProviders(<Header />)
+    expect(await screen.findByRole('banner')).toHaveClass('h-14', 'border-b')
+  })
+})
+
 describe('Header create button', () => {
   it.each([
     ['/specs', '/specs'],

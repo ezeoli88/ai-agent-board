@@ -21,8 +21,9 @@ export function Header() {
   const handleCreate = inSpecs ? openCreateSpec : openCreateTask
 
   return (
-    <header className="sticky top-0 z-50 w-full border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
-      <div className="flex h-14 items-center px-4 md:px-6">
+    // The height is here, with the border: the pages below are `100vh - 56px` tall.
+    <header className="sticky top-0 z-50 h-14 w-full border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
+      <div className="flex h-full items-center px-4 md:px-6">
         {/* Logo */}
         <div className="flex items-center">
           <Link
