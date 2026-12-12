@@ -164,6 +164,36 @@ const cases: Case[] = [
     hint: { text: 'Sent to Tasks', tone: 'success' },
   },
   {
+    name: 'sent chain generating',
+    spec: { stage: 'sent', status: 'generating', branch_name: 'spec/x-1' },
+    steps: ['done', 'done', 'done', 'done'],
+    hint: { text: 'Implementing…', tone: 'info' },
+  },
+  {
+    name: 'sent chain failed',
+    spec: { stage: 'sent', status: 'failed', branch_name: 'spec/x-1' },
+    steps: ['done', 'done', 'done', 'done'],
+    hint: { text: 'A task failed', tone: 'warning' },
+  },
+  {
+    name: 'sent chain cancelled',
+    spec: { stage: 'sent', status: 'cancelled', branch_name: 'spec/x-1' },
+    steps: ['done', 'done', 'done', 'done'],
+    hint: { text: 'Stopped', tone: 'warning' },
+  },
+  {
+    name: 'sent chain ready',
+    spec: { stage: 'sent', status: 'ready', branch_name: 'spec/x-1' },
+    steps: ['done', 'done', 'done', 'done'],
+    hint: { text: 'In review', tone: 'success' },
+  },
+  {
+    name: 'closed cancelled',
+    spec: { stage: 'closed', status: 'cancelled', branch_name: 'spec/x-1' },
+    steps: ['done', 'done', 'done', 'done'],
+    hint: { text: 'Cancelled', tone: 'muted' },
+  },
+  {
     name: 'closed',
     spec: { stage: 'closed', status: 'ready' },
     steps: ['done', 'done', 'done', 'done'],

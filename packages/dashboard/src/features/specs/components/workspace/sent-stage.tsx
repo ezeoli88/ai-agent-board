@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Markdown } from '@/components/shared/markdown'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import type { Spec } from '../../types'
+import { ChainProgress } from './chain-progress'
 
 interface SentStageProps {
   spec: Spec
@@ -19,10 +20,14 @@ export function SentStage({ spec }: SentStageProps) {
   // final_spec is the user's edit; without one, the agent's draft
   const specDocument = spec.final_spec ?? spec.draft_spec
   const taskId = spec.task_id
+  // A spec sent as a chain has a branch; legacy specs keep the single-task view.
+  const isChain = !!spec.branch_name
 
   return (
     <div className="mx-auto w-full max-w-3xl space-y-4">
-      {taskId ? (
+      {isChain ? (
+        <ChainProgress spec={spec} />
+      ) : taskId ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
           <p className="text-sm text-muted-foreground">
             {spec.stage === 'closed' ? 'This spec is done.' : 'This spec was sent to Tasks.'}
