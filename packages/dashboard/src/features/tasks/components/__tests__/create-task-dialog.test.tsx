@@ -8,6 +8,7 @@ import type { AgentEffort, DetectedAgent, Repository } from '@dash-agent/shared'
 import { useTaskUIStore } from '../../stores/task-ui-store'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
 import { CreateTaskDialog } from '../create-task-dialog'
+import { useTasks } from '../../hooks/use-tasks'
 
 // ---------------------------------------------------------------------------
 // Agent fixtures
@@ -869,5 +870,40 @@ describe('CreateTaskDialog', () => {
 
       expect(screen.queryByText(GEMINI_WITH_NOTICE.notice!)).not.toBeInTheDocument()
     })
+  })
+
+  // -------------------------------------------------------------------------
+  // Create & Execute
+  // -------------------------------------------------------------------------
+
+  it('refetches the board once after Create & Execute', async () => {
+    let listGets = 0
+    server.use(
+      http.get('*/api/tasks', () => {
+        listGets++
+        return HttpResponse.json([])
+      }),
+      http.post('*/api/tasks/:id/start', () => HttpResponse.json({ status: 'started' }))
+    )
+    function Board() {
+      useTasks({ repository_id: 'repo-1' })
+      return null
+    }
+    const user = userEvent.setup()
+    renderWithProviders(
+      <>
+        <Board />
+        <CreateTaskDialog />
+      </>
+    )
+    await waitFor(() => expect(listGets).toBe(1))
+
+    await user.type(screen.getByLabelText('What do you need?'), 'Add a date filter')
+    await user.click(screen.getByRole('button', { name: /Create & Execute/i }))
+    await waitFor(() => expect(useTaskUIStore.getState().drawerTaskId).toBe('new-task-1'))
+    // Past the gathered refresh's window, so a late second refetch would show
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    expect(listGets).toBe(2)
   })
 })

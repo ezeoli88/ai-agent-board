@@ -3,6 +3,7 @@ import { act, renderWithRouterProviders, screen, userEvent, waitFor, within } fr
 import { useSpecUIStore } from '@/features/specs/stores/spec-ui-store'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import { useLayoutStore } from '@/stores/layout-store'
+import { animateExits } from '@/test/animate-exits'
 import { Header } from '../header'
 
 /** jsdom has no `matchMedia`. Returns a function that widens the window past `lg`. */
@@ -99,5 +100,18 @@ describe('Mobile navigation', () => {
     widen()
     await expectClosed()
     expect(useLayoutStore.getState().isMobileNavOpen).toBe(false)
+  })
+
+  it('lets the first click after Escape reach the page, while the menu would still be sliding out', async () => {
+    animateExits()
+    const { user } = await openDrawer('/board')
+
+    await user.keyboard('{Escape}')
+    expect(useLayoutStore.getState().isMobileNavOpen).toBe(false)
+
+    // user-event refuses a click on what `pointer-events: none` covers, as the browser does
+    await user.click(screen.getByRole('button', { name: 'New Task' }))
+    expect(useTaskUIStore.getState().isCreateModalOpen).toBe(true)
+    expect(document.body.style.pointerEvents).toBe('')
   })
 })

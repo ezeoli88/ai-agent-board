@@ -123,7 +123,7 @@ const CONFIRM_DIALOGS: Record<ConfirmedAction, ConfirmDialog> = {
     description:
       "This stops the task. The changes made so far stay in the task's own worktree, not in your checkout, until you delete the task. A canceled task has no Retry, but a message in its chat starts the agent again on those changes.",
     confirmLabel: 'Cancel Task',
-    pendingLabel: 'Cancelling...',
+    pendingLabel: 'Canceling...',
     dismissLabel: 'Keep Task',
   },
   delete: {

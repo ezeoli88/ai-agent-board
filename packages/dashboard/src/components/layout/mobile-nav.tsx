@@ -78,36 +78,41 @@ export function MobileNav() {
           <Menu className="h-5 w-5" aria-hidden="true" />
         </Button>
       </SheetTrigger>
-      <SheetContent side="left" className="w-[300px] gap-0 p-0" aria-describedby={undefined}>
-        <SheetHeader className="border-b border-border px-4 py-4">
-          <SheetTitle className="text-left">Navigation</SheetTitle>
-        </SheetHeader>
+      {/* Unmounted as soon as it closes, without its slide-out. While a modal sheet animates out,
+          Radix keeps its overlay and `pointer-events: none` on the page, so a tap in those 300ms
+          did nothing (the same fix as the task drawer's). */}
+      {isMobileNavOpen && (
+        <SheetContent side="left" className="w-[300px] gap-0 p-0" aria-describedby={undefined}>
+          <SheetHeader className="border-b border-border px-4 py-4">
+            <SheetTitle className="text-left">Navigation</SheetTitle>
+          </SheetHeader>
 
-        <div className="flex min-h-0 flex-1 flex-col">
-          {/* Quick action */}
-          <div className="p-3 border-b border-border">
-            <Button onClick={handleCreate} className="w-full h-11" size="lg">
-              <Plus className="h-5 w-5 mr-2" aria-hidden="true" />
-              {label}
-            </Button>
-          </div>
-
-          {/* Main navigation */}
-          <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto p-3" aria-label="Main navigation">
-            <div className="mb-2 px-3 py-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                Menu
-              </h3>
+          <div className="flex min-h-0 flex-1 flex-col">
+            {/* Quick action */}
+            <div className="p-3 border-b border-border">
+              <Button onClick={handleCreate} className="w-full h-11" size="lg">
+                <Plus className="h-5 w-5 mr-2" aria-hidden="true" />
+                {label}
+              </Button>
             </div>
-            {navItems.map(renderNavItem)}
-          </nav>
 
-          {/* Bottom navigation */}
-          <div className="border-t border-border p-3 mt-auto">
-            {bottomNavItems.map(renderNavItem)}
+            {/* Main navigation */}
+            <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto p-3" aria-label="Main navigation">
+              <div className="mb-2 px-3 py-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Menu
+                </h3>
+              </div>
+              {navItems.map(renderNavItem)}
+            </nav>
+
+            {/* Bottom navigation */}
+            <div className="border-t border-border p-3 mt-auto">
+              {bottomNavItems.map(renderNavItem)}
+            </div>
           </div>
-        </div>
-      </SheetContent>
+        </SheetContent>
+      )}
     </Sheet>
   )
 }

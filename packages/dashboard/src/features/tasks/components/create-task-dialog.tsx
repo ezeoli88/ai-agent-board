@@ -16,7 +16,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { useTaskUIStore } from '../stores/task-ui-store'
 import { useCreateTask } from '../hooks/use-create-task'
-import { taskKeys } from '../hooks/query-keys'
+import { invalidateTask } from '../hooks/invalidate-task'
 import { tasksApi } from '@/lib/api-client'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
 import { useDetectedAgents } from '@/features/setup/hooks/use-detected-agents'
@@ -129,8 +129,9 @@ export function CreateTaskDialog() {
       // Start the task immediately (draft tasks need /start, not /execute)
       await tasksApi.start(task.id);
 
-      // Invalidate queries so the board reflects the new status
-      await queryClient.invalidateQueries({ queryKey: taskKeys.all });
+      // So the board shows the new status: gathered with the creation's own refresh and the
+      // server's events for this change, it refetches once
+      await invalidateTask(queryClient, task.id);
 
       toast.success("Task created and executing", {
         description: "The agent is now working on your task.",
