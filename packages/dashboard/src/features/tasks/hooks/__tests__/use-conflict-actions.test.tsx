@@ -417,7 +417,7 @@ describe('approve', () => {
     answer('approve', { error: 'Internal Server Error', message: 'push failed' }, 500)
     const { result, invalidated } = setup(() => useTaskActions('t1'))
     act(() => result.current.approve.mutate())
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Failed to approve task: push failed', READING))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Failed to create the PR: push failed', READING))
     // A refresh waits a moment for the other news of the same change
     await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })

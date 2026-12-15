@@ -186,6 +186,20 @@ pub(crate) fn normalize_line_endings(text: String) -> String {
     }
 }
 
+/// Where the `origin` of a repository registered from this computer points, as
+/// Create PR sees it ([`GitService::local_origin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LocalOrigin {
+    /// A GitHub or GitLab url: Create PR pushes there.
+    Hosted(String),
+    /// No `origin` remote.
+    Missing,
+    /// Another folder on this computer.
+    LocalPath(String),
+    /// A host Agent Board can't open PRs on.
+    Unsupported(String),
+}
+
 /// Result of the `setup_worktree` operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupWorktreeResult {
@@ -1806,6 +1820,26 @@ impl GitService {
         worktrees.get(task_id).map(|i| i.bare_repo_path.clone())
     }
 
+    /// Where the `origin` of the repository at `source_path` points. Only reads
+    /// its config (`remote get-url origin`).
+    pub(crate) async fn local_origin(source_path: &Path) -> Result<LocalOrigin, AppError> {
+        let result = Self::exec_git(&["remote", "get-url", "origin"], source_path, None).await?;
+        let remote = if result.exit_code == 0 {
+            result.stdout.trim().to_string()
+        } else {
+            String::new()
+        };
+        Ok(if remote.is_empty() {
+            LocalOrigin::Missing
+        } else if Self::is_local_path_remote(&remote) {
+            LocalOrigin::LocalPath(remote)
+        } else if !remote.contains("github.com") && !remote.contains("gitlab.com") {
+            LocalOrigin::Unsupported(remote)
+        } else {
+            LocalOrigin::Hosted(remote)
+        })
+    }
+
     /// Resolves and validates the remote URL to be used for PR creation.
     /// For local file:// repos, syncs worktree origin from source repo origin.
     pub async fn prepare_worktree_remote_for_pr(
@@ -1826,36 +1860,24 @@ impl GitService {
             )));
         }
 
-        let source_remote_result = Self::exec_git(
-            &["remote", "get-url", "origin"],
-            Path::new(&source_path),
-            None,
-        )
-        .await?;
-
-        let source_remote = if source_remote_result.exit_code == 0 {
-            source_remote_result.stdout.trim().to_string()
-        } else {
-            String::new()
+        let source_remote = match Self::local_origin(Path::new(&source_path)).await? {
+            LocalOrigin::Hosted(remote) => remote,
+            LocalOrigin::Missing => {
+                return Err(AppError::Validation(format!(
+                    "Local repository ({source_path}) does not have a remote origin configured"
+                )));
+            }
+            LocalOrigin::LocalPath(source_remote) => {
+                return Err(AppError::Validation(format!(
+                    "The local repository's origin points to another local path ({source_remote}). Configure a GitHub/GitLab remote."
+                )));
+            }
+            LocalOrigin::Unsupported(source_remote) => {
+                return Err(AppError::Validation(format!(
+                    "Agent Board only supports GitHub/GitLab. Current remote: {source_remote}"
+                )));
+            }
         };
-
-        if source_remote.is_empty() {
-            return Err(AppError::Validation(format!(
-                "Local repository ({source_path}) does not have a remote origin configured"
-            )));
-        }
-
-        if Self::is_local_path_remote(&source_remote) {
-            return Err(AppError::Validation(format!(
-                "The local repository's origin points to another local path ({source_remote}). Configure a GitHub/GitLab remote."
-            )));
-        }
-
-        if !source_remote.contains("github.com") && !source_remote.contains("gitlab.com") {
-            return Err(AppError::Validation(format!(
-                "Agent Board only supports GitHub/GitLab. Current remote: {source_remote}"
-            )));
-        }
 
         // Sync worktree origin
         if current_remote.is_empty() || current_remote.trim() != source_remote {

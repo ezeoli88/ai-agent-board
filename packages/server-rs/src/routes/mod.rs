@@ -15,6 +15,7 @@ pub mod spec_chain;
 pub mod spec_conflicts;
 pub mod spec_runs;
 pub mod specs;
+pub mod task_merge;
 pub mod tasks;
 
 use std::convert::Infallible;

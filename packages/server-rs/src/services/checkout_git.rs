@@ -1,8 +1,8 @@
 //! Git commands the server runs in a user's own checkout (the implement chain).
 //!
-//! This module, with [`super::checkout_merge`], which runs git only through it,
-//! is the only place the server runs git against a checkout. It is deliberately
-//! a short allow-list, for both:
+//! This module, with [`super::checkout_merge`] and [`super::local_merge`], which
+//! run git only through it, is the only place the server runs git against a
+//! checkout. It is deliberately a short allow-list, for all three:
 //!
 //! - `status --porcelain=v1 -z --untracked-files=all`
 //! - the same with `--untracked-files=no --ignore-submodules=dirty`
@@ -29,6 +29,15 @@
 //! - `merge-tree --write-tree`, which merges in memory
 //! - `merge --no-commit --no-ff --no-autostash <sha>`, only through
 //!   [`super::checkout_merge::start_merge`], which the user asks for
+//! - for Merge locally ([`super::local_merge`]), which the user asks for:
+//!   `version`; `worktree list --porcelain -z`; `fetch --no-tags
+//!   --no-write-fetch-head --no-recurse-submodules --no-auto-maintenance
+//!   <task worktree> refs/heads/<branch>`, which writes objects and no ref;
+//!   `commit-tree`, which writes a commit object and moves nothing;
+//!   `update-ref -m <reason> refs/heads/<branch> <new> <old>`, only for a
+//!   branch no working tree has checked out, and only from `<old>`; and
+//!   `merge --ff-only --no-autostash <sha>`, only in a working tree with no
+//!   change to a tracked file
 //!
 //! Nothing here may discard, revert, stash, rebase or delete anything in a
 //! checkout, or change its configuration or remotes. That includes a merge in
@@ -60,7 +69,7 @@ pub(crate) const MERGE_IN_PROGRESS: &str = "MERGE_IN_PROGRESS";
 
 /// Who the server's commits are by: their author and committer name.
 pub(super) const COMMIT_NAME: &str = "Agent Board";
-const AUTHOR_EMAIL: &str = "agent@agent-board.local";
+pub(super) const AUTHOR_EMAIL: &str = "agent@agent-board.local";
 /// Only the server commits with this email, which is how its commits are told
 /// from others ([`unrecorded_commit`]). The author's would not do: standard
 /// tasks write it to a repository's config, so the user's and the agent's own

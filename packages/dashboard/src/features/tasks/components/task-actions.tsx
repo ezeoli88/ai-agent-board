@@ -46,7 +46,7 @@ import {
 } from '@/components/ui/dialog'
 import { toast } from 'sonner'
 import { useBrowserNotifications } from '@/hooks/use-browser-notifications'
-import { useTaskActions } from '../hooks/use-task-actions'
+import { useMergeLocally, useTaskActions } from '../hooks/use-task-actions'
 import { useStartTask } from '../hooks/use-start-task'
 import { useOpenEditor } from '../hooks/use-open-editor'
 import { useStartMerge } from '../hooks/use-start-merge'
@@ -61,6 +61,7 @@ import { OpenEditorButton } from './open-editor-button'
 import { RetryChainDialog } from '@/features/specs/components/workspace/retry-chain-dialog'
 import { canOpenInEditor, isChainTask, isMergeRunning } from '../utils/spec-chain'
 import type { Task, TaskStatus } from '../types'
+import type { MergeLocalInfo } from '@/lib/api-client'
 
 interface TaskActionsProps {
   task: Task
@@ -70,6 +71,7 @@ interface TaskActionsProps {
 type ActionType =
   | 'execute'
   | 'approve'
+  | 'merge_locally'
   | 'approve_plan'
   | 'cancel'
   | 'delete'
@@ -90,7 +92,7 @@ type ActionType =
   | 'run_checks'
 
 /** Actions that ask in a dialog before running. Only these can be destructive. */
-type ConfirmedAction = 'cancel' | 'delete' | 'mark_closed' | 'mark_done'
+type ConfirmedAction = 'cancel' | 'delete' | 'mark_closed' | 'mark_done' | 'merge_locally'
 
 /** Actions whose button opens a link or a dialog instead of running them. */
 type IndirectAction = 'view_pr' | 'edit' | 'request_changes' | 'retry_chain' | ConfirmedAction
@@ -149,6 +151,23 @@ const CONFIRM_DIALOGS: Record<ConfirmedAction, ConfirmDialog> = {
     pendingLabel: 'Marking as done...',
     dismissLabel: 'Keep in Review',
   },
+  merge_locally: {
+    title: 'Merge locally?',
+    description:
+      "This merges the task's branch into its target branch in your local repository. Nothing is pushed, and the task is marked as done.",
+    confirmLabel: 'Merge locally',
+    pendingLabel: 'Merging...',
+    dismissLabel: 'Keep in Review',
+  },
+}
+
+/** Merge locally's dialog, naming what it merges into what, and where. */
+function mergeLocallyDialog(info: Extract<MergeLocalInfo, { available: true }>): ConfirmDialog {
+  const { task_branch, target_branch, repo_path } = info
+  return {
+    ...CONFIRM_DIALOGS.merge_locally,
+    description: `This merges ${task_branch} into ${target_branch} of ${repo_path}. If ${target_branch} is checked out there, its files are updated, so it must have no uncommitted changes. Nothing is pushed, and the task is marked as done.`,
+  }
 }
 
 /** Cancel on the cards of a spec chain, which work in the user's checkout and stay usable afterwards. */
@@ -183,6 +202,19 @@ function confirmDialogFor(type: ConfirmedAction, kind: Task['kind']): ConfirmDia
 
 function asksFirst(action: ActionConfig): action is Extract<ActionConfig, { type: ConfirmedAction }> {
   return action.type in CONFIRM_DIALOGS
+}
+
+/** Takes Create PR's place on a repository with no GitHub or GitLab remote, where Create PR can't work. */
+const MERGE_LOCALLY_ACTION: ActionConfig = {
+  type: 'merge_locally',
+  label: 'Merge locally',
+  icon: <GitMerge className="h-4 w-4" />,
+  variant: 'default',
+}
+
+function withMergeLocally(actions: ActionConfig[], offered: boolean): ActionConfig[] {
+  if (!offered) return actions
+  return actions.map((action) => (action.type === 'approve' ? MERGE_LOCALLY_ACTION : action))
 }
 
 const CANCEL_ACTION: ActionConfig = {
@@ -666,7 +698,8 @@ function RequestChangesDialog({
 
 export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
   const isCompact = variant === 'compact'
-  const actions = getActionsForStatus(task)
+  const mergeLocally = useMergeLocally(task)
+  const actions = withMergeLocally(getActionsForStatus(task), mergeLocally.info !== undefined)
   const { execute, approve, approvePlan, cancel, extend, requestChanges, markPRMerged, markPRClosed, retry, deleteTask } =
     useTaskActions(task.id, task.kind)
   const startTaskMutation = useStartTask()
@@ -688,6 +721,7 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
     running.any ||
     execute.isPending ||
     approve.isPending ||
+    mergeLocally.merge.isPending ||
     approvePlan.isPending ||
     cancel.isPending ||
     deleteTask.isPending ||
@@ -713,6 +747,8 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
         return { handler: () => { requestPermission(); retry.mutate() }, isPending: retry.isPending }
       case 'approve':
         return { handler: () => approve.mutate(), isPending: approve.isPending }
+      case 'merge_locally':
+        return { handler: () => mergeLocally.merge.mutate(), isPending: mergeLocally.merge.isPending }
       case 'approve_plan':
         return { handler: () => approvePlan.mutate(), isPending: approvePlan.isPending }
       case 'cancel':
@@ -777,11 +813,14 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
 
   // Show processing message for approved status (Dev Agent starting)
   if (task.status === 'approved') {
+    // Merge locally holds a standard task in `approved` while it merges
     const working = isMergeRunning(task)
       ? 'Working on the merge...'
-      : task.kind === 'spec_pr'
-        ? 'Creating the pull request...'
-        : 'Dev Agent is starting...'
+      : running.has('merge_locally')
+        ? 'Merging locally...'
+        : task.kind === 'spec_pr'
+          ? 'Creating the pull request...'
+          : 'Dev Agent is starting...'
     const content = (
       <div className="flex items-center gap-2 text-muted-foreground">
         <Loader2 className="h-4 w-4 animate-spin" />
@@ -889,7 +928,10 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
 
       // Action that asks first, with AlertDialog
       if (asksFirst(action)) {
-        const dialog = confirmDialogFor(action.type, task.kind)
+        const dialog =
+          action.type === 'merge_locally' && mergeLocally.info
+            ? mergeLocallyDialog(mergeLocally.info)
+            : confirmDialogFor(action.type, task.kind)
         return (
           <AlertDialog key={action.label}>
             <AlertDialogTrigger asChild>

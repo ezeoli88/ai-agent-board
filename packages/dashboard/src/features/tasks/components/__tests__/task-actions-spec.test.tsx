@@ -31,6 +31,8 @@ vi.mock('../../hooks/use-task-actions', () => ({
     requestChanges: idle, markPRMerged, markPRClosed, retry,
     deleteTask, cleanupWorktree: idle, sendFeedback: idle,
   }),
+  // Only for standard tasks, which are not these
+  useMergeLocally: () => ({ info: undefined, merge: idle }),
 }))
 vi.mock('../../hooks/use-start-task', () => ({ useStartTask: () => start }))
 vi.mock('../../hooks/use-open-editor', () => ({ useOpenEditor: () => openEditor }))

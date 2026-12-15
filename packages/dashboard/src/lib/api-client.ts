@@ -237,6 +237,29 @@ export const apiClient = {
   },
 };
 
+/**
+ * GET /tasks/:id/merge-local. Offered for a standard task in review whose repository was added
+ * from this computer and has no GitHub or GitLab remote, where Create PR can't work.
+ */
+export type MergeLocalInfo =
+  | { available: true; task_branch: string; target_branch: string; repo_path: string }
+  | { available: false; reason: string };
+
+/** POST /tasks/:id/merge-local. A refusal is a 409 whose message says why and what to do. */
+export interface MergeLocallyResponse {
+  status: "done";
+  merge: "fast_forward" | "merge_commit" | "already_merged";
+  /** The target branch's tip after the merge */
+  commit: string;
+  task_branch: string;
+  target_branch: string;
+  repo_path: string;
+  /** The working tree whose files the merge updated, if the target branch is checked out */
+  checkout: string | null;
+  message: string;
+  warnings: string[];
+}
+
 // Standalone tasksApi for use with TanStack Query hooks
 export const tasksApi = {
   getAll: async (filters?: {
@@ -293,6 +316,14 @@ export const tasksApi = {
   /** Approve and create PR (status: awaiting_review/review -> pr_created) */
   approve: (id: string) =>
     apiClient.post<ActionResponse>(`/tasks/${id}/approve`),
+
+  /** Whether Merge locally is offered for a standard task in review, and what into what */
+  mergeLocalInfo: (id: string) =>
+    apiClient.get<MergeLocalInfo>(`/tasks/${id}/merge-local`),
+
+  /** Merge the task's branch into its target branch in the local repository (status: awaiting_review -> done) */
+  mergeLocally: (id: string) =>
+    apiClient.post<MergeLocallyResponse>(`/tasks/${id}/merge-local`),
 
   /** Run the spec PR's checks again on its last commit (status: awaiting_review -> coding) */
   verify: (id: string) => apiClient.post<ActionResponse>(`/tasks/${id}/verify`),

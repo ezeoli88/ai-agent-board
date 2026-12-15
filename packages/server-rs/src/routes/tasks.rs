@@ -40,7 +40,7 @@ use crate::services::agent_service::{self, PendingStart, RunnerOptions};
 use crate::error::AppError;
 use crate::models::task::{CreateTaskInput, Task, TaskKind, TaskStatus, UpdateTaskInput};
 use crate::routes::spec_conflicts::{Mergeable, Resolved};
-use crate::routes::{spec_chain, spec_conflicts};
+use crate::routes::{spec_chain, spec_conflicts, task_merge};
 use crate::services::git_service::GitService;
 use crate::services::spec_chain_service::PrTip;
 use crate::services::{
@@ -102,6 +102,7 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/verify", post(verify_spec_pr))
         .route("/{id}/cancel", post(cancel_task))
         .route("/{id}/approve", post(approve_task))
+        .route("/{id}/merge-local", get(task_merge::merge_local_info).post(task_merge::merge_locally))
         .route("/{id}/request-changes", post(request_changes))
         .route("/{id}/approve-plan", post(approve_plan_stub))
         .route("/{id}/logs", get(task_logs_stream))

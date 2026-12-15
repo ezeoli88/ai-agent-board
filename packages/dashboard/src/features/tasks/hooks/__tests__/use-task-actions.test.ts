@@ -71,6 +71,7 @@ describe('getApproveTaskErrorMessage', () => {
   it('falls back to default message for unknown errors', () => {
     const error = new Error('Unexpected boom')
     const message = getApproveTaskErrorMessage(error)
-    expect(message).toBe('Failed to approve task: Unexpected boom')
+    // As the button says: "Create PR"
+    expect(message).toBe('Failed to create the PR: Unexpected boom')
   })
 })

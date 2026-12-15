@@ -9,6 +9,7 @@ pub mod git_service;
 pub mod github_oauth_service;
 pub mod github_service;
 pub mod gitlab_service;
+pub(crate) mod local_merge;
 pub mod local_scan_service;
 pub mod pr_comments_service;
 pub mod repo_service;

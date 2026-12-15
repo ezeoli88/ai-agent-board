@@ -1,12 +1,12 @@
 'use client'
 
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRouter } from '@tanstack/react-router'
 import { taskKeys } from './query-keys'
 import { invalidateTask as invalidateTaskQueries, refreshQueries } from './invalidate-task'
 import { taskActionKey, taskFeedbackKey } from './use-running-actions'
 import { toastActionError, toastMergeConflicts, toastPrCreated, toastWarnings } from '../utils/action-toasts'
-import { ApiClientError, tasksApi } from '@/lib/api-client'
+import { ApiClientError, tasksApi, type MergeLocalInfo, type MergeLocallyResponse } from '@/lib/api-client'
 import { toast } from 'sonner'
 import { useDraftStore } from '@/stores/draft-store'
 import { useTaskUIStore } from '../stores/task-ui-store'
@@ -31,7 +31,45 @@ export function getApproveTaskErrorMessage(error: Error): string {
     }
   }
 
-  return `Failed to approve task: ${error.message}`
+  return `Failed to create the PR: ${error.message}`
+}
+
+/** Whether Merge locally is offered for a task, and what it would merge into what. */
+export function mergeLocalKey(taskId: string) {
+  return [...taskKeys.all, 'merge-local', taskId] as const
+}
+
+/**
+ * Merge locally: for a standard task in review whose repository has no GitHub or GitLab remote,
+ * where Create PR can't work. `info` is what it merges into what, and only set while the server
+ * offers it, so Create PR stays until then.
+ */
+export function useMergeLocally(task: Pick<Task, 'id' | 'kind' | 'status'>) {
+  const queryClient = useQueryClient()
+  const inReview = task.kind === 'standard' && task.status === 'awaiting_review'
+
+  const offer = useQuery({
+    queryKey: mergeLocalKey(task.id),
+    queryFn: (): Promise<MergeLocalInfo> => tasksApi.mergeLocalInfo(task.id),
+    enabled: inReview,
+  })
+
+  const merge = useMutation({
+    mutationKey: taskActionKey(task.id, 'merge_locally'),
+    mutationFn: (): Promise<MergeLocallyResponse> => tasksApi.mergeLocally(task.id),
+    onSuccess: (data) => {
+      toast.success(data.message)
+      toastWarnings(data.warnings)
+    },
+    onError: (error: Error) => {
+      toastActionError(error, `Failed to merge locally: ${error.message}`)
+    },
+    // After a refusal too: the server puts the task back in review with the reason
+    onSettled: () => invalidateTaskQueries(queryClient, task.id),
+  })
+
+  const info = inReview && offer.data?.available ? offer.data : undefined
+  return { info, merge }
 }
 
 /** `kind` only changes what approving says: on a spec PR it creates the PR of the whole spec. */

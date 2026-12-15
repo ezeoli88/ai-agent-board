@@ -6,6 +6,7 @@ const SCOPE = 'task-action'
 
 type TrackedAction =
   | 'approve'
+  | 'merge_locally'
   | 'open_editor'
   | 'start_merge'
   | 'mark_resolved'

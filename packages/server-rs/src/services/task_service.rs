@@ -698,6 +698,43 @@ pub fn record_agent_outcome(
     Ok(changes > 0)
 }
 
+/// Merge locally claims a standard task in review: `awaiting_review` or `review`
+/// → `approved`, error cleared, so that no other action takes it meanwhile.
+/// `false`, changing nothing, when it is not a standard task in review.
+pub fn begin_local_merge(conn: &Connection, id: &str) -> Result<bool, AppError> {
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET status = 'approved', error = NULL, updated_at = ?2 \
+             WHERE id = ?1 AND kind = 'standard' AND status IN ('awaiting_review', 'review')",
+            rusqlite::params![id, chrono::Utc::now().to_rfc3339()],
+        )
+        .map_err(AppError::Database)?;
+    Ok(changed > 0)
+}
+
+/// The claimed task's branch is merged: `approved` → `done`, as a merged PR's.
+pub fn finish_local_merge(conn: &Connection, id: &str) -> Result<bool, AppError> {
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET status = 'done', error = NULL, updated_at = ?2 WHERE id = ?1 AND status = 'approved'",
+            rusqlite::params![id, chrono::Utc::now().to_rfc3339()],
+        )
+        .map_err(AppError::Database)?;
+    Ok(changed > 0)
+}
+
+/// The claimed task's branch was not merged: `approved` → `status`, where it
+/// was, with `error` saying why.
+pub fn end_local_merge(conn: &Connection, id: &str, status: TaskStatus, error: &str) -> Result<bool, AppError> {
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET status = ?2, error = ?3, updated_at = ?4 WHERE id = ?1 AND status = 'approved'",
+            rusqlite::params![id, status.as_str(), error, chrono::Utc::now().to_rfc3339()],
+        )
+        .map_err(AppError::Database)?;
+    Ok(changed > 0)
+}
+
 /// The error of a standard task whose agent was working when the server stopped.
 const INTERRUPTED_RUN_MESSAGE: &str = "The server stopped while the agent was working. Retry to run it again.";
 
