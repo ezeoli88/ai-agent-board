@@ -40,6 +40,7 @@ export function CreateTaskDialog() {
   const lastAgentModel = useTaskUIStore((state) => state.lastAgentModel)
   const lastAgentEffort = useTaskUIStore((state) => state.lastAgentEffort)
   const setLastAgent = useTaskUIStore((state) => state.setLastAgent)
+  const lastAgentChoices = useTaskUIStore((state) => state.lastAgentChoices)
   const [isExecuting, setIsExecuting] = useState(false)
 
   // Agent / model / effort selection, seeded with the last remembered choice.
@@ -56,6 +57,7 @@ export function CreateTaskDialog() {
     initial: isTaskAgentType(lastAgentType)
       ? { agentType: lastAgentType, agentModel: lastAgentModel, agentEffort: lastAgentEffort }
       : undefined,
+    remembered: lastAgentChoices,
   })
   const { agentType, agentModel, agentEffort } = agentSelection
   // Agents are listed, but none can run: the task would only fail to start.

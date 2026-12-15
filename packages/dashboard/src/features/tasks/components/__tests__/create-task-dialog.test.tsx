@@ -156,12 +156,15 @@ function setupStores(overrides?: {
   selectedRepoId?: string | null
   selectedRepo?: { id: string; name: string; url: string; default_branch: string } | null
   lastAgent?: { type: string | null; model: string | null; effort: AgentEffort | null }
+  /** The model and effort remembered for each agent. */
+  choices?: Record<string, { model: string | null; effort: AgentEffort | null }>
 }) {
   useTaskUIStore.setState({
     isCreateModalOpen: overrides?.isCreateModalOpen ?? true,
     lastAgentType: overrides?.lastAgent?.type ?? null,
     lastAgentModel: overrides?.lastAgent?.model ?? null,
     lastAgentEffort: overrides?.lastAgent?.effort ?? null,
+    lastAgentChoices: overrides?.choices ?? {},
   })
 
   if (overrides?.selectedRepoId !== undefined) {
@@ -599,6 +602,84 @@ describe('CreateTaskDialog', () => {
         agent_model: 'gpt-5.1-codex',
         agent_effort: 'high',
       })
+    })
+
+    it('preselects the model and effort last used with the agent that is picked', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT, CODEX_WITH_EFFORT]
+      setupStores({
+        lastAgent: { type: 'codex', model: 'gpt-5.1-codex', effort: 'low' },
+        choices: {
+          'claude-code': { model: 'claude-sonnet-4-5', effort: 'high' },
+          codex: { model: 'gpt-5.1-codex', effort: 'low' },
+        },
+      })
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Agent', /claude code/i)
+
+      // Not Opus, the first model of Claude Code
+      expect(screen.getByLabelText('Model')).toHaveTextContent('Claude Sonnet 4.5')
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('High')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({
+        agent_type: 'claude-code',
+        agent_model: 'claude-sonnet-4-5',
+        agent_effort: 'high',
+      })
+    })
+
+    it('keeps the "Default" effort that was last used with the agent', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT, CODEX_WITH_EFFORT]
+      setupStores({
+        lastAgent: { type: 'codex', model: 'gpt-5.1-codex', effort: 'low' },
+        choices: { 'claude-code': { model: 'claude-sonnet-4-5', effort: null } },
+      })
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Agent', /claude code/i)
+
+      expect(screen.getByLabelText('Model')).toHaveTextContent('Claude Sonnet 4.5')
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('Default (Medium)')
+    })
+
+    it('uses the first model when the one remembered for the agent is no longer offered', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT, CODEX_WITH_EFFORT]
+      setupStores({
+        lastAgent: { type: 'codex', model: 'gpt-5.1-codex', effort: 'low' },
+        choices: { 'claude-code': { model: 'claude-retired-1', effort: 'max' } },
+      })
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Agent', /claude code/i)
+
+      expect(screen.getByLabelText('Model')).toHaveTextContent('Claude Opus 4.5')
+      // As before: the effort on screen (Codex's Low) carries over, Opus supports it
+      expect(screen.getByLabelText('Effort')).toHaveTextContent('Low')
+    })
+
+    it('remembers the choice per agent when the task is created', async () => {
+      detectedAgentsMock.current = [CLAUDE_WITH_EFFORT, CODEX_WITH_EFFORT]
+      setupStores({ choices: { codex: { model: 'gpt-5.1-codex', effort: 'low' } } })
+      captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await chooseOption(user, 'Model', 'Claude Sonnet 4.5')
+      await fillAndSubmit(user)
+
+      await waitFor(() =>
+        expect(useTaskUIStore.getState().lastAgentChoices).toEqual({
+          codex: { model: 'gpt-5.1-codex', effort: 'low' },
+          'claude-code': { model: 'claude-sonnet-4-5', effort: null },
+        }),
+      )
     })
 
     it('resets effort when switching agents if the new model does not support it', async () => {

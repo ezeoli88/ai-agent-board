@@ -46,6 +46,7 @@ export function resetAllStores() {
     lastAgentType: null,
     lastAgentModel: null,
     lastAgentEffort: null,
+    lastAgentChoices: {},
   });
 
   useDraftStore.setState({ texts: {}, files: {} });

@@ -60,3 +60,24 @@ export function getDefaultEffortLabel(model: AgentModel | null | undefined): str
   const defaultEffort = model?.default_effort
   return defaultEffort ? `Default (${getEffortLabel(defaultEffort)})` : 'Default'
 }
+
+/**
+ * The model and effort to start with when an agent is picked.
+ *
+ * The ones last used with that agent, if it still offers the model (a remembered
+ * effort the model does not support becomes "Default"). Otherwise the agent's
+ * first model, keeping `carryEffort` (the effort on screen) only if that model
+ * supports it.
+ */
+export function pickStartingModel(
+  models: readonly AgentModel[],
+  remembered: { model: string | null; effort: AgentEffort | null } | undefined,
+  carryEffort: AgentEffort | null
+): { model: AgentModel | undefined; effort: AgentEffort | null } {
+  const rememberedModel = remembered?.model ? models.find((m) => m.id === remembered.model) : undefined
+  if (rememberedModel) {
+    return { model: rememberedModel, effort: resolveEffortForModel(remembered?.effort, rememberedModel) }
+  }
+  const firstModel = models[0]
+  return { model: firstModel, effort: resolveEffortForModel(carryEffort, firstModel) }
+}

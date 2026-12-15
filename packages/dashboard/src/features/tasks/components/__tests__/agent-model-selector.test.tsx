@@ -219,6 +219,55 @@ describe('AgentModelSelector', () => {
     )
   })
 
+  it('switches to the model and effort last used with that agent', async () => {
+    const task = opusTask({ agent_type: 'gemini', agent_model: 'gemini-2.5-pro', agent_effort: null })
+    useTaskUIStore.setState({
+      lastAgentChoices: { 'claude-code': { model: 'claude-sonnet-4-5', effort: 'high' } },
+    })
+    const patches = capturePatches(task)
+    const user = userEvent.setup()
+    renderWithProviders(<AgentModelSelector task={task} />)
+
+    await chooseOption(user, 'Agent', /^Claude Code$/)
+
+    // Not Opus, the first model of Claude Code
+    await waitFor(() =>
+      expect(patches).toEqual([
+        { agent_type: 'claude-code', agent_model: 'claude-sonnet-4-5', agent_effort: 'high' },
+      ])
+    )
+  })
+
+  it('switches to the first model when nothing is remembered for that agent', async () => {
+    const task = opusTask({ agent_type: 'gemini', agent_model: 'gemini-2.5-pro', agent_effort: null })
+    const patches = capturePatches(task)
+    const user = userEvent.setup()
+    renderWithProviders(<AgentModelSelector task={task} />)
+
+    await chooseOption(user, 'Agent', /^Claude Code$/)
+
+    await waitFor(() =>
+      expect(patches).toEqual([
+        { agent_type: 'claude-code', agent_model: 'claude-opus-4-5', agent_effort: null },
+      ])
+    )
+  })
+
+  it('remembers a model change for its own agent', async () => {
+    const task = opusTask()
+    capturePatches(task)
+    const user = userEvent.setup()
+    renderWithProviders(<AgentModelSelector task={task} />)
+
+    await chooseOption(user, 'Model', /Claude Sonnet 4\.5/)
+
+    await waitFor(() =>
+      expect(useTaskUIStore.getState().lastAgentChoices).toEqual({
+        'claude-code': { model: 'claude-sonnet-4-5', effort: null },
+      })
+    )
+  })
+
   it('clears model and effort when switching to the default agent', async () => {
     const task = opusTask()
     const patches = capturePatches(task)

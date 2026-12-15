@@ -124,6 +124,7 @@ interface ChangeAgentFormProps {
 function ChangeAgentForm({ spec, isSaving, onSave }: ChangeAgentFormProps) {
   const { data: agents, isLoading, isError } = useDetectedAgents()
   const specAgents = useMemo(() => agents?.filter((a) => isSpecAgentType(a.id)), [agents])
+  const lastAgentChoices = useTaskUIStore((state) => state.lastAgentChoices)
   const selection = useAgentSelection({
     agents: specAgents,
     initial: {
@@ -131,6 +132,7 @@ function ChangeAgentForm({ spec, isSaving, onSave }: ChangeAgentFormProps) {
       agentModel: spec.agent_model,
       agentEffort: spec.agent_effort,
     },
+    remembered: lastAgentChoices,
   })
   const { selectedAgent, agentModel, agentEffort, unavailableAgents } = selection
   // Undefined while the agents load or when none of the allowed ones can run

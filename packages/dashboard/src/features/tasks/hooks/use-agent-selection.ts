@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from 'react'
 import type { AgentEffort, AgentModel, DetectedAgent } from '@dash-agent/shared'
-import { getModelEffortLevels, resolveEffortForModel } from '../utils/agent-effort'
+import { getModelEffortLevels, pickStartingModel, resolveEffortForModel } from '../utils/agent-effort'
 import { isAgentAvailable } from '../utils/task-agents'
 
 export interface AgentSelectionInitialValues {
@@ -21,6 +21,12 @@ export interface UseAgentSelectionOptions {
   defaultAgentType?: string | null
   /** Initial values, typically the last choice remembered in the task UI store. */
   initial?: AgentSelectionInitialValues
+  /**
+   * The model and effort last used with each agent (`lastAgentChoices` in the
+   * task UI store). Picking an agent preselects its entry; without one, the
+   * agent's first model.
+   */
+  remembered?: Record<string, { model: string | null; effort: AgentEffort | null }>
 }
 
 export interface AgentSelection {
@@ -65,6 +71,7 @@ export function useAgentSelection({
   agents,
   defaultAgentType,
   initial,
+  remembered,
 }: UseAgentSelectionOptions): AgentSelection {
   const [rawAgentType, setRawAgentType] = useState<string>(initial?.agentType ?? '')
   const [rawAgentModel, setRawAgentModel] = useState<string>(initial?.agentModel ?? '')
@@ -103,11 +110,12 @@ export function useAgentSelection({
   const selectAgent = (nextAgentType: string) => {
     const nextAgent = availableAgents.find((a) => a.id === nextAgentType)
     if (!nextAgent) return
-    const nextModel = nextAgent.models[0]
+    // The agent's last used model and effort; else its first model, carrying the
+    // visible effort over only if that model supports it
+    const start = pickStartingModel(nextAgent.models, remembered?.[nextAgent.id], agentEffort)
     setRawAgentType(nextAgent.id)
-    setRawAgentModel(nextModel?.id ?? '')
-    // Carry the visible effort over only if the new default model supports it
-    setRawAgentEffort(resolveEffortForModel(agentEffort, nextModel))
+    setRawAgentModel(start.model?.id ?? '')
+    setRawAgentEffort(start.effort)
   }
 
   const selectModel = (nextModelId: string) => {

@@ -15,8 +15,17 @@ vi.mock('@/features/tasks/hooks/use-open-editor', () => ({ useOpenEditor: () => 
 vi.mock('@/features/tasks/components/task-diff', () => ({ TaskDiff: () => null, TaskDiffSkeleton: () => null }))
 vi.mock('@tanstack/react-router', () => ({
   useParams: () => ({ taskId: 't1' }),
-  Link: ({ children, to, ...props }: { children: React.ReactNode; to: string }) => (
-    <a href={to} {...props}>{children}</a>
+  Link: ({
+    children,
+    to,
+    search,
+    ...props
+  }: {
+    children: React.ReactNode
+    to: string
+    search?: Record<string, string>
+  }) => (
+    <a href={search ? `${to}?${new URLSearchParams(search)}` : to} {...props}>{children}</a>
   ),
 }))
 
@@ -51,6 +60,15 @@ describe('Diff page', () => {
     renderWithProviders(<DiffPage />)
     expect(screen.getByRole('link', { name: 'Back to Board' })).toBeInTheDocument()
     expect(button()).not.toBeInTheDocument()
+  })
+
+  it('links the task in the breadcrumb to its drawer on the board', () => {
+    current.task = createMockTask({ id: 't1', title: 'Fix the login', status: 'done' })
+    renderWithProviders(<DiffPage />)
+    expect(screen.getByRole('link', { name: 'Fix the login' })).toHaveAttribute('href', '/board?task=t1')
+    // The rest of the breadcrumb and the button still go to the plain board
+    expect(screen.getByRole('link', { name: 'Tasks' })).toHaveAttribute('href', '/board')
+    expect(screen.getByRole('link', { name: 'Back to Board' })).toHaveAttribute('href', '/board')
   })
 
   it('shows it is opening', () => {

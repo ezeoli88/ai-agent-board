@@ -17,14 +17,14 @@ import { toast } from 'sonner'
 import { useDetectedAgents } from '@/features/setup/hooks/use-detected-agents'
 import { useSettings } from '@/features/setup/hooks/use-settings'
 import { getAgentDisplayInfo, getAgentLabel } from '../utils/agent-display'
-import { getModelEffortLevels, resolveEffortForModel } from '../utils/agent-effort'
+import { getModelEffortLevels, pickStartingModel, resolveEffortForModel } from '../utils/agent-effort'
 import { getAgentUnavailableReason, isAgentAvailable, isTaskAgentType, type TaskAgentType } from '../utils/task-agents'
 import { isTerminalStatus, isActiveStatus } from '../types'
 import { useUpdateTask } from '../hooks/use-update-task'
 import { useTaskUIStore } from '../stores/task-ui-store'
 import { AgentEffortSelect, AgentNotice, AgentOption } from './agent-effort-select'
 import type { Task } from '../types'
-import type { AgentEffort, AgentModel, AgentType, UpdateTaskInput } from '@dash-agent/shared'
+import type { AgentEffort, AgentType, UpdateTaskInput } from '@dash-agent/shared'
 
 interface AgentModelSelectorProps {
   task: Task
@@ -44,6 +44,7 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
   const { data: settings } = useSettings()
   const updateTaskMutation = useUpdateTask(task.id)
   const setLastAgent = useTaskUIStore((state) => state.setLastAgent)
+  const lastAgentChoices = useTaskUIStore((state) => state.lastAgentChoices)
   const fieldId = useId()
   const agentFieldId = `${fieldId}-agent`
   const modelFieldId = `${fieldId}-model`
@@ -161,10 +162,11 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
     const newAgentData = availableAgents.find((a) => a.id === value)
     if (!newAgentData) return
 
-    // Switch to the first model of the new agent; keep the effort only if it supports it
-    const newModel: AgentModel | undefined = newAgentData.models[0]
-    const newModelId = newModel?.id ?? null
-    const newEffort = resolveEffortForModel(currentAgentEffort, newModel)
+    // Switch to the model and effort last used with the new agent; else its first
+    // model, keeping the effort only if that model supports it
+    const start = pickStartingModel(newAgentData.models, lastAgentChoices[value], currentAgentEffort)
+    const newModelId = start.model?.id ?? null
+    const newEffort = start.effort
 
     const ok = await updateAgentConfig(
       { agent_type: value as AgentType, agent_model: newModelId, agent_effort: newEffort },

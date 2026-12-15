@@ -4,6 +4,7 @@ import { MainLayout } from '@/components/layout/main-layout'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
 import { toReturnPath } from '@/features/repos/utils/return-path'
 import { getAuthToken } from '@/lib/auth'
+import { parseTaskParam } from '@/features/tasks/utils/drawer-search'
 
 // Lazy imports for pages to enable code splitting
 import HomePage from '@/app/page'
@@ -78,6 +79,11 @@ const indexRoute = createRoute({
 const boardRoute = createRoute({
   getParentRoute: () => mainLayoutRoute,
   path: '/board',
+  // The task whose drawer is open: /board?task=<id>
+  validateSearch: (search: Record<string, unknown>): { task?: string } => {
+    const task = parseTaskParam(search.task)
+    return task ? { task } : {}
+  },
   component: BoardPage,
 })
 

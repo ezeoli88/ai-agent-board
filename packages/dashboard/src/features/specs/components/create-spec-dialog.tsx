@@ -85,6 +85,7 @@ export function CreateSpecDialog() {
   const lastAgentModel = useTaskUIStore((state) => state.lastAgentModel)
   const lastAgentEffort = useTaskUIStore((state) => state.lastAgentEffort)
   const setLastAgent = useTaskUIStore((state) => state.setLastAgent)
+  const lastAgentChoices = useTaskUIStore((state) => state.lastAgentChoices)
 
   // Specs run read-only, so only the agents the CLI can restrict are offered.
   // A remembered or default MiniMax/OpenRouter is dropped (with its model and
@@ -98,6 +99,7 @@ export function CreateSpecDialog() {
     initial: isSpecAgentType(lastAgentType)
       ? { agentType: lastAgentType, agentModel: lastAgentModel, agentEffort: lastAgentEffort }
       : undefined,
+    remembered: lastAgentChoices,
   })
   const { agentType, agentModel, agentEffort } = agentSelection
   // null while agents are unknown or none of the allowed ones is installed:

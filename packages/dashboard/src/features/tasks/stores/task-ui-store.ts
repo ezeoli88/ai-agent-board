@@ -5,6 +5,28 @@ import { persist } from 'zustand/middleware'
 import type { AgentEffort } from '@dash-agent/shared'
 import type { TaskStatus, LogEntry } from '../types'
 
+/** The model and effort last used with one agent (effort null = "Default"). */
+export interface AgentChoice {
+  model: string | null
+  effort: AgentEffort | null
+}
+
+/**
+ * Moves the task drawer by changing the URL (see `useTaskDrawerUrl`). Registered
+ * only while the board is mounted; null closes the drawer.
+ */
+export type DrawerNavigator = (taskId: string | null) => void
+
+let drawerNavigator: DrawerNavigator | null = null
+
+/**
+ * Makes `openDrawer` and `closeDrawer` go through the URL instead of setting the
+ * state, so the URL stays the one source of truth for the drawer on the board.
+ */
+export function setDrawerNavigator(navigator: DrawerNavigator | null) {
+  drawerNavigator = navigator
+}
+
 interface TaskUIState {
   // Filter state
   statusFilter: TaskStatus[];
@@ -53,6 +75,11 @@ interface TaskUIState {
   lastAgentModel: string | null;
   /** null = "Default" (provider decides the effort) */
   lastAgentEffort: AgentEffort | null;
+  /**
+   * The model and effort last used with each agent, by agent id. Picking an
+   * agent preselects its entry; the agent's first model when there is none.
+   */
+  lastAgentChoices: Record<string, AgentChoice>;
   setLastAgent: (
     agentType: string | null,
     agentModel: string | null,
@@ -66,7 +93,11 @@ interface PersistedState {
   lastAgentType: string | null;
   lastAgentModel: string | null;
   lastAgentEffort: AgentEffort | null;
+  lastAgentChoices: Record<string, AgentChoice>;
 }
+
+/** Version 1 added `lastAgentChoices`. */
+const PERSIST_VERSION = 1;
 
 export const useTaskUIStore = create<TaskUIState>()(
   persist(
@@ -123,18 +154,28 @@ export const useTaskUIStore = create<TaskUIState>()(
 
       // Drawer state (ephemeral, not persisted)
       drawerTaskId: null,
-      openDrawer: (taskId) => set({ drawerTaskId: taskId }),
-      closeDrawer: () => set({ drawerTaskId: null }),
+      openDrawer: (taskId) => {
+        if (drawerNavigator) drawerNavigator(taskId)
+        else set({ drawerTaskId: taskId })
+      },
+      closeDrawer: () => {
+        if (drawerNavigator) drawerNavigator(null)
+        else set({ drawerTaskId: null })
+      },
 
       // Last used agent preferences (persisted)
       lastAgentType: null,
       lastAgentModel: null,
       lastAgentEffort: null,
-      setLastAgent: (agentType, agentModel, agentEffort) => set({
+      lastAgentChoices: {},
+      setLastAgent: (agentType, agentModel, agentEffort) => set((state) => ({
         lastAgentType: agentType,
         lastAgentModel: agentModel,
         lastAgentEffort: agentEffort,
-      }),
+        lastAgentChoices: agentType
+          ? { ...state.lastAgentChoices, [agentType]: { model: agentModel, effort: agentEffort } }
+          : state.lastAgentChoices,
+      })),
 
       // Unread comments state
       unreadComments: {},
@@ -170,12 +211,30 @@ export const useTaskUIStore = create<TaskUIState>()(
     }),
     {
       name: 'dash-agent-task-ui',
+      version: PERSIST_VERSION,
+      // Before version 1 only the last choice was saved: it becomes the choice of its agent
+      migrate: (persisted, version) => {
+        const saved = (persisted ?? {}) as Partial<PersistedState>
+        if (version < 1 && saved.lastAgentType && !saved.lastAgentChoices) {
+          return {
+            ...saved,
+            lastAgentChoices: {
+              [saved.lastAgentType]: {
+                model: saved.lastAgentModel ?? null,
+                effort: saved.lastAgentEffort ?? null,
+              },
+            },
+          }
+        }
+        return saved
+      },
       // Persist unreadComments and last agent preferences to localStorage
       partialize: (state): PersistedState => ({
         unreadComments: state.unreadComments,
         lastAgentType: state.lastAgentType,
         lastAgentModel: state.lastAgentModel,
         lastAgentEffort: state.lastAgentEffort,
+        lastAgentChoices: state.lastAgentChoices,
       }),
     }
   )

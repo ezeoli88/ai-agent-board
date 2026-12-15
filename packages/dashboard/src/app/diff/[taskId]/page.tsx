@@ -81,7 +81,12 @@ function Breadcrumb({ taskId, taskTitle }: { taskId: string; taskTitle?: string 
         Tasks
       </Link>
       <ChevronRight className="h-4 w-4" />
-      <Link to="/board" className="hover:text-foreground transition-colors">
+      {/* The task itself: the board with its drawer open */}
+      <Link
+        to="/board"
+        search={taskTitle ? { task: taskId } : undefined}
+        className="hover:text-foreground transition-colors"
+      >
         {taskTitle || `Task ${taskId}`}
       </Link>
       <ChevronRight className="h-4 w-4" />
