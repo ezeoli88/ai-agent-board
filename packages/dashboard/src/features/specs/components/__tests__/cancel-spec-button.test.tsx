@@ -283,7 +283,7 @@ describe('SpecPanel — Stop agent control', () => {
     // Nothing is invalidated here: the panel has to find out by itself
     api.spec = { ...api.spec, status: 'cancelled' }
     await waitFor(() => expect(control()).not.toBeInTheDocument(), { timeout: 5_000 })
-    expect(screen.getByText('Cancelled')).toBeInTheDocument()
+    expect(screen.getByText('Canceled')).toBeInTheDocument()
     expect(await screen.findByRole('button', { name: 'Retry' })).toBeEnabled()
   }, 10_000)
 
@@ -319,7 +319,7 @@ describe('SpecPanel — Stop agent control', () => {
     await waitFor(() =>
       expect(screen.queryByRole('button', { name: /stop agent|stopping/i })).not.toBeInTheDocument()
     )
-    expect(screen.getByText('Cancelled')).toBeInTheDocument()
+    expect(screen.getByText('Canceled')).toBeInTheDocument()
     expect(api.cancelCalls).toBe(1)
     expect(toast.success).toHaveBeenCalledWith('Agent stopped', expect.anything())
   })

@@ -33,12 +33,14 @@ export function EditTaskDialog({ task, open, onOpenChange }: EditTaskDialogProps
     }
   }, [open, task.user_input, task.description])
 
+  const isEmpty = userInput.trim().length === 0
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
 
-    if (!userInput.trim() || userInput.trim().length < 10) {
+    if (!userInput.trim()) {
       toast.error('Please describe what you need', {
-        description: 'Description must be at least 10 characters',
+        description: 'Add a description to save.',
       })
       return
     }
@@ -75,7 +77,7 @@ export function EditTaskDialog({ task, open, onOpenChange }: EditTaskDialogProps
             Edit Task
           </DialogTitle>
           <DialogDescription>
-            Update your task description before generating the spec.
+            Change what the agent should do. The agent works from this description when the task runs.
           </DialogDescription>
         </DialogHeader>
 
@@ -89,10 +91,17 @@ export function EditTaskDialog({ task, open, onOpenChange }: EditTaskDialogProps
               placeholder="e.g., Add a date filter to the transactions list"
               className="min-h-[120px] resize-none"
               disabled={updateTaskMutation.isPending}
+              aria-invalid={isEmpty || undefined}
+              aria-describedby={isEmpty ? 'user-input-error' : undefined}
             />
             <p className="text-xs text-muted-foreground">
-              Describe your idea in simple terms (min. 10 characters). The PM Agent will analyze the repository and create a detailed technical specification.
+              Describe what you want in simple terms. The changes apply the next time the agent runs this task.
             </p>
+            {isEmpty && (
+              <p id="user-input-error" role="alert" className="text-xs text-destructive">
+                Add a description to save.
+              </p>
+            )}
           </div>
 
           <div className="flex justify-end gap-3">
@@ -106,7 +115,7 @@ export function EditTaskDialog({ task, open, onOpenChange }: EditTaskDialogProps
             </Button>
             <Button
               type="submit"
-              disabled={userInput.trim().length < 10 || updateTaskMutation.isPending}
+              disabled={isEmpty || updateTaskMutation.isPending}
             >
               {updateTaskMutation.isPending ? (
                 <>

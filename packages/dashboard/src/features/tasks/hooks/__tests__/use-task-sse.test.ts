@@ -529,6 +529,73 @@ describe('useTaskSSE', () => {
     })
   })
 
+  // The chat keeps each stop in its history, canceled ones included: the toast is only for failures
+  it('tells onErrorEvent of every error, and whether the user canceled', () => {
+    const onErrorEvent = vi.fn()
+    renderHook(() => useTaskSSE({ taskId: 'task-1', enabled: true, onErrorEvent }), { wrapper: createWrapper(queryClient) })
+    serverSends(
+      ['status', { status: 'coding' }],
+      ['error', { message: 'Task canceled by user' }],
+      ['status', { status: 'canceled' }],
+      ['error', { message: 'tests broke' }], // The history of a canceled task: why it last stopped
+      ['status', { status: 'coding' }],
+      ['error', { message: 'tests broke' }],
+    )
+    expect(onErrorEvent.mock.calls.flat()).toEqual([
+      { message: 'Task canceled by user', canceled: true },
+      { message: 'tests broke', canceled: true },
+      { message: 'tests broke', canceled: false },
+    ])
+  })
+
+  describe('connectionLost', () => {
+    function connect(taskId = 'task-1') {
+      const { result, unmount } = renderHook(() => useTaskSSE({ taskId, enabled: true }), {
+        wrapper: createWrapper(queryClient),
+      })
+      return { lost: () => result.current.connectionLost, unmount }
+    }
+    const drop = () => act(() => getLatestEventSource().simulateError())
+    const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms))
+
+    it('is false while it connects and once connected', () => {
+      const { lost } = connect()
+      expect(lost()).toBe(false)
+      serverSends(['status', { status: 'coding' }])
+      expect(lost()).toBe(false)
+    })
+
+    it('stays true from a dropped connection, through the tries that fail, until a stream opens again', () => {
+      const { lost } = connect()
+      serverSends(['status', { status: 'coding' }])
+      drop()
+      expect(lost()).toBe(true)
+      wait(3000)
+      expect(countStreams()).toBe(2)
+      expect(lost()).toBe(true) // Connecting again is not connected
+      drop()
+      wait(3000)
+      expect(lost()).toBe(true)
+      act(() => getLatestEventSource().simulateOpen())
+      expect(lost()).toBe(false)
+    })
+
+    it('is false when the server ends the stream of a finished task, and when the view goes', () => {
+      const finished = connect()
+      serverSends(['status', { status: 'done' }])
+      drop()
+      expect(finished.lost()).toBe(false)
+      finished.unmount()
+
+      const other = connect('task-2')
+      drop()
+      expect(other.lost()).toBe(true)
+      other.unmount()
+      const again = connect('task-2')
+      expect(again.lost()).toBe(false)
+    })
+  })
+
   // ========================================================================
   // Utility methods
   // ========================================================================

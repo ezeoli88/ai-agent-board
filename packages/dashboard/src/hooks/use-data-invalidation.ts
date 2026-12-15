@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { getAuthToken } from '@/lib/auth'
-import { taskKeys } from '@/features/tasks/hooks/query-keys'
+import { refreshTaskChange } from '@/features/tasks/hooks/invalidate-task'
 import { repoKeys } from '@/features/repos/hooks/query-keys'
 import { specKeys } from '@/features/specs/hooks/query-keys'
 
@@ -44,12 +44,9 @@ export function useDataInvalidation() {
         const data = JSON.parse(event.data) as DataChangeEvent
 
         if (data.entity === 'task') {
-          // Invalidate all task list queries (any filter combination)
-          queryClient.invalidateQueries({ queryKey: taskKeys.lists() })
-          if (data.id) {
-            queryClient.invalidateQueries({ queryKey: taskKeys.detail(data.id) })
-            queryClient.invalidateQueries({ queryKey: taskKeys.changes(data.id) })
-          }
+          // All task lists (any filter combination), and the task. The task's own stream and the
+          // action's answer tell of the same change: one refetch for them all.
+          void refreshTaskChange(queryClient, data.id)
         } else if (data.entity === 'repo') {
           // Invalidate all repo queries
           queryClient.invalidateQueries({ queryKey: repoKeys.lists() })

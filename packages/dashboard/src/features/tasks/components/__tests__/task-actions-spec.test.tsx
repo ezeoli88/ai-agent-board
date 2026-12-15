@@ -98,8 +98,28 @@ describe('TaskActions for spec kinds', () => {
     expect(screen.getByRole('link', { name: 'Diff' })).toHaveAttribute('href', '/diff/pr-1')
   })
 
-  it.each(['draft', 'backlog', 'failed', 'canceled'] as const)('a %s standard task has no Diff link', (status) => {
-    renderWithProviders(<TaskActions task={createMockTask({ status })} variant="compact" />)
+  it.each(['draft', 'backlog', 'failed', 'canceled'] as const)(
+    'a %s standard task without a base commit (no worktree) has no Diff link',
+    (status) => {
+      renderWithProviders(<TaskActions task={createMockTask({ status, base_commit: null })} variant="compact" />)
+      expect(screen.queryByRole('link', { name: 'Diff' })).not.toBeInTheDocument()
+    },
+  )
+
+  // The base commit is recorded once the run's worktree exists, which keeps the changes made so far
+  it.each(['failed', 'canceled'] as const)('a %s standard task that ran in its worktree links to its diff', (status) => {
+    renderWithProviders(
+      <TaskActions task={createMockTask({ id: 'task-9', status, base_commit: 'abc123' })} variant="compact" />,
+    )
+    expect(screen.getByRole('link', { name: 'Diff' })).toHaveAttribute('href', '/diff/task-9')
+    expect(screen.getByRole('button', { name: /Delete Task/ })).toBeInTheDocument()
+  })
+
+  // Chain cards keep their rule: their uncommitted work is in the user's checkout, never shown as theirs
+  it.each(['failed', 'canceled'] as const)('a %s spec_task has no Diff link, even with a base commit', (status) => {
+    renderWithProviders(
+      <TaskActions task={createMockChainTask({ status, base_commit: 'abc123' })} variant="compact" />,
+    )
     expect(screen.queryByRole('link', { name: 'Diff' })).not.toBeInTheDocument()
   })
 

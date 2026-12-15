@@ -352,7 +352,9 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
             >
               <SelectValue placeholder="Select agent">{agentTriggerLabel}</SelectValue>
             </SelectTrigger>
-            <SelectContent>{agentOptions}</SelectContent>
+            <SelectContent position="popper" side="bottom" avoidCollisions collisionPadding={8}>
+              {agentOptions}
+            </SelectContent>
           </Select>
 
           {showModelSelect && (
@@ -364,7 +366,9 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
               <SelectTrigger className="h-8 text-xs w-full" aria-label="Model">
                 <SelectValue placeholder="Model" />
               </SelectTrigger>
-              <SelectContent>{renderModelOptions(false)}</SelectContent>
+              <SelectContent position="popper" side="bottom" avoidCollisions collisionPadding={8}>
+                {renderModelOptions(false)}
+              </SelectContent>
             </Select>
           )}
 

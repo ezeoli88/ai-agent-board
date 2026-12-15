@@ -30,9 +30,9 @@ const STATUS_CONFIG: Record<
   failed: { label: 'Failed', variant: 'destructive' },
   // Legacy statuses (for backward compatibility)
   backlog: { label: 'Backlog', variant: 'secondary' },
-  planning: { label: 'Planning', variant: 'default' },
+  planning: { label: 'In Progress', variant: 'default' },
   in_progress: { label: 'In Progress', variant: 'warning' },
-  awaiting_review: { label: 'Awaiting Review', variant: 'purple' },
+  awaiting_review: { label: 'In Review', variant: 'purple' },
   pr_created: { label: 'PR Created', variant: 'indigo' },
   canceled: { label: 'Canceled', variant: 'secondary' },
   merge_conflicts: { label: 'Merge Conflicts', variant: 'orange' },

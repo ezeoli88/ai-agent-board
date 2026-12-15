@@ -133,7 +133,7 @@ export function getListHint(spec: Spec): { text: string; tone: HintTone } {
     if (spec.status === 'cancelled') return { text: 'Stopped', tone: 'warning' }
     if (spec.status === 'ready') return { text: 'In review', tone: 'success' }
   }
-  if (spec.stage === 'closed' && spec.status === 'cancelled') return { text: 'Cancelled', tone: 'muted' }
+  if (spec.stage === 'closed' && spec.status === 'cancelled') return { text: 'Canceled', tone: 'muted' }
   if (spec.stage === 'sent') {
     return spec.task_id ? { text: 'Task created', tone: 'success' } : { text: 'No linked task', tone: 'warning' }
   }

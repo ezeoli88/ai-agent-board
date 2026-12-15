@@ -78,7 +78,8 @@ describe('useStartMerge', () => {
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith('VS Code opened', { description: `Merge in progress in ${PATH}` }),
     )
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('warns when the merge started but VS Code did not open', async () => {
@@ -172,7 +173,8 @@ describe('useBackToReview', () => {
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith('Back in review. You can ask for changes in the chat.'),
     )
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('shows the refusal while a merge is in progress', async () => {
@@ -192,7 +194,8 @@ describe('useMarkDone', () => {
     const { result, invalidated } = setup(() => useMarkDone('t1'))
     act(() => result.current.mutate())
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Marked as done'))
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('shows the refusal when the card is no longer in review, and refreshes it', async () => {
@@ -202,7 +205,8 @@ describe('useMarkDone', () => {
     act(() => result.current.mutate())
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith(message, expect.anything()))
     expect(toast.success).not.toHaveBeenCalled()
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('names what failed when the error is not a refusal', async () => {
@@ -219,7 +223,8 @@ describe('useRunChecks', () => {
     const { result, invalidated } = setup(() => useRunChecks('t1'))
     act(() => result.current.mutate())
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Checks started'))
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('shows the refusal with its files, and refreshes the task', async () => {
@@ -231,7 +236,8 @@ describe('useRunChecks', () => {
       expect(toast.error).toHaveBeenCalledWith(message, expect.objectContaining({ description: 'a.ts' })),
     )
     expect(toast.success).not.toHaveBeenCalled()
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('names what failed when the error is not a refusal', async () => {
@@ -252,7 +258,8 @@ describe('useResolveConflicts', () => {
         description: 'https://github.com/o/r/pull/1',
       }),
     )
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('warns when the base branch moved and has new conflicts', async () => {
@@ -291,7 +298,8 @@ describe('useResolveConflicts', () => {
         expect.objectContaining({ description: 'a.ts' }),
       ),
     )
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it("shows the message of a 409 without a code, like a standard task's", async () => {
@@ -308,7 +316,8 @@ describe('useResolveConflicts', () => {
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith('Failed to resolve the conflicts: push failed', READING),
     )
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('stays pending until the card is refreshed, so its old buttons cannot be clicked', async () => {
@@ -375,7 +384,8 @@ describe('approve', () => {
     act(() => result.current.approve.mutate())
     await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(message, { duration: 10_000 }))
     expect(toast.success).not.toHaveBeenCalled()
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('has its own words when the conflicts come without a message', async () => {
@@ -399,7 +409,8 @@ describe('approve', () => {
         expect.objectContaining({ description: 'a.ts' }),
       ),
     )
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 
   it('keeps its message for any other failure and refreshes the task', async () => {
@@ -407,6 +418,7 @@ describe('approve', () => {
     const { result, invalidated } = setup(() => useTaskActions('t1'))
     act(() => result.current.approve.mutate())
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Failed to approve task: push failed', READING))
-    expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed))
+    // A refresh waits a moment for the other news of the same change
+    await waitFor(() => expect(invalidated()).toEqual(expect.arrayContaining(taskRefreshed)))
   })
 })

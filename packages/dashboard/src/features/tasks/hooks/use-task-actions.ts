@@ -3,7 +3,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useRouter } from '@tanstack/react-router'
 import { taskKeys } from './query-keys'
-import { invalidateTask as invalidateTaskQueries } from './invalidate-task'
+import { invalidateTask as invalidateTaskQueries, refreshQueries } from './invalidate-task'
 import { taskActionKey, taskFeedbackKey } from './use-running-actions'
 import { toastActionError, toastMergeConflicts, toastPrCreated, toastWarnings } from '../utils/action-toasts'
 import { ApiClientError, tasksApi } from '@/lib/api-client'
@@ -96,7 +96,7 @@ export function useTaskActions(taskId: string, kind: Task['kind'] = 'standard') 
         // The cards of a spec chain: the server only asks the run to stop
         toast.info('Stopping the agent', { description: 'The card updates when its run ends.' })
       } else {
-        toast.success('Task cancelled')
+        toast.success('Task canceled')
       }
       invalidateTask()
     },
@@ -193,7 +193,7 @@ export function useTaskActions(taskId: string, kind: Task['kind'] = 'standard') 
       useDraftStore.getState().discard(`task-chat:${taskId}`)
       toast.success('Task deleted')
       queryClient.removeQueries({ queryKey: taskKeys.detail(taskId) })
-      queryClient.invalidateQueries({ queryKey: taskKeys.lists() })
+      void refreshQueries(queryClient, [taskKeys.lists()])
       router.navigate({ to: '/board' })
     },
     onError: (error: Error) => {

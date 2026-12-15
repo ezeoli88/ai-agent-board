@@ -8,18 +8,18 @@ import {
   Keyboard,
   AlertCircle,
   Ban,
+  WifiOff,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
-import { useQueryClient } from '@tanstack/react-query'
 import { cn } from '@/lib/utils'
 import { ChatMessageBubble, ToolBadge } from '@/components/shared/chat'
-import { taskKeys } from '../hooks/query-keys'
 import { useTaskChat } from '../hooks/use-task-chat'
-import type { ChatEntry } from '../hooks/use-task-chat'
+import type { ChatEntry, RunStop } from '../hooks/use-task-chat'
 import { useTaskActions } from '../hooks/use-task-actions'
 import { useIsSendingFeedback } from '../hooks/use-running-actions'
 import { takesMessagesWhileRunning } from '../utils/agent-messages'
+import { isCancelMessage, RUN_CANCELED } from '../utils/cancellation'
 import { useDraftText } from '@/stores/draft-store'
 import { toast } from 'sonner'
 import type { Task } from '../types'
@@ -35,13 +35,13 @@ interface TaskChatProps {
 // ChatInput
 // ============================================================================
 
-function ChatInput({ taskId, disabled, disabledReason, onMessageSent, placeholder }: { taskId: string; disabled: boolean; disabledReason?: string; onMessageSent?: (content: string) => () => void; placeholder?: string }) {
+function ChatInput({ taskId, disabled, disabledReason, offline = false, onMessageSent, placeholder }: { taskId: string; disabled: boolean; disabledReason?: string; /** The server is out of reach: the text can be written, not sent. */ offline?: boolean; onMessageSent?: (content: string) => () => void; placeholder?: string }) {
   const { text: message, change: setMessage, removeSent } = useDraftText(`task-chat:${taskId}`)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const { sendFeedback } = useTaskActions(taskId)
   const isSending = useIsSendingFeedback(taskId)
 
-  const canSubmit = message.trim().length > 0 && !isSending && !disabled
+  const canSubmit = message.trim().length > 0 && !isSending && !disabled && !offline
 
   const handleSubmit = useCallback(() => {
     if (!canSubmit) return
@@ -103,10 +103,63 @@ function ChatInput({ taskId, disabled, disabledReason, onMessageSent, placeholde
           )}
         </Button>
       </div>
-      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        <Keyboard className="size-3" />
-        <span>Enter to send · Shift+Enter for new line</span>
+      {offline ? (
+        <div className="flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-300">
+          <WifiOff className="size-3" />
+          <span>Connection lost. Reconnecting…</span>
+        </div>
+      ) : (
+        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Keyboard className="size-3" />
+          <span>Enter to send · Shift+Enter for new line</span>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ============================================================================
+// RunStopDivider
+// ============================================================================
+
+/** What a stop says, by why the run stopped and what the task became. */
+function describeStop({ message, canceled, status }: RunStop): { title: string; detail?: string } {
+  if (canceled) {
+    return {
+      title: message === RUN_CANCELED ? 'Run canceled' : 'Task canceled',
+      detail: isCancelMessage(message) ? undefined : message,
+    }
+  }
+  if (status === 'merge_conflicts') return { title: 'Merge conflicts', detail: message }
+  // The task is back in review: a PR, a change request or the conflicts' resolution failed
+  if (status === 'awaiting_review') return { title: 'Error', detail: message }
+  return { title: 'Task failed', detail: message }
+}
+
+/**
+ * Where a run stopped, in the chat's history. Muted: the banner above says why the task is stopped
+ * now, and goes once it runs again; this stays.
+ */
+function RunStopDivider({ stop }: { stop: RunStop }) {
+  const { title, detail } = describeStop(stop)
+  const Icon = stop.canceled ? Ban : AlertCircle
+  return (
+    <div className="py-2">
+      <div
+        role="separator"
+        aria-label={title}
+        className="flex items-center gap-2 text-xs text-zinc-400 dark:text-zinc-500"
+      >
+        <span className="h-px flex-1 bg-zinc-700 dark:bg-zinc-300" />
+        <Icon className="size-3.5 shrink-0" aria-hidden />
+        <span className="font-medium">{title}</span>
+        <span className="h-px flex-1 bg-zinc-700 dark:bg-zinc-300" />
       </div>
+      {detail && (
+        <p className="mt-1 px-6 text-center text-xs text-zinc-500 dark:text-zinc-500 whitespace-pre-wrap break-words line-clamp-3">
+          {detail}
+        </p>
+      )}
     </div>
   )
 }
@@ -131,7 +184,6 @@ const BUSY_REASONS: Record<Task['kind'], string> = {
 export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
-  const queryClient = useQueryClient()
 
   const isFailed = task.status === 'failed'
   const isDone = task.status === 'done'
@@ -165,17 +217,11 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
       ? 'Type to approve the plan and start implementation...'
       : undefined
 
-  // Invalidate task query when SSE reports a status change so the UI refreshes
-  const handleStatusChange = useCallback(() => {
-    queryClient.invalidateQueries({ queryKey: taskKeys.detail(task.id) })
-    queryClient.invalidateQueries({ queryKey: taskKeys.lists() })
-  }, [queryClient, task.id])
-
-  const { entries, isConnected, status, addUserMessage } = useTaskChat({
+  // The stream refreshes the task on each status it brings (`useTaskSSE`)
+  const { entries, connectionLost, addUserMessage } = useTaskChat({
     taskId: task.id,
     enabled: hasHistory,
     taskStatus: task.status,
-    onStatusChange: handleStatusChange,
     onComplete: (prUrl) => {
       // A spec PR completes when its PR is created, and the button that created it says so
       if (isSpecPr) return
@@ -197,6 +243,9 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
   }, [entries])
 
   const renderEntry = (entry: ChatEntry, index: number) => {
+    if (entry.type === 'stop') {
+      return <RunStopDivider key={entry.data.id} stop={entry.data} />
+    }
     if (entry.type === 'message') {
       return (
         <ChatMessageBubble
@@ -287,6 +336,7 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
           taskId={task.id}
           disabled={!canChat || isBusy}
           disabledReason={disabledReason}
+          offline={connectionLost}
           onMessageSent={addUserMessage}
           placeholder={chatPlaceholder}
         />

@@ -92,7 +92,7 @@ export function ChainProgress({ spec }: ChainProgressProps) {
 
       {spec.stage === 'closed' && (
         <p className="text-sm text-muted-foreground">
-          {spec.status === 'cancelled' ? 'This spec was cancelled.' : 'This spec is done.'}
+          {spec.status === 'cancelled' ? 'This spec was canceled.' : 'This spec is done.'}
         </p>
       )}
 

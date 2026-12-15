@@ -1835,9 +1835,13 @@ async fn task_logs_stream(
 
 /// GET /api/tasks/:id/changes - Return changes data for a task.
 ///
-/// First tries persisted `changes_data` from the DB, then falls back to
-/// reading the live workspace directory (matching the TS server behavior).
-/// A spec chain card only ever returns what it stored ([`spec_changes`]).
+/// A standard task answers what its runs stored (`changes_data`), else what
+/// its own worktree holds now. A canceled or failed run stores nothing, so for
+/// such a task the worktree comes first: it has the changes made so far, newer
+/// than any an earlier run stored. Tasks always run in their own worktree (see
+/// `setup_worktree`): the repository's checkout is the user's, and their own
+/// edits must not show as the agent's work, so it is never read. A spec chain
+/// card only ever returns what it stored ([`spec_changes`]).
 async fn get_changes(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1847,82 +1851,74 @@ async fn get_changes(
         return Ok(Json(spec_changes(&task)).into_response());
     }
 
-    // 1. Try persisted changes_data from DB
-    if let Some(ref changes_json) = task.changes_data {
-        match serde_json::from_str::<serde_json::Value>(changes_json) {
-            Ok(parsed) => {
-                // Verify it has actual content (not just empty arrays)
-                let has_files = parsed
-                    .get("files")
-                    .and_then(|f| f.as_array())
-                    .map_or(false, |a| !a.is_empty());
-                let has_diff = parsed
-                    .get("diff")
-                    .and_then(|d| d.as_str())
-                    .map_or(false, |s| !s.is_empty());
-                if has_files || has_diff {
-                    return Ok(Json(parsed).into_response());
-                }
-            }
-            Err(_) => {
-                warn!(task_id = %task.id, "Failed to parse persisted changes_data");
-            }
+    let worktree = state
+        .git_service
+        .get_worktree_path(&task.id)
+        .await
+        .filter(|path| path.is_dir());
+    let mut stored = stored_changes(&task);
+
+    // Stored changes come first, but not for a canceled or failed task.
+    if !matches!(task.status, TaskStatus::Canceled | TaskStatus::Failed) {
+        if let Some(stored) = stored.take() {
+            return Ok(Json(stored).into_response());
         }
     }
-
-    // 2. Fallback: try to read live workspace directory
-    if let Some(ref repo_id) = task.repository_id {
-        let repo_id = repo_id.clone();
-        let repo = state
-            .db
-            .call(move |conn| repo_service::get_repository_by_id(conn, &repo_id))
-            .await?;
-
-        if let Some(repo) = repo {
-            if let Some(local_path) = repo_service::get_repo_local_path(&repo) {
-                info!(task_id = %id, path = %local_path.display(), "Trying live workspace for changes");
-
-                // Prefer base_commit (scoped to this task) over target_branch
-                // (which includes changes from all tasks on the branch).
-                let base_ref = if let Some(ref bc) = task.base_commit {
-                    // Verify the commit still exists in this workspace
-                    if let Ok(r) = GitService::exec_git(
-                        &["rev-parse", "--verify", &format!("{bc}^{{commit}}")],
-                        &local_path,
-                        None,
-                    )
-                    .await
-                    {
-                        if r.exit_code == 0 {
-                            Some(bc.clone())
-                        } else {
-                            let tb = if task.target_branch.is_empty() { None } else { Some(task.target_branch.as_str()) };
-                            resolve_workspace_base(&local_path, tb).await
-                        }
-                    } else {
-                        let tb = if task.target_branch.is_empty() { None } else { Some(task.target_branch.as_str()) };
-                        resolve_workspace_base(&local_path, tb).await
-                    }
-                } else {
-                    let tb = if task.target_branch.is_empty() { None } else { Some(task.target_branch.as_str()) };
-                    resolve_workspace_base(&local_path, tb).await
-                };
-                let diff = get_workspace_diff_text(&local_path, base_ref.as_deref()).await;
-                let files = agent_service::get_changed_file_list(&local_path, base_ref.as_deref()).await;
-
-                if !files.is_empty() || !diff.is_empty() {
-                    return Ok(Json(json!({
-                        "files": files,
-                        "diff": diff,
-                    }))
-                    .into_response());
-                }
-            }
+    if let Some(worktree) = worktree {
+        info!(task_id = %id, path = %worktree.display(), "Reading the task's worktree for changes");
+        if let Some(live) = worktree_changes(&worktree, &task).await {
+            return Ok(Json(live).into_response());
         }
     }
-
-    // 3. No changes found
+    if let Some(stored) = stored {
+        return Ok(Json(stored).into_response());
+    }
     Ok(Json(json!({ "files": [], "diff": "" })).into_response())
+}
+
+/// The changes a run of `task` stored, when they list a file or a diff.
+fn stored_changes(task: &Task) -> Option<serde_json::Value> {
+    let parsed = match serde_json::from_str::<serde_json::Value>(task.changes_data.as_deref()?) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            warn!(task_id = %task.id, "Failed to parse persisted changes_data");
+            return None;
+        }
+    };
+    let has_files = parsed
+        .get("files")
+        .and_then(|f| f.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let has_diff = parsed
+        .get("diff")
+        .and_then(|d| d.as_str())
+        .is_some_and(|s| !s.is_empty());
+    (has_files || has_diff).then_some(parsed)
+}
+
+/// What `worktree` holds now as `{files, diff}`, diffed from the commit `task`
+/// began at, when it has any change.
+async fn worktree_changes(worktree: &std::path::Path, task: &Task) -> Option<serde_json::Value> {
+    // Prefer base_commit (scoped to this task) over target_branch (which
+    // includes changes from all tasks on the branch).
+    let mut base_ref = None;
+    if let Some(ref bc) = task.base_commit {
+        // Verify the commit still exists in this worktree
+        let spec = format!("{bc}^{{commit}}");
+        if let Ok(r) = GitService::exec_git(&["rev-parse", "--verify", &spec], worktree, None).await {
+            if r.exit_code == 0 {
+                base_ref = Some(bc.clone());
+            }
+        }
+    }
+    if base_ref.is_none() {
+        let target = (!task.target_branch.is_empty()).then_some(task.target_branch.as_str());
+        base_ref = resolve_workspace_base(worktree, target).await;
+    }
+
+    let diff = get_workspace_diff_text(worktree, base_ref.as_deref()).await;
+    let files = agent_service::get_changed_file_list(worktree, base_ref.as_deref()).await;
+    (!files.is_empty() || !diff.is_empty()).then(|| json!({ "files": files, "diff": diff }))
 }
 
 /// Resolves the best base ref for diffing in a workspace.

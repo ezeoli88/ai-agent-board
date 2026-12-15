@@ -213,7 +213,7 @@ const cases: Case[] = [
     name: 'closed cancelled',
     spec: { stage: 'closed', status: 'cancelled', branch_name: 'spec/x-1' },
     steps: ['done', 'done', 'done', 'done'],
-    hint: { text: 'Cancelled', tone: 'muted' },
+    hint: { text: 'Canceled', tone: 'muted' },
   },
   {
     name: 'closed',

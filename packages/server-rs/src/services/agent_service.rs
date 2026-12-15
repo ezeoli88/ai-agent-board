@@ -21,7 +21,8 @@ use crate::models::sdd::SpecStage;
 use crate::models::task::{SpecPrVerification, Task, TaskKind, TaskStatus};
 use crate::models::spec::{Spec, SpecStatus};
 use crate::services::git_service::{
-    normalize_line_endings, uncommitted_changes, GitService, UNCOMMITTED_STATUS_ARGS,
+    committed_changes, committed_diff_args, committed_line_counts, normalize_line_endings,
+    uncommitted_changes, GitService, UNCOMMITTED_STATUS_ARGS,
 };
 use crate::services::task_service::AgentOutcome;
 use crate::services::{checkout_git, repo_service, spec_chain_service, spec_service, task_service};
@@ -1843,28 +1844,26 @@ pub(crate) async fn get_changed_file_list(
 
     let mut file_statuses: StdHashMap<String, &str> = StdHashMap::new();
 
-    // Get committed changes
-    let diff_args: Vec<&str> = if let Some(base) = base_ref {
-        vec!["diff", "--name-status", base, "HEAD"]
-    } else {
-        vec!["diff", "--name-status", "--root", "HEAD"]
-    };
-
-    if let Ok(result) = GitService::exec_git(&diff_args, workspace_path, None).await {
+    // Get committed changes, by the paths their contents are read from (see
+    // `committed_diff_args`), and their line counts
+    let name_status_args = committed_diff_args("--name-status", base_ref);
+    if let Ok(result) = GitService::exec_git_untrimmed(&name_status_args, workspace_path, None).await {
         if result.exit_code == 0 {
-            for line in result.stdout.lines().filter(|l| !l.is_empty()) {
-                let parts: Vec<&str> = line.splitn(2, '\t').collect();
-                if parts.len() >= 2 {
-                    let status = match parts[0] {
-                        "A" => "added",
-                        "D" => "deleted",
-                        _ => "modified",
-                    };
-                    file_statuses.insert(parts[1].to_string(), status);
-                }
+            for (file_path, status) in committed_changes(result.stdout.as_bytes()) {
+                file_statuses.insert(file_path, status.as_str());
             }
         }
     }
+    let committed_counts = match GitService::exec_git_untrimmed(
+        &committed_diff_args("--numstat", base_ref),
+        workspace_path,
+        None,
+    )
+    .await
+    {
+        Ok(result) if result.exit_code == 0 => committed_line_counts(result.stdout.as_bytes()),
+        _ => StdHashMap::new(),
+    };
 
     // Get uncommitted changes. The output is read untrimmed: the first entry
     // can start with a space (` M README.md`), and its status is in the two
@@ -1884,24 +1883,8 @@ pub(crate) async fn get_changed_file_list(
     let max_content_size = 500_000; // 500KB limit per file
 
     for (file_path, status) in &file_statuses {
-        let (mut additions, mut deletions) = (0i64, 0i64);
-
-        // Get line counts from committed numstat
-        let numstat_args: Vec<&str> = if let Some(base) = base_ref {
-            vec!["diff", "--numstat", base, "HEAD", "--", file_path]
-        } else {
-            vec!["diff", "--numstat", "--root", "HEAD", "--", file_path]
-        };
-
-        if let Ok(result) = GitService::exec_git(&numstat_args, workspace_path, None).await {
-            if result.exit_code == 0 && !result.stdout.is_empty() {
-                let parts: Vec<&str> = result.stdout.split('\t').collect();
-                if parts.len() >= 2 {
-                    additions = parts[0].trim().parse().unwrap_or(0);
-                    deletions = parts[1].trim().parse().unwrap_or(0);
-                }
-            }
-        }
+        // Line counts from the committed numstat
+        let (mut additions, mut deletions) = committed_counts.get(file_path).copied().unwrap_or((0, 0));
 
         // Fallback: uncommitted numstat
         if additions == 0 && deletions == 0 && *status != "deleted" {
@@ -3638,6 +3621,59 @@ mod tests {
             );
             assert_eq!((&calc["additions"], &calc["deletions"]), (&json!(5), &json!(1)));
             assert_eq!(files["src/new.js"]["newContent"], "one\ntwo\n");
+        }
+
+        /// The committed changes are read with `-z --no-renames`: a renamed
+        /// file is its deleted old path and its added new one (not one
+        /// `old\tnew` path), and `ñandú.txt` comes as it is, not C-quoted
+        /// (`"\303\261and\303\272.txt"`), so both contents and the counts of
+        /// every path are found.
+        #[tokio::test]
+        async fn committed_renames_and_accented_paths_are_listed_by_their_real_paths() {
+            let repo = TestRepo::new();
+            repo.append_config("[core]\n\tquotepath = true\n");
+            repo.write("old name.txt", "keep\nme\n");
+            repo.write("src/lib.rs", "fn a() {}\n");
+            repo.write("docs/canción.md", "la\n");
+            let base = repo.commit("Base");
+            repo.git(&["mv", "old name.txt", "docs/new name.txt"]);
+            repo.write("ñandú.txt", "uno\ndos\n");
+            repo.write("src/lib.rs", "fn a() {}\nfn b() {}\n");
+            repo.write("docs/canción.md", "la\nla\n");
+            repo.commit("Task work");
+
+            let files = listed(&repo, &base).await;
+
+            let summary = |path: &str| {
+                let file = files.get(path).unwrap_or_else(|| panic!("{path} not listed: {files:?}"));
+                (
+                    file["status"].clone(),
+                    file["oldContent"].clone(),
+                    file["newContent"].clone(),
+                    (file["additions"].clone(), file["deletions"].clone()),
+                )
+            };
+            assert_eq!(files.len(), 5, "{files:?}");
+            assert_eq!(
+                summary("docs/canción.md"),
+                (json!("modified"), json!("la\n"), json!("la\nla\n"), (json!(1), json!(0)))
+            );
+            assert_eq!(
+                summary("old name.txt"),
+                (json!("deleted"), json!("keep\nme\n"), json!(""), (json!(0), json!(2)))
+            );
+            assert_eq!(
+                summary("docs/new name.txt"),
+                (json!("added"), json!(""), json!("keep\nme\n"), (json!(2), json!(0)))
+            );
+            assert_eq!(
+                summary("ñandú.txt"),
+                (json!("added"), json!(""), json!("uno\ndos\n"), (json!(2), json!(0)))
+            );
+            assert_eq!(
+                summary("src/lib.rs"),
+                (json!("modified"), json!("fn a() {}\n"), json!("fn a() {}\nfn b() {}\n"), (json!(1), json!(0)))
+            );
         }
     }
 }

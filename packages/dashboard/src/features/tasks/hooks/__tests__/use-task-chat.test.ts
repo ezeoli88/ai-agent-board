@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createElement, type ReactNode } from 'react'
-import { useTaskChat } from '../use-task-chat'
+import { useTaskChat, type RunStop } from '../use-task-chat'
 import type { ChatMessageEvent, ToolActivityEvent } from '@dash-agent/shared'
 
 // ---------------------------------------------------------------------------
@@ -22,6 +22,7 @@ let sseCallbacks: {
   onStatusChange?: (status: string) => void
   onComplete?: (prUrl: string) => void
   onError?: (message: string) => void
+  onErrorEvent?: (error: { message: string; canceled: boolean }) => void
 }
 
 let connectionStatus = 'connected'
@@ -38,6 +39,7 @@ vi.mock('../use-task-sse', () => ({
       onStatusChange: opts.onStatusChange as typeof sseCallbacks.onStatusChange,
       onComplete: opts.onComplete as typeof sseCallbacks.onComplete,
       onError: opts.onError as typeof sseCallbacks.onError,
+      onErrorEvent: opts.onErrorEvent as typeof sseCallbacks.onErrorEvent,
     }
     return {
       connectionStatus,
@@ -318,7 +320,11 @@ describe('useTaskChat', () => {
       },
       receive: (...events: (ChatMessageEvent | ToolActivityEvent)[]) =>
         act(() => events.forEach((e) => ('role' in e ? sseCallbacks.onChatMessage?.(e) : sseCallbacks.onToolActivity?.(e)))),
-      shown: () => result.current.entries.map(({ data }) => ('role' in data ? data.content : `${data.summary}: ${data.status}`)),
+      shown: () =>
+        result.current.entries.map((entry) => {
+          const data = entry.data as ChatMessageEvent | ToolActivityEvent
+          return 'role' in data ? data.content : `${data.summary}: ${data.status}`
+        }),
     }
   }
 
@@ -422,6 +428,86 @@ describe('useTaskChat', () => {
       chat.send('Go on')
       chat.receive(message('u1', 'user', 'Go on'), done, message('u2', 'user', 'Go on'))
       expect(chat.shown()).toEqual(['Go on', 'Done', 'Go on'])
+    })
+  })
+
+  // The server clears the task's error when it runs again: the chat keeps where each run stopped
+  describe('where a run stopped', () => {
+    const CANCELED = 'Task canceled by user'
+
+    function renderStops() {
+      const { result } = renderHook(() => useTaskChat({ taskId: 'task-1', enabled: true }), {
+        wrapper: createWrapper(queryClient),
+      })
+      return {
+        status: (name: string) => act(() => sseCallbacks.onStatusChange?.(name)),
+        error: (message: string, canceled = false) => act(() => sseCallbacks.onErrorEvent?.({ message, canceled })),
+        say: (id: string, content: string) =>
+          act(() => sseCallbacks.onChatMessage?.({ id, role: 'assistant', content, timestamp: `t-${id}` })),
+        run: (...events: ToolActivityEvent[]) => act(() => events.forEach((e) => sseCallbacks.onToolActivity?.(e))),
+        shown: () =>
+          result.current.entries.map((entry) => {
+            if (entry.type === 'stop') {
+              const stop = entry.data as RunStop
+              return `[${stop.canceled ? 'canceled' : 'stopped'}${stop.status ? ` ${stop.status}` : ''}: ${stop.message}]`
+            }
+            const data = entry.data as ChatMessageEvent | ToolActivityEvent
+            return 'role' in data ? data.content : `${data.summary}: ${data.status}`
+          }),
+      }
+    }
+
+    it('keeps the stop in its place, with what the task became', () => {
+      const chat = renderStops()
+      chat.status('coding')
+      chat.say('m1', 'Reading')
+      chat.error(CANCELED, true)
+      chat.status('canceled')
+      chat.status('coding')
+      chat.say('m2', 'Going on')
+      expect(chat.shown()).toEqual(['Reading', `[canceled canceled: ${CANCELED}]`, 'Going on'])
+    })
+
+    it('takes the status the server sent first, as it does for conflicts', () => {
+      const chat = renderStops()
+      chat.status('coding')
+      chat.status('merge_conflicts')
+      chat.error('2 files conflict')
+      expect(chat.shown()).toEqual(['[stopped merge_conflicts: 2 files conflict]'])
+    })
+
+    it('shows once the stop that a new connection to the finished task tells again', () => {
+      const chat = renderStops()
+      chat.say('m1', 'Reading')
+      chat.status('failed')
+      chat.error('tests broke')
+      // The replay
+      chat.say('m1', 'Reading')
+      chat.status('failed')
+      chat.error('tests broke')
+      expect(chat.shown()).toEqual(['Reading', '[stopped failed: tests broke]'])
+    })
+
+    it('shows a new run that stops the same way', () => {
+      const chat = renderStops()
+      chat.status('failed')
+      chat.error('tests broke')
+      chat.status('planning')
+      chat.status('failed')
+      chat.error('tests broke')
+      expect(chat.shown()).toEqual(['[stopped failed: tests broke]', '[stopped failed: tests broke]'])
+    })
+
+    it('ends the run of the command a cancel left running: the next run that reuses its id is apart', () => {
+      const chat = renderStops()
+      const call = (status: ToolActivityEvent['status'], summary: string): ToolActivityEvent =>
+        ({ id: 'item_0', name: 'Bash', summary, status, timestamp: now() })
+      chat.run(call('running', 'npm test'))
+      chat.error(CANCELED, true)
+      chat.status('canceled')
+      chat.status('coding')
+      chat.run(call('running', 'npm test'))
+      expect(chat.shown()).toEqual(['npm test: running', `[canceled canceled: ${CANCELED}]`, 'npm test: running'])
     })
   })
 

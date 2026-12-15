@@ -65,7 +65,7 @@ export function CancelSpecButton({ specId, className }: CancelSpecButtonProps) {
       if (status === 'cancel_requested') {
         toast.info('Stopping the agent', { description: 'The spec updates when its run ends.' })
       } else {
-        toast.success('Agent stopped', { description: 'The spec was marked as cancelled.' })
+        toast.success('Agent stopped', { description: 'The spec was marked as canceled.' })
       }
     } catch (error) {
       console.error('Failed to cancel spec:', error)

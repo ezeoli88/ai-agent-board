@@ -271,7 +271,7 @@ describe('SentStage chain view', () => {
     expect(await screen.findByText('This spec is done.')).toBeInTheDocument()
     unmount()
     renderWithProviders(<SentStage spec={chainSpec({ stage: 'closed', status: 'cancelled' })} />)
-    expect(await screen.findByText('This spec was cancelled.')).toBeInTheDocument()
+    expect(await screen.findByText('This spec was canceled.')).toBeInTheDocument()
   })
 
   it('keeps the legacy view for a spec without a branch', () => {

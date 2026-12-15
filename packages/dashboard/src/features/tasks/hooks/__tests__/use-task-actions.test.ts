@@ -23,7 +23,8 @@ describe('cancel', () => {
 
   it('says a standard task is canceled', async () => {
     await cancelWith({ status: 'canceled' })
-    expect(toast.success).toHaveBeenCalledExactlyOnceWith('Task cancelled')
+    // As its status says: "Canceled"
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith('Task canceled')
     expect(toast.info).not.toHaveBeenCalled()
   })
 

@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { VisuallyHidden } from 'radix-ui'
+import { WifiOff } from 'lucide-react'
 import {
   Sheet,
   SheetContent,
@@ -14,6 +15,7 @@ import { StatusBadge } from '@/components/shared/status-badge'
 import { toast } from 'sonner'
 import { useTask } from '../hooks/use-task'
 import { useUpdateTask } from '../hooks/use-update-task'
+import { useTaskStreamLost } from '../hooks/stream-connection'
 import { useTaskUIStore } from '../stores/task-ui-store'
 import { TaskActions } from './task-actions'
 import { AgentModelSelector } from './agent-model-selector'
@@ -39,6 +41,8 @@ export function TaskDrawer() {
 
   const isOpen = !!drawerTaskId
   const { data: task, isLoading } = useTask(drawerTaskId ?? '')
+  // The task's event stream lost the server: what is shown may be stale, and an action would not reach it
+  const connectionLost = useTaskStreamLost(drawerTaskId)
 
   // Resizable drawer width
   const [widthPx, setWidthPx] = useState(MIN_WIDTH_PX)
@@ -78,8 +82,13 @@ export function TaskDrawer() {
     }
   }
 
+  // Unmounted as soon as it closes, without its slide-out. While a modal sheet animates out, Radix
+  // keeps its overlay and `pointer-events: none` on the page, so a click in those 300ms (on New
+  // Task, say, right after Escape) did nothing.
+  if (!isOpen) return null
+
   return (
-    <Sheet open={isOpen} onOpenChange={handleOpenChange}>
+    <Sheet open onOpenChange={handleOpenChange}>
       <SheetContent
         side="right"
         className="max-w-full sm:max-w-full flex flex-col p-0 gap-0"
@@ -110,12 +119,16 @@ export function TaskDrawer() {
                 <SheetTitle>{task.title}</SheetTitle>
                 <SheetDescription>Task details</SheetDescription>
               </VisuallyHidden.Root>
-              <DrawerDescription task={task} />
+              <DrawerDescription task={task} disabled={connectionLost} />
             </SheetHeader>
 
-            {/* Actions */}
+            {connectionLost && <ConnectionLostBanner />}
+
+            {/* Actions: held while the server is out of reach */}
             <div className="px-4 py-3 border-b flex-shrink-0">
-              <TaskActions task={task} variant="compact" />
+              <fieldset disabled={connectionLost} className="min-w-0">
+                <TaskActions task={task} variant="compact" />
+              </fieldset>
             </div>
 
             {/* Spec chain details (commit, files, branch, conflicts, verification): they scroll, to leave room for the chat */}
@@ -126,14 +139,18 @@ export function TaskDrawer() {
                 tabIndex={0}
                 className="px-4 py-3 border-b flex-shrink-0 max-h-[50vh] overflow-y-auto"
               >
-                <SpecTaskInfo task={task} />
+                <fieldset disabled={connectionLost} className="min-w-0">
+                  <SpecTaskInfo task={task} />
+                </fieldset>
               </div>
             )}
 
             {/* Agent / Model Selector: the server manages spec cards' agent config */}
             {task.kind === 'standard' && (
               <div className="px-4 py-3 border-b flex-shrink-0">
-                <AgentModelSelector task={task} variant="compact" />
+                <fieldset disabled={connectionLost} className="min-w-0">
+                  <AgentModelSelector task={task} variant="compact" />
+                </fieldset>
               </div>
             )}
 
@@ -162,11 +179,24 @@ export function TaskDrawer() {
   )
 }
 
+/** The task's stream reconnects on its own. After a server restart it brings the task as failed, and why. */
+function ConnectionLostBanner() {
+  return (
+    <div
+      role="status"
+      className="flex items-center gap-2 px-4 py-2 border-b flex-shrink-0 text-sm bg-amber-500/10 text-amber-800 dark:text-amber-300"
+    >
+      <WifiOff className="size-4 shrink-0" aria-hidden />
+      <span>Connection lost. Reconnecting…</span>
+    </div>
+  )
+}
+
 /**
  * Editable description inside the drawer header.
  * Allows the user to edit the description and rebuild the spec.
  */
-function DrawerDescription({ task }: { task: Task }) {
+function DrawerDescription({ task, disabled }: { task: Task; disabled: boolean }) {
   const updateTaskMutation = useUpdateTask(task.id)
 
   const isEditable = !isTerminalStatus(task.status) && !isActiveStatus(task.status)
@@ -191,7 +221,7 @@ function DrawerDescription({ task }: { task: Task }) {
       value={task.description}
       onSave={handleSaveDescription}
       isSaving={updateTaskMutation.isPending}
-      disabled={!isEditable}
+      disabled={!isEditable || disabled}
       readOnly={task.kind !== 'standard'}
       multiline
       minLength={1}

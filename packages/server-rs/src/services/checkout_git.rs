@@ -1167,7 +1167,7 @@ pub(super) fn parse_name_status_z(raw: &[u8]) -> Result<Vec<(&'static str, Strin
 
 /// Parses `diff --numstat -z --no-renames` output into line counts per path.
 /// Binary files (`-`) count as 0, like `get_changed_file_list`.
-fn parse_numstat_z(raw: &[u8]) -> HashMap<String, (i64, i64)> {
+pub(super) fn parse_numstat_z(raw: &[u8]) -> HashMap<String, (i64, i64)> {
     let text = String::from_utf8_lossy(raw);
     let mut fields = text.split('\0').filter(|field| !field.is_empty());
     let mut counts = HashMap::new();

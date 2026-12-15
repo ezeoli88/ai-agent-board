@@ -1,5 +1,5 @@
 /** Why a canceled run of a spec card ended (`RUN_CANCELED` in the server's `spec_chain_service.rs`). */
-const RUN_CANCELED = 'Agent run canceled by user'
+export const RUN_CANCELED = 'Agent run canceled by user'
 
 /** The same for a standard task (`cancel_task` in the server's `routes/tasks.rs`). */
 const TASK_CANCELED = 'Task canceled by user'

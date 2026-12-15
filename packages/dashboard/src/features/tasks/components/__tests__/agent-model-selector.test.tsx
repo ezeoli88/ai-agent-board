@@ -282,6 +282,18 @@ describe('AgentModelSelector', () => {
     expect(screen.getByLabelText('Effort')).toHaveTextContent('Max')
   })
 
+  it('opens the compact Agent list anchored to its trigger so every option is visible', async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<AgentModelSelector task={opusTask()} variant="compact" />)
+
+    await user.click(screen.getByLabelText('Agent'))
+    const listbox = await screen.findByRole('listbox')
+
+    // `popper` placement sets data-side and keeps the list inside the viewport;
+    // the default item-aligned placement could open it clipped behind a scroll arrow.
+    expect(listbox).toHaveAttribute('data-side')
+  })
+
   it('shows the agent notice for the selected agent', () => {
     renderWithProviders(
       <AgentModelSelector

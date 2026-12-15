@@ -3,15 +3,33 @@
 import { useState, useCallback, useEffect, useRef } from 'react'
 import { generateId } from '@/lib/utils'
 import type { ChatMessageEvent, ToolActivityEvent } from '@dash-agent/shared'
-import { useTaskSSE } from './use-task-sse'
+import { useTaskSSE, type SSEErrorNotice } from './use-task-sse'
 import type { TaskStatus } from '../types'
 
-export interface ChatEntry {
-  type: 'message' | 'tool'
-  data: ChatMessageEvent | ToolActivityEvent
-  /** A message sent from here that no replay has brought yet. Its id is not the server's. */
-  isLocal?: boolean
+/**
+ * Where a run stopped: an `error` event of the stream. The task's `error` only says why it is
+ * stopped now, and the server clears it when the task runs again.
+ */
+export interface RunStop {
+  id: string
+  message: string
+  /** The user stopped it. */
+  canceled: boolean
+  /** What the task became, when the stream told: failed, canceled, merge_conflicts or awaiting_review. */
+  status?: TaskStatus
 }
+
+export type ChatEntry =
+  | {
+      type: 'message' | 'tool'
+      data: ChatMessageEvent | ToolActivityEvent
+      /** A message sent from here that no replay has brought yet. Its id is not the server's. */
+      isLocal?: boolean
+    }
+  | { type: 'stop'; data: RunStop; isLocal?: undefined }
+
+/** The statuses a run stops in. The server sends one next to the error that says why. */
+const STOP_STATUSES: readonly TaskStatus[] = ['failed', 'canceled', 'merge_conflicts', 'awaiting_review']
 
 interface UseTaskChatOptions {
   taskId: string
@@ -26,13 +44,13 @@ interface UseTaskChatOptions {
  * True when a `running` event is about the tool call of the entry at `index`, not a new one with
  * its id: Codex numbers its items from `item_0` again on each run. A call that ended does not run
  * again, but Antigravity can report one as running more than once. A canceled run leaves its last
- * call as running, so the next run is told apart by its messages, or by what it runs.
+ * call as running, so the next run is told apart by its messages, where it stopped, or by what it runs.
  */
 function isSameCall(entries: ChatEntry[], index: number, event: ToolActivityEvent): boolean {
   const { status, summary } = entries[index].data as ToolActivityEvent
   return status === 'running'
     && (!summary || summary === event.summary)
-    && !entries.slice(index).some(e => e.type === 'message')
+    && !entries.slice(index).some(e => e.type !== 'tool')
 }
 
 export function useTaskChat(options: UseTaskChatOptions) {
@@ -48,8 +66,54 @@ export function useTaskChat(options: UseTaskChatOptions) {
     return false
   }, [])
 
+  // Where the stream is, to place each stop: the stop status it told last, if nothing came after
+  // it, and whether a run started since the last stop it told
+  const stopStatusRef = useRef<TaskStatus | null>(null)
+  const runStartedRef = useRef(false)
+  // A stop the stream told before the status it ended in
+  const stopWithoutStatusRef = useRef<string | null>(null)
+  // Why the run stopped, while that stop is the last entry
+  const lastStopRef = useRef<string | null>(null)
+
+  const handleStatus = useCallback((status: TaskStatus) => {
+    const stopsRun = STOP_STATUSES.includes(status)
+    const stopId = stopWithoutStatusRef.current
+    stopWithoutStatusRef.current = null
+    if (!stopsRun) {
+      stopStatusRef.current = null
+      runStartedRef.current = true
+      return
+    }
+    if (stopId) {
+      setEntries(prev => prev.map(e => (e.type === 'stop' && e.data.id === stopId ? { ...e, data: { ...e.data, status } } : e)))
+      return
+    }
+    stopStatusRef.current = status
+  }, [])
+
+  const handleStop = useCallback(({ message, canceled }: SSEErrorNotice) => {
+    const status = stopStatusRef.current ?? undefined
+    // Each new connection to a finished task tells again why it stopped, after its history
+    const toldAgain = !runStartedRef.current && lastStopRef.current === message
+    stopStatusRef.current = null
+    runStartedRef.current = false
+    if (toldAgain) return
+    const stop: RunStop = { id: generateId(), message, canceled, status }
+    stopWithoutStatusRef.current = status ? null : stop.id
+    lastStopRef.current = message
+    setEntries(prev => [...prev, { type: 'stop', data: stop }])
+  }, [])
+
+  /** What came after a stop: the next status is not what that stop ended in. */
+  const afterStop = useCallback(() => {
+    stopStatusRef.current = null
+    stopWithoutStatusRef.current = null
+    lastStopRef.current = null
+  }, [])
+
   const handleChatMessage = useCallback((event: ChatMessageEvent) => {
     if (isRepeated(event)) return
+    afterStop()
     setEntries(prev => {
       const entry: ChatEntry = { type: 'message', data: event }
       // The server never sends the user's messages live, only in a replay
@@ -58,10 +122,11 @@ export function useTaskChat(options: UseTaskChatOptions) {
         : -1
       return sentIndex >= 0 ? prev.map((e, i) => (i === sentIndex ? entry : e)) : [...prev, entry]
     })
-  }, [isRepeated])
+  }, [isRepeated, afterStop])
 
   const handleToolActivity = useCallback((event: ToolActivityEvent) => {
     if (isRepeated(event)) return
+    afterStop()
     setEntries(prev => {
       // If an entry with this tool id already exists, update its status: the last one, of the current run
       const existingIndex = prev.findLastIndex(
@@ -85,16 +150,21 @@ export function useTaskChat(options: UseTaskChatOptions) {
       }
       return [...prev, { type: 'tool', data: event }]
     })
-  }, [isRepeated])
+  }, [isRepeated, afterStop])
 
   const sse = useTaskSSE({
     taskId: options.taskId,
     enabled: options.enabled,
     onChatMessage: handleChatMessage,
     onToolActivity: handleToolActivity,
-    onStatusChange: options.onStatusChange,
+    // `useTaskSSE` calls the latest callbacks it was given
+    onStatusChange: (status) => {
+      handleStatus(status)
+      options.onStatusChange?.(status)
+    },
     onComplete: options.onComplete,
     onError: options.onError,
+    onErrorEvent: handleStop,
   })
 
   // Reconnect SSE when task transitions from terminal → active (e.g., retry), if the server ended
@@ -118,16 +188,20 @@ export function useTaskChat(options: UseTaskChatOptions) {
       content,
       timestamp: new Date().toISOString(),
     }
+    afterStop()
     setEntries(prev => [...prev, { type: 'message', data: event, isLocal: true }])
     return () => setEntries(prev => prev.filter(e => e.data.id !== event.id))
-  }, [])
+  }, [afterStop])
 
   return {
     entries,
     isConnected: sse.connectionStatus === 'connected',
     status: sse.connectionStatus,
+    /** The stream lost the server and tries again: a message sent now may not reach it. */
+    connectionLost: sse.connectionLost,
     clearEntries: () => {
       receivedRef.current.clear()
+      afterStop()
       setEntries([])
     },
     addUserMessage,

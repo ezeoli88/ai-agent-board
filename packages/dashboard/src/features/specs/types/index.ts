@@ -33,6 +33,6 @@ export const SPEC_STATUS_LABELS: Record<SpecStatus, string> = {
   generating: 'Running',
   ready: 'Ready',
   failed: 'Failed',
-  cancelled: 'Cancelled',
+  cancelled: 'Canceled',
 }
 

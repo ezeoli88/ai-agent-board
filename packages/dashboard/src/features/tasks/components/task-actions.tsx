@@ -571,6 +571,25 @@ function getActionsForStatus(task: Task): ActionConfig[] {
   return actionsByStatus[status] || []
 }
 
+/**
+ * True when the task may have changes for its Diff page. A canceled or failed standard task keeps
+ * what its run changed in its own worktree until it is deleted; its base commit is recorded once
+ * that worktree exists, so a task that stopped before has nothing to show. Chain cards show only
+ * what their commits stored, so a canceled or failed one has no Diff.
+ */
+function hasDiffToShow(task: Task): boolean {
+  switch (task.status) {
+    case 'draft':
+    case 'backlog':
+      return false
+    case 'canceled':
+    case 'failed':
+      return task.kind === 'standard' && !!task.base_commit
+    default:
+      return true
+  }
+}
+
 function RequestChangesDialog({
   onSubmit,
   isPending,
@@ -797,7 +816,7 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
     // Falls through to standard action rendering below
   }
 
-  const showDiffButton = task.status !== 'canceled' && task.status !== 'failed' && task.status !== 'draft' && task.status !== 'backlog'
+  const showDiffButton = hasDiffToShow(task)
 
   // If no actions available (the compact variant still renders when it has a Diff or VS Code button to show)
   if (actions.length === 0 && !(isCompact && showDiffButton) && !showEditorButton) {

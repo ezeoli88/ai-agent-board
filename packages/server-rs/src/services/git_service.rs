@@ -113,6 +113,52 @@ pub(crate) fn uncommitted_changes(raw: &[u8]) -> Vec<(String, ChangeStatus)> {
         .collect()
 }
 
+/// `git diff` arguments for what was committed since `base` (without one,
+/// `--root HEAD`), as `--name-status` or `--numstat` entries (`format`). Run
+/// them with [`GitService::exec_git_untrimmed`]. With `-z` no path is quoted
+/// (`ñandú.txt` is not `"\303\261and\303\272.txt"`), and with `--no-renames` a
+/// renamed file is listed as its deleted old path and its added new one, so
+/// every entry has the one path its contents are read from.
+pub(crate) fn committed_diff_args<'a>(format: &'a str, base: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec!["diff", format, "-z", "--no-renames"];
+    match base {
+        Some(base) => args.extend([base, "HEAD"]),
+        None => args.extend(["--root", "HEAD"]),
+    }
+    args.push("--");
+    args
+}
+
+/// The committed changes in the `--name-status` output of
+/// [`committed_diff_args`], as `(path, status)` in git's order. Output git
+/// would not write gives no changes.
+pub(crate) fn committed_changes(raw: &[u8]) -> Vec<(String, ChangeStatus)> {
+    let entries = match checkout_git::parse_name_status_z(raw) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!("Could not read the committed changes: {e}");
+            return Vec::new();
+        }
+    };
+    entries
+        .into_iter()
+        .map(|(status, path)| {
+            let status = match status {
+                "added" => ChangeStatus::Added,
+                "deleted" => ChangeStatus::Deleted,
+                _ => ChangeStatus::Modified,
+            };
+            (path, status)
+        })
+        .collect()
+}
+
+/// Lines added and deleted per path in the `--numstat` output of
+/// [`committed_diff_args`]. A binary file counts 0 and 0.
+pub(crate) fn committed_line_counts(raw: &[u8]) -> HashMap<String, (i64, i64)> {
+    checkout_git::parse_numstat_z(raw)
+}
+
 /// What an `XY` status code means to the diff viewer, which compares the base
 /// with the working tree: a file new to git (untracked, or added to the index)
 /// is added, one deleted from the index or the working tree is deleted, and
@@ -1403,21 +1449,9 @@ impl GitService {
         };
 
         // Get committed changes
-        let diff_result = if let Some(ref base_ref) = resolved_base {
-            Self::exec_git(
-                &["diff", "--name-status", base_ref, "HEAD"],
-                worktree_path,
-                None,
-            )
-            .await?
-        } else {
-            Self::exec_git(
-                &["diff", "--name-status", "--root", "HEAD"],
-                worktree_path,
-                None,
-            )
-            .await?
-        };
+        let base = resolved_base.as_deref();
+        let diff_result =
+            Self::exec_git_untrimmed(&committed_diff_args("--name-status", base), worktree_path, None).await?;
 
         // Get uncommitted changes
         let status_result =
@@ -1426,22 +1460,8 @@ impl GitService {
         let mut file_statuses: HashMap<String, ChangeStatus> = HashMap::new();
 
         // Process committed changes
-        if diff_result.exit_code == 0 && !diff_result.stdout.is_empty() {
-            for line in diff_result.stdout.lines().filter(|l| !l.is_empty()) {
-                let parts: Vec<&str> = line.splitn(2, '\t').collect();
-                if parts.len() < 2 {
-                    continue;
-                }
-                let status_char = parts[0];
-                let file_path = parts[1].to_string();
-
-                let status = if status_char == "A" {
-                    ChangeStatus::Added
-                } else if status_char == "D" {
-                    ChangeStatus::Deleted
-                } else {
-                    ChangeStatus::Modified
-                };
+        if diff_result.exit_code == 0 {
+            for (file_path, status) in committed_changes(diff_result.stdout.as_bytes()) {
                 file_statuses.insert(file_path, status);
             }
         }
@@ -1466,34 +1486,20 @@ impl GitService {
             return Ok(Vec::new());
         }
 
+        // Line counts of the committed changes, by the same paths
+        let numstat_result =
+            Self::exec_git_untrimmed(&committed_diff_args("--numstat", base), worktree_path, None).await?;
+        let committed_counts = if numstat_result.exit_code == 0 {
+            committed_line_counts(numstat_result.stdout.as_bytes())
+        } else {
+            HashMap::new()
+        };
+
         let mut changed_files = Vec::new();
 
         for (file_path, status) in &file_statuses {
-            // Get numstat
-            let numstat_result = if let Some(ref base_ref) = resolved_base {
-                Self::exec_git(
-                    &["diff", "--numstat", base_ref, "HEAD", "--", file_path],
-                    worktree_path,
-                    None,
-                )
-                .await?
-            } else {
-                Self::exec_git(
-                    &["diff", "--numstat", "--root", "HEAD", "--", file_path],
-                    worktree_path,
-                    None,
-                )
-                .await?
-            };
-
-            let (mut additions, mut deletions) = (0i64, 0i64);
-            if numstat_result.exit_code == 0 && !numstat_result.stdout.is_empty() {
-                let parts: Vec<&str> = numstat_result.stdout.split('\t').collect();
-                if parts.len() >= 2 {
-                    additions = parts[0].parse().unwrap_or(0);
-                    deletions = parts[1].parse().unwrap_or(0);
-                }
-            }
+            let (mut additions, mut deletions) =
+                committed_counts.get(file_path).copied().unwrap_or((0, 0));
 
             // If numstat didn't return results, check uncommitted
             if additions == 0 && deletions == 0 && *status != ChangeStatus::Deleted {
@@ -2023,6 +2029,49 @@ mod tests {
         assert_eq!(
             listed,
             [("calc.js", &ChangeStatus::Modified, Some("one\ntwo\n"), Some("one\nTWO\n"))]
+        );
+    }
+
+    /// What the branch committed is read with `-z --no-renames`: a renamed
+    /// file is its deleted old path and its added new one (not one `old\tnew`
+    /// path), and accented paths come as they are, not C-quoted, so both
+    /// contents and the counts of every path are found.
+    #[tokio::test]
+    async fn committed_renames_and_accented_paths_are_listed_by_their_real_paths() {
+        let repo = TestRepo::new();
+        repo.append_config("[core]\n\tquotepath = true\n");
+        repo.write("old name.txt", "keep\nme\n");
+        repo.write("docs/canción.md", "la\n");
+        repo.commit("Base");
+        repo.git(&["checkout", "-q", "-b", "feature/task"]);
+        repo.git(&["mv", "old name.txt", "docs/new name.txt"]);
+        repo.write("ñandú.txt", "uno\ndos\n");
+        repo.write("docs/canción.md", "la\nla\n");
+        repo.commit("Task work");
+
+        let mut files = service(&repo).get_changed_files(repo.path(), "main").await.unwrap();
+
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let listed: Vec<_> = files
+            .iter()
+            .map(|f| {
+                (
+                    f.path.as_str(),
+                    &f.status,
+                    f.old_content.as_deref(),
+                    f.new_content.as_deref(),
+                    (f.additions, f.deletions),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("docs/canción.md", &ChangeStatus::Modified, Some("la\n"), Some("la\nla\n"), (1, 0)),
+                ("docs/new name.txt", &ChangeStatus::Added, Some(""), Some("keep\nme\n"), (2, 0)),
+                ("old name.txt", &ChangeStatus::Deleted, Some("keep\nme\n"), Some(""), (0, 2)),
+                ("ñandú.txt", &ChangeStatus::Added, Some(""), Some("uno\ndos\n"), (2, 0)),
+            ]
         );
     }
 }
