@@ -92,4 +92,35 @@ describe('Markdown', () => {
       expect(container.querySelector('br')).toBeNull()
     })
   })
+
+  it('follows the theme by default: light text only in the dark theme', () => {
+    const { container } = render(<Markdown content={'Run `npm test`\n\n```\nnpm test\n```'} />)
+
+    expect(container.firstElementChild).toHaveClass('dark:prose-invert', 'prose-code:bg-muted')
+    expect(container.querySelector('pre')).toHaveClass('bg-muted', 'text-foreground')
+  })
+
+  describe('with inverse, for a surface that is dark in the light theme and light in the dark one', () => {
+    function rendered() {
+      return render(<Markdown content={'Run `npm test`\n\n- one\n\n```\nnpm test\n```'} inverse />).container
+    }
+
+    it('shows light text in the light theme and dark text in the dark one', () => {
+      const classes = rendered().firstElementChild!.classList
+
+      expect(classes).toContain('not-dark:prose-invert')
+      expect(classes).not.toContain('dark:prose-invert')
+    })
+
+    it("tints inline code, bullets and code blocks from the text's own colors, not the page's", () => {
+      const container = rendered()
+
+      expect(container.firstElementChild).not.toHaveClass('prose-code:bg-muted')
+      expect(container.firstElementChild).toHaveClass('prose-code:bg-current/15', 'prose-li:marker:text-current')
+      const pre = container.querySelector('pre')!
+      expect(pre).toHaveClass('overflow-x-auto')
+      expect(pre).not.toHaveClass('bg-muted')
+      expect(pre).not.toHaveClass('text-foreground')
+    })
+  })
 })

@@ -1,6 +1,6 @@
 //! Validation and run-time sanitization of per-entity agent configuration
 //! (`agent_model`, `agent_effort`) for tasks and specs, and of the agent a
-//! task runs with ([`task_agent_type`]).
+//! task runs with ([`task_agent_type`], [`task_agent`]).
 //!
 //! Two layers:
 //! - **Input validation** (`validate_agent_config`): enforced on REST/MCP
@@ -15,7 +15,9 @@
 
 use crate::agent::types::AgentType;
 use crate::error::AppError;
+use crate::models::task::Task;
 use crate::services::agent_detection_service::{self, DetectedAgent};
+use crate::services::settings_service;
 use crate::AppState;
 
 /// The only accepted reasoning-effort values. `None`/absent means "Default":
@@ -76,12 +78,13 @@ pub fn validate_agent_config(model: Option<&str>, effort: Option<&str>) -> Resul
 /// The agents a task can run with: one runner each, see [`AgentType`].
 const TASK_AGENTS: &str = "Pick Claude Code, Codex, Copilot, Gemini or MiniMax.";
 
-/// The agent a standard task runs with: its own `agent_type`, or Claude Code
-/// when it has none. A name the server has no runner for (OpenRouter, which is
+/// The agent a task's `agent_type` names, Claude Code for none (a task with
+/// none runs with the default agent of Settings when one can run tasks: see
+/// [`task_agent`]). A name the server has no runner for (OpenRouter, which is
 /// only set up and detected, or any unknown one) is a validation error, never
 /// a silent switch to Claude Code. Checked when a task is created or edited
-/// (REST and MCP) and again before each run of its agent, for rows stored
-/// before the check existed.
+/// (REST and MCP) and again before each run of its agent ([`task_agent`]), for
+/// rows stored before the check existed.
 pub fn task_agent_type(agent_type: Option<&str>) -> Result<AgentType, AppError> {
     let Some(agent) = agent_type else {
         return Ok(AgentType::ClaudeCode);
@@ -92,6 +95,76 @@ pub fn task_agent_type(agent_type: Option<&str>) -> Result<AgentType, AppError> 
             other => format!("Unknown agent {:?}. {TASK_AGENTS}", truncate_for_message(other)),
         })
     })
+}
+
+/// The agent a standard task runs with, and that agent's model and effort
+/// (`None`: the agent's own default). They are validated and checked against
+/// the detected catalog later, by [`resolve_agent_config_for_run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskAgent {
+    pub agent_type: AgentType,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// The default agent and model chosen in Settings (`default_agent_type` and
+/// `default_agent_model` in `user_settings`). Settings has no effort.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultAgent {
+    pub agent_type: Option<String>,
+    pub model: Option<String>,
+}
+
+/// What a standard task stored with `agent_type`, `model` and `effort` runs with.
+///
+/// - With its own agent: that agent ([`task_agent_type`], an error for one that
+///   can't run tasks) with the task's own model and effort.
+/// - With none ("Default" in the dashboard): the `default` agent of Settings,
+///   with the task's own model and effort if it has them, else the default's
+///   model. A default model that is no model ID ([`is_valid_model_id`]) is left
+///   out: Settings stores any text.
+/// - With none and no default that can run tasks (none set, OpenRouter, an
+///   unknown name): Claude Code with the task's own model and effort, never the
+///   default's model, which is another agent's.
+pub fn task_agent(
+    agent_type: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    default: &DefaultAgent,
+) -> Result<TaskAgent, AppError> {
+    let own = |agent_type| TaskAgent {
+        agent_type,
+        model: model.map(str::to_string),
+        effort: effort.map(str::to_string),
+    };
+    if agent_type.is_some() {
+        return task_agent_type(agent_type).map(own);
+    }
+    let Some(default_agent) = default.agent_type.as_deref().and_then(|a| a.parse::<AgentType>().ok()) else {
+        return Ok(own(AgentType::ClaudeCode));
+    };
+    let mut agent = own(default_agent);
+    if agent.model.is_none() {
+        agent.model = default.model.clone().filter(|m| {
+            let valid = is_valid_model_id(m);
+            if !valid {
+                tracing::warn!(model = %truncate_for_message(m), "Default model of Settings is no model ID; left out");
+            }
+            valid
+        });
+    }
+    Ok(agent)
+}
+
+/// [`task_agent`] for `task`, with the default agent stored in Settings.
+pub async fn task_agent_for_run(state: &AppState, task: &Task) -> Result<TaskAgent, AppError> {
+    let (agent_type, model) = state.db.call(|conn| settings_service::get_default_agent(conn)).await?;
+    task_agent(
+        task.agent_type.as_deref(),
+        task.agent_model.as_deref(),
+        task.agent_effort.as_deref(),
+        &DefaultAgent { agent_type, model },
+    )
 }
 
 /// Caps user-provided values echoed back in error messages.
@@ -361,6 +434,91 @@ mod tests {
             (long.as_str(), format!("Unknown agent \"{}…\". {pick}", "x".repeat(64))),
         ] {
             match task_agent_type(Some(agent)) {
+                Err(AppError::Validation(msg)) => assert_eq!(msg, expected),
+                other => panic!("{agent:?}: expected a validation error, got {other:?}"),
+            }
+        }
+    }
+
+    // ---- the agent, model and effort a task runs with ----
+
+    fn default_agent(agent_type: Option<&str>, model: Option<&str>) -> DefaultAgent {
+        DefaultAgent { agent_type: agent_type.map(String::from), model: model.map(String::from) }
+    }
+
+    fn runs(agent_type: AgentType, model: Option<&str>, effort: Option<&str>) -> TaskAgent {
+        TaskAgent { agent_type, model: model.map(String::from), effort: effort.map(String::from) }
+    }
+
+    #[test]
+    fn a_task_without_an_agent_runs_with_the_default_agent_and_its_model() {
+        let codex = default_agent(Some("codex"), Some("gpt-5.2-codex"));
+        assert_eq!(task_agent(None, None, None, &codex).unwrap(), runs(AgentType::Codex, Some("gpt-5.2-codex"), None));
+        // A model or an effort of the task's own comes first.
+        assert_eq!(
+            task_agent(None, Some("gpt-5-mini"), Some("high"), &codex).unwrap(),
+            runs(AgentType::Codex, Some("gpt-5-mini"), Some("high"))
+        );
+        // A default without a model: the agent's own default model.
+        for agent in [
+            AgentType::ClaudeCode,
+            AgentType::Codex,
+            AgentType::Copilot,
+            AgentType::Gemini,
+            AgentType::MiniMax,
+        ] {
+            let default = default_agent(Some(agent.as_str()), None);
+            assert_eq!(task_agent(None, None, None, &default).unwrap(), runs(agent, None, None));
+        }
+    }
+
+    #[test]
+    fn a_task_with_its_own_agent_runs_with_it_whatever_the_default() {
+        let codex = default_agent(Some("codex"), Some("gpt-5.2-codex"));
+        assert_eq!(task_agent(Some("gemini"), None, None, &codex).unwrap(), runs(AgentType::Gemini, None, None));
+        assert_eq!(
+            task_agent(Some("claude-code"), Some("opus"), Some("max"), &codex).unwrap(),
+            runs(AgentType::ClaudeCode, Some("opus"), Some("max"))
+        );
+        // Its own agent is the default's: still only its own model.
+        assert_eq!(task_agent(Some("codex"), None, None, &codex).unwrap(), runs(AgentType::Codex, None, None));
+    }
+
+    #[test]
+    fn a_task_without_an_agent_runs_claude_code_when_no_default_agent_can_run_tasks() {
+        for default in [
+            DefaultAgent::default(),
+            default_agent(None, Some("opus")),
+            default_agent(Some("openrouter"), Some("anthropic/claude-x:free")),
+            default_agent(Some("bogus"), Some("gpt-5.2-codex")),
+            default_agent(Some(""), None),
+        ] {
+            assert_eq!(task_agent(None, None, None, &default).unwrap(), runs(AgentType::ClaudeCode, None, None), "{default:?}");
+            assert_eq!(
+                task_agent(None, Some("opus"), Some("high"), &default).unwrap(),
+                runs(AgentType::ClaudeCode, Some("opus"), Some("high")),
+                "{default:?}"
+            );
+        }
+    }
+
+    /// Settings stores any text as the default model; one that is no model ID
+    /// never reaches a command line, and is no reason to fail the task.
+    #[test]
+    fn a_default_model_that_is_no_model_id_is_left_out() {
+        let default = default_agent(Some("codex"), Some("x' ; calc"));
+        assert_eq!(task_agent(None, None, None, &default).unwrap(), runs(AgentType::Codex, None, None));
+    }
+
+    #[test]
+    fn a_task_with_an_agent_that_cannot_run_tasks_fails_whatever_the_default() {
+        let codex = default_agent(Some("codex"), Some("gpt-5.2-codex"));
+        let pick = "Pick Claude Code, Codex, Copilot, Gemini or MiniMax.";
+        for (agent, expected) in [
+            ("openrouter", format!("OpenRouter can't run tasks. {pick}")),
+            ("bogus", format!("Unknown agent \"bogus\". {pick}")),
+        ] {
+            match task_agent(Some(agent), None, None, &codex) {
                 Err(AppError::Validation(msg)) => assert_eq!(msg, expected),
                 other => panic!("{agent:?}: expected a validation error, got {other:?}"),
             }

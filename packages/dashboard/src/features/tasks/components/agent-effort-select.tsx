@@ -1,7 +1,7 @@
 'use client'
 
 import { AlertTriangle } from 'lucide-react'
-import type { AgentEffort, AgentModel } from '@dash-agent/shared'
+import type { AgentEffort, AgentModel, DetectedAgent } from '@dash-agent/shared'
 import {
   Select,
   SelectContent,
@@ -18,6 +18,8 @@ import {
   getModelEffortLevels,
   isAgentEffort,
 } from '../utils/agent-effort'
+import { getAgentDisplayInfo } from '../utils/agent-display'
+import { getAgentUnavailableReason } from '../utils/task-agents'
 
 export interface AgentEffortSelectProps {
   /** Model whose `effort_levels` populate the options. */
@@ -82,6 +84,26 @@ export function AgentEffortSelect({
         {isStaleValue && <SelectItem value={value}>{getEffortLabel(value)}</SelectItem>}
       </SelectContent>
     </Select>
+  )
+}
+
+/**
+ * An agent in the Agent selects. One that can't run (not installed, not set
+ * up) is listed disabled, with the reason and where to fix it after its name.
+ * It is muted rather than faded, so the reason stays readable.
+ */
+export function AgentOption({ agent }: { agent: DetectedAgent }) {
+  const info = getAgentDisplayInfo(agent.id)
+  const reason = getAgentUnavailableReason(agent)
+  return (
+    <SelectItem
+      value={agent.id}
+      disabled={reason !== null}
+      className={reason ? 'text-muted-foreground data-[disabled]:opacity-100' : undefined}
+    >
+      {info?.icon} {info?.name ?? agent.name}
+      {reason && <span className="text-xs">{reason}</span>}
+    </SelectItem>
   )
 }
 

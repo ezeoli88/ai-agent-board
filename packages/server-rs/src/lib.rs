@@ -1386,6 +1386,7 @@ mod router_tests {
     /// of running an agent, so no test here spawns one.
     mod chain {
         mod cancel;
+        mod changes;
         mod checks;
         mod conflicts;
         mod planning;

@@ -109,7 +109,7 @@ pub fn tool_definitions() -> Value {
                         "agent_type": {
                             "type": "string",
                             "enum": ["claude-code", "codex", "copilot", "gemini", "minimax"],
-                            "description": "Agent that runs the task. Omit to use Claude Code. OpenRouter can't run tasks."
+                            "description": "Agent that runs the task. Omit to use the default agent and model of Settings, or Claude Code when Settings has none that can run tasks. OpenRouter can't run tasks."
                         },
                         "agent_model": {
                             "type": "string",

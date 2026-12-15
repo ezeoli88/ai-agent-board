@@ -45,7 +45,9 @@ export function CreateTaskDialog() {
   // Agent / model / effort selection, seeded with the last remembered choice.
   // Stale remembered values self-heal (see useAgentSelection). Only the agents
   // that can run tasks are offered: a remembered or default OpenRouter is
-  // dropped (with its model and effort), even before the agents load.
+  // dropped (with its model and effort), even before the agents load. Agents
+  // that are not installed or not set up are listed but can't be chosen, and
+  // neither the Settings default nor the remembered choice starts from one.
   const taskAgents = useMemo(() => agents?.filter((a) => isTaskAgentType(a.id)), [agents])
   const settingsDefaultAgent = settings?.default_agent_type
   const agentSelection = useAgentSelection({
@@ -56,6 +58,10 @@ export function CreateTaskDialog() {
       : undefined,
   })
   const { agentType, agentModel, agentEffort } = agentSelection
+  // Agents are listed, but none can run: the task would only fail to start.
+  // (With none listed at all, the server picks the agent, as before.)
+  const noAgentCanRun =
+    agentSelection.availableAgents.length === 0 && agentSelection.unavailableAgents.length > 0
 
   const buildTaskPayload = (): CreateTaskInput => ({
     repository_id: selectedRepoId!,
@@ -84,6 +90,7 @@ export function CreateTaskDialog() {
       toast.error('No repository selected. Please select a repository first.')
       return
     }
+    if (noAgentCanRun) return // The reason is under the agent fields
 
     try {
       await createTaskMutation.mutateAsync(buildTaskPayload())
@@ -111,6 +118,7 @@ export function CreateTaskDialog() {
       toast.error("No repository selected. Please select a repository first.");
       return;
     }
+    if (noAgentCanRun) return; // The reason is under the agent fields
 
     setIsExecuting(true);
     try {
@@ -151,6 +159,8 @@ export function CreateTaskDialog() {
   }
 
   const isSubmitting = createTaskMutation.isPending || isExecuting
+  const cannotSubmit = !selectedRepoId || !userInput.trim() || isSubmitting || noAgentCanRun
+  const noAgentMessageId = 'create-task-no-agent'
 
   return (
     <Dialog open={isCreateModalOpen} onOpenChange={handleOpenChange}>
@@ -182,8 +192,15 @@ export function CreateTaskDialog() {
             </p>
           </div>
 
-          {/* Agent, Model & Effort */}
-          <AgentConfigFields selection={agentSelection} idPrefix="" disabled={isSubmitting} />
+          {/* Agent, Model & Effort (hidden while empty, so no agent listed adds no gap) */}
+          <div className="space-y-2 empty:hidden">
+            <AgentConfigFields selection={agentSelection} idPrefix="" disabled={isSubmitting} />
+            {noAgentCanRun && (
+              <p id={noAgentMessageId} className="text-xs text-destructive">
+                No agent can run tasks yet. Set one up as the Agent list shows.
+              </p>
+            )}
+          </div>
 
           {/* Actions */}
           <div className="flex justify-end gap-3">
@@ -198,7 +215,8 @@ export function CreateTaskDialog() {
             <Button
               type="submit"
               variant="outline"
-              disabled={!selectedRepoId || !userInput.trim() || isSubmitting}
+              disabled={cannotSubmit}
+              aria-describedby={noAgentCanRun ? noAgentMessageId : undefined}
             >
               {createTaskMutation.isPending && !isExecuting ? (
                 <>
@@ -214,7 +232,8 @@ export function CreateTaskDialog() {
             </Button>
             <Button
               type="button"
-              disabled={!selectedRepoId || !userInput.trim() || isSubmitting}
+              disabled={cannotSubmit}
+              aria-describedby={noAgentCanRun ? noAgentMessageId : undefined}
               onClick={handleCreateAndExecute}
             >
               {isExecuting ? (

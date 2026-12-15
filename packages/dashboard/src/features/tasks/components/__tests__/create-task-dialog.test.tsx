@@ -79,6 +79,28 @@ const OPENROUTER: DetectedAgent = {
   models: [{ id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4 (OpenRouter)' }],
 }
 
+/** API-based, so always installed, but it can't run until its API key is added. */
+const MINIMAX_NO_KEY: DetectedAgent = {
+  id: 'minimax',
+  name: 'MiniMax',
+  installed: true,
+  version: null,
+  authenticated: false,
+  models: [{ id: 'MiniMax-M2', name: 'MiniMax M2' }],
+}
+
+/** A CLI that is installed but not logged in. */
+const CODEX_LOGGED_OUT: DetectedAgent = { ...CODEX_WITH_EFFORT, authenticated: false }
+
+const COPILOT_NOT_INSTALLED: DetectedAgent = {
+  id: 'copilot',
+  name: 'GitHub Copilot',
+  installed: false,
+  version: null,
+  authenticated: false,
+  models: [],
+}
+
 // Mutable agents list returned by the mocked hook (hoisted so vi.mock can see it)
 const detectedAgentsMock = vi.hoisted(() => ({ current: [] as DetectedAgent[] }))
 // Mutable default agent from Settings
@@ -723,6 +745,104 @@ describe('CreateTaskDialog', () => {
       await waitFor(() => expect(captured.body).not.toBeNull())
       expect(captured.body).not.toHaveProperty('agent_type')
       expect(captured.body).not.toHaveProperty('agent_model')
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // Agents that are not installed or not set up
+  // -------------------------------------------------------------------------
+
+  describe('agents that are not installed or not set up', () => {
+    const NO_AGENT_MESSAGE = /No agent can run tasks yet/
+
+    it('lists them disabled, with the reason and where to fix it', async () => {
+      detectedAgentsMock.current = [CLAUDE_BASIC, MINIMAX_NO_KEY, CODEX_LOGGED_OUT, COPILOT_NOT_INSTALLED]
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await user.click(screen.getByLabelText('Agent'))
+      const listbox = await screen.findByRole('listbox')
+      const option = (name: RegExp) => within(listbox).getByRole('option', { name })
+
+      expect(within(listbox).getAllByRole('option')).toHaveLength(4)
+      expect(option(/Claude Code/)).not.toHaveAttribute('aria-disabled')
+
+      expect(option(/minimax/)).toHaveAttribute('aria-disabled', 'true')
+      expect(option(/minimax/)).toHaveTextContent('Not configured · Settings → Connections')
+
+      // A CLI is set up by logging in to it, not in Settings
+      expect(option(/codex/)).toHaveAttribute('aria-disabled', 'true')
+      expect(option(/codex/)).toHaveTextContent('Not configured · Log in to its CLI')
+
+      expect(option(/copilot/)).toHaveAttribute('aria-disabled', 'true')
+      expect(option(/copilot/)).toHaveTextContent('Not installed')
+    })
+
+    it('does not start from the default agent in Settings when it is not set up', async () => {
+      settingsMock.defaultAgentType = 'minimax'
+      detectedAgentsMock.current = [MINIMAX_NO_KEY, CLAUDE_BASIC]
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.getByLabelText('Agent')).toHaveTextContent('Claude Code')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({
+        agent_type: 'claude-code',
+        agent_model: 'claude-sonnet-4-20250514',
+      })
+    })
+
+    it('heals a remembered choice of an agent that is not set up', async () => {
+      detectedAgentsMock.current = [MINIMAX_NO_KEY, CLAUDE_BASIC]
+      setupStores({ lastAgent: { type: 'minimax', model: 'MiniMax-M2', effort: null } })
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.getByLabelText('Agent')).toHaveTextContent('Claude Code')
+      expect(screen.getByLabelText('Model')).toHaveTextContent('Claude Sonnet 4')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({
+        agent_type: 'claude-code',
+        agent_model: 'claude-sonnet-4-20250514',
+      })
+      await waitFor(() => expect(useTaskUIStore.getState().lastAgentType).toBe('claude-code'))
+    })
+
+    it('cannot create the task when none of the agents can run it', async () => {
+      const claudeNotInstalled: DetectedAgent = {
+        ...CLAUDE_BASIC,
+        installed: false,
+        authenticated: false,
+        models: [],
+      }
+      detectedAgentsMock.current = [claudeNotInstalled, MINIMAX_NO_KEY]
+      setupStores({ lastAgent: { type: 'minimax', model: 'MiniMax-M2', effort: null } })
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await user.type(screen.getByLabelText('What do you need?'), 'Add a date filter')
+
+      expect(screen.getByText(NO_AGENT_MESSAGE)).toBeInTheDocument()
+      for (const name of [/Create Task/i, /Create & Execute/i]) {
+        const button = screen.getByRole('button', { name })
+        expect(button).toBeDisabled()
+        expect(button).toHaveAccessibleDescription(NO_AGENT_MESSAGE)
+      }
+    })
+
+    it('says nothing about it while an agent can run the task', () => {
+      detectedAgentsMock.current = [CLAUDE_BASIC, MINIMAX_NO_KEY]
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.queryByText(NO_AGENT_MESSAGE)).not.toBeInTheDocument()
     })
   })
 

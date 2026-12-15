@@ -839,24 +839,111 @@ async fn a_restart_changes_only_the_standard_tasks_whose_agent_worked() {
 const OPENROUTER_CANT: &str = "OpenRouter can't run tasks. Pick Claude Code, Codex, Copilot, Gemini or MiniMax.";
 const UNKNOWN_AGENT: &str = "Unknown agent \"bogus\". Pick Claude Code, Codex, Copilot, Gemini or MiniMax.";
 
+/// What the prompt of a Codex run has, and no Claude Code run.
+const CODEX_INSTRUCTIONS: &str = "## IMPORTANT -- Direct Execution Required";
+
+/// Stores the default agent and model of Settings (`None` deletes them), as
+/// PATCH /api/setup/settings does, but with no check: also a value stored
+/// before the check, or by a version that knew other agents.
+async fn set_default_agent(state: &AppState, agent: Option<&str>, model: Option<&str>) {
+    use crate::services::settings_service;
+    let (agent, model) = (agent.map(String::from), model.map(String::from));
+    state
+        .db
+        .call(move |conn| {
+            for (key, value) in [("default_agent_type", agent), ("default_agent_model", model)] {
+                match value {
+                    Some(value) => settings_service::set_setting(conn, key, &value)?,
+                    None => settings_service::delete_setting(conn, key)?,
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
-async fn a_task_runs_with_its_own_agent_or_claude_code_when_it_has_none() {
+async fn a_task_runs_with_its_own_agent_whatever_the_default_agent() {
     let server = Server::new().await;
     let state = &server.state;
+    set_default_agent(state, Some("gemini"), Some("gemini-2.5-pro")).await;
     let runs = [
-        (None, AgentType::ClaudeCode),
-        (Some("codex"), AgentType::Codex),
-        (Some("copilot"), AgentType::Copilot),
-        (Some("gemini"), AgentType::Gemini),
+        ("claude-code", AgentType::ClaudeCode),
+        ("codex", AgentType::Codex),
+        ("copilot", AgentType::Copilot),
+        ("gemini", AgentType::Gemini),
     ];
-    for (n, (stored, expected)) in runs.into_iter().enumerate() {
+    for (n, (agent, expected)) in runs.into_iter().enumerate() {
         let task = server.task(TaskStatus::Draft).await;
-        set_field(state, &task.id, "agent_type", stored.map(String::from)).await;
+        set_field(state, &task.id, "agent_type", Some(agent.into())).await;
 
         let (status, body) = post_task(state, &task.id, "start", None).await;
 
-        assert_eq!(status, StatusCode::OK, "{stored:?}: {body}");
-        assert_eq!(server.agent_number(n + 1).await.agent_type, expected, "{stored:?}");
+        assert_eq!(status, StatusCode::OK, "{agent}: {body}");
+        let run = server.agent_number(n + 1).await;
+        // The default's model is the default's: the task's agent runs its own default.
+        assert_eq!((run.entity_id, run.agent_type, run.model), (task.id, expected, None), "{agent}");
+    }
+}
+
+/// A task with no agent ("Default" in the drawer) runs with the default agent
+/// of Settings, however it is started: a first run, a retry, a resume on the
+/// changes requested or on the user's message, from the dashboard and through
+/// MCP. Its prompt is the one for that agent.
+#[tokio::test]
+async fn a_task_without_an_agent_runs_with_the_default_agent_of_settings_every_way_it_starts() {
+    let server = Server::new().await;
+    let state = &server.state;
+    set_default_agent(state, Some("codex"), None).await;
+    let starts = [
+        (false, "start", TaskStatus::Draft),
+        (false, "execute", TaskStatus::Failed),
+        (false, "execute", TaskStatus::ChangesRequested),
+        (false, "feedback", TaskStatus::AwaitingReview),
+        (true, "start_task", TaskStatus::Draft),
+        (true, "execute_task", TaskStatus::ChangesRequested),
+        (true, "send_feedback", TaskStatus::AwaitingReview),
+    ];
+    for (n, (mcp, action, status)) in starts.into_iter().enumerate() {
+        let task = server.task(status).await;
+
+        if mcp {
+            server.mcp(action, json!({ "task_id": task.id, "message": MESSAGE })).await.unwrap();
+        } else {
+            let (status, body) = post_task(state, &task.id, action, Some(json!({ "message": MESSAGE }))).await;
+            assert_eq!(status, StatusCode::OK, "{action}: {body}");
+        }
+
+        let run = server.agent_number(n + 1).await;
+        assert_eq!((run.entity_id, run.agent_type, run.model), (task.id, AgentType::Codex, None), "{action}");
+        assert!(run.prompt.contains(CODEX_INSTRUCTIONS), "{action}: {}", run.prompt);
+    }
+}
+
+/// With no default agent, or one that can't run tasks (OpenRouter, a name the
+/// server does not know), a task with no agent runs Claude Code as before, and
+/// without the default's model, which is not Claude Code's.
+#[tokio::test]
+async fn a_task_without_an_agent_runs_claude_code_when_settings_has_no_default_that_runs_tasks() {
+    let server = Server::new().await;
+    let state = &server.state;
+    let defaults = [
+        (None, None),
+        (None, Some("gpt-5.2-codex")),
+        (Some("openrouter"), Some("anthropic/claude-x:free")),
+        (Some("bogus"), Some("gpt-5.2-codex")),
+    ];
+    for (n, (agent, model)) in defaults.into_iter().enumerate() {
+        set_default_agent(state, agent, model).await;
+        let task = server.task(TaskStatus::Draft).await;
+
+        let (status, body) = post_task(state, &task.id, "start", None).await;
+
+        assert_eq!(status, StatusCode::OK, "{agent:?}: {body}");
+        let run = server.agent_number(n + 1).await;
+        assert_eq!((run.entity_id, run.agent_type, run.model), (task.id, AgentType::ClaudeCode, None), "{agent:?}");
+        assert!(!run.prompt.contains(CODEX_INSTRUCTIONS), "{agent:?}: {}", run.prompt);
     }
 }
 

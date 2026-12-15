@@ -106,6 +106,16 @@ const darkStyles = {
   },
 }
 
+/**
+ * `text` with its CRLF line endings turned into LF, so the two sides are
+ * compared as git compares them. Changes stored before the server did this
+ * have the old side from git (LF) and the new side from a Windows checkout
+ * (CRLF): compared as they are, every line would differ.
+ */
+function withLfLineEndings(text: string | null | undefined): string {
+  return (text ?? '').replace(/\r\n/g, '\n')
+}
+
 export function DiffViewer({ file, className }: DiffViewerProps) {
   const { resolvedTheme } = useTheme()
   const [splitView, setSplitView] = useState(true)
@@ -128,8 +138,8 @@ export function DiffViewer({ file, className }: DiffViewerProps) {
 
     return (
       <ReactDiffViewer
-        oldValue={file.oldContent || ''}
-        newValue={file.newContent || ''}
+        oldValue={withLfLineEndings(file.oldContent)}
+        newValue={withLfLineEndings(file.newContent)}
         splitView={splitView}
         useDarkTheme={isDark}
         styles={styles}

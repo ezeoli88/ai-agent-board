@@ -29,7 +29,8 @@ describe('TaskChat for spec kinds', () => {
     ]
     const task = kind === 'standard' ? createMockTask({ status: 'done' }) : createMockChainTask({ kind, status: 'done' })
     renderWithProviders(<TaskChat task={task} />)
-    expect(screen.getByText(/Added it\./).textContent).toBe(kind === 'standard' ? content : 'Added it.')
+    // The agent's Markdown shows each line break as `<br>`
+    expect(screen.getByText(/Added it\./).innerHTML).toBe(kind === 'standard' ? content.replace(/\n/g, '<br>') : 'Added it.')
   })
 
   it('a spec task that is coding accepts messages, if its agent takes them', () => {

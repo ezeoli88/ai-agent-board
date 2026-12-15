@@ -18,11 +18,11 @@ import { useDetectedAgents } from '@/features/setup/hooks/use-detected-agents'
 import { useSettings } from '@/features/setup/hooks/use-settings'
 import { getAgentDisplayInfo, getAgentLabel } from '../utils/agent-display'
 import { getModelEffortLevels, resolveEffortForModel } from '../utils/agent-effort'
-import { isTaskAgentType } from '../utils/task-agents'
+import { getAgentUnavailableReason, isAgentAvailable, isTaskAgentType } from '../utils/task-agents'
 import { isTerminalStatus, isActiveStatus } from '../types'
 import { useUpdateTask } from '../hooks/use-update-task'
 import { useTaskUIStore } from '../stores/task-ui-store'
-import { AgentEffortSelect, AgentNotice } from './agent-effort-select'
+import { AgentEffortSelect, AgentNotice, AgentOption } from './agent-effort-select'
 import type { Task } from '../types'
 import type { AgentEffort, AgentModel, AgentType, UpdateTaskInput } from '@dash-agent/shared'
 
@@ -49,12 +49,16 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
   const modelFieldId = `${fieldId}-model`
   const effortFieldId = `${fieldId}-effort`
   const noticeId = `${fieldId}-notice`
+  const unavailableNoticeId = `${fieldId}-unavailable`
 
   // Determine if the selector should be editable
   const isEditable = (!isTerminalStatus(task.status) || task.status === 'failed') && !isActiveStatus(task.status)
 
-  // Only installed agents that can run tasks (OpenRouter is detected but can't)
-  const installedAgents = (agents ?? []).filter((a) => a.installed && isTaskAgentType(a.id))
+  // Agents that can run tasks (OpenRouter is detected but can't). The ones not
+  // installed or not set up are listed after the others, but can't be chosen.
+  const taskAgents = (agents ?? []).filter((a) => isTaskAgentType(a.id))
+  const availableAgents = taskAgents.filter(isAgentAvailable)
+  const unavailableAgents = taskAgents.filter((a) => !isAgentAvailable(a))
 
   // Current values from the task (null means "use default")
   const currentAgentType = task.agent_type ?? ''
@@ -65,32 +69,60 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
   const agentInfo = getAgentDisplayInfo(task.agent_type)
   const agentLabel = getAgentLabel(task.agent_type, task.agent_model, task.agent_effort)
 
-  // Default agent info from settings; one that can't run tasks is not named
+  // Default agent info from settings; one that can't run tasks, or is detected
+  // but not installed or not set up, is not named
   const settingsDefaultAgent = settings?.default_agent_type
+  const settingsDefaultData = taskAgents.find((a) => a.id === settingsDefaultAgent)
   const defaultAgentInfo = getAgentDisplayInfo(
-    isTaskAgentType(settingsDefaultAgent) ? settingsDefaultAgent : null
+    isTaskAgentType(settingsDefaultAgent) && (!settingsDefaultData || isAgentAvailable(settingsDefaultData))
+      ? settingsDefaultAgent
+      : null
   )
   const defaultAgentLabel = defaultAgentInfo
     ? `${defaultAgentInfo.name}${settings?.default_agent_model ? ' / ' + settings.default_agent_model : ''}`
     : 'System default'
 
-  // Models for the currently selected agent type
-  const selectedAgentData = installedAgents.find((a) => a.id === currentAgentType)
+  // The detected data of the task's agent, whether or not it can run; its models
+  // are listed either way
+  const selectedAgentData = taskAgents.find((a) => a.id === currentAgentType)
   const availableModels = selectedAgentData?.models ?? []
   const displayedModelId = currentAgentModel || availableModels[0]?.id || ''
   const selectedModel = availableModels.find((m) => m.id === displayedModelId)
 
   // Stored values that the detected-agents list no longer offers (renamed/removed
-  // models, uninstalled CLIs). They are rendered as extra options so the
+  // models, undetected CLIs, OpenRouter). They are rendered as extra options so the
   // selects show the raw stored id instead of a blank trigger.
   const isStaleAgent = currentAgentType !== '' && !selectedAgentData
   const isStaleModel = currentAgentModel !== '' && !selectedModel
+  const staleAgentReason = isTaskAgentType(currentAgentType) ? 'Not installed' : "Can't run tasks"
+
+  // Why the task's agent can't run, once the agents are known (not when they failed to load)
+  const currentAgentReason =
+    agents === undefined || currentAgentType === ''
+      ? null
+      : selectedAgentData
+        ? getAgentUnavailableReason(selectedAgentData)
+        : staleAgentReason
+  const currentAgentName = agentInfo?.name ?? currentAgentType
+  const unavailableNotice = currentAgentReason
+    ? `${currentAgentName}: ${currentAgentReason}. Choose another agent to run this task.`
+    : null
 
   const showModelSelect = currentAgentType !== '' && (availableModels.length > 0 || isStaleModel)
   // Also shown when a stored effort exists but the model has no levels, so it can be reset.
   const showEffortSelect =
     currentAgentType !== '' && (getModelEffortLevels(selectedModel).length > 0 || currentAgentEffort !== null)
   const agentNotice = selectedAgentData?.notice
+  const agentDescribedBy =
+    [unavailableNotice && unavailableNoticeId, agentNotice && noticeId].filter(Boolean).join(' ') || undefined
+  // A task's agent that can't run: the trigger names it, and the reason its
+  // option carries goes in the notice under the selects instead.
+  // `undefined` lets Radix show the chosen option's text, as usual.
+  const agentTriggerLabel = currentAgentReason ? (
+    <>
+      {agentInfo?.icon} {currentAgentName}
+    </>
+  ) : undefined
 
   /** Persists an agent config change; resolves to whether it succeeded. */
   async function updateAgentConfig(input: UpdateTaskInput, field: ConfigField): Promise<boolean> {
@@ -114,9 +146,9 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
       return
     }
 
-    // Ignore values that are not real options (e.g. the stale "not installed" item
-    // or a '' from Radix's hidden native <select>; see useAgentSelection)
-    const newAgentData = installedAgents.find((a) => a.id === value)
+    // Ignore values that are not real options (e.g. the stale "not installed" item,
+    // an agent that can't run, or a '' from Radix's hidden native <select>; see useAgentSelection)
+    const newAgentData = availableAgents.find((a) => a.id === value)
     if (!newAgentData) return
 
     // Switch to the first model of the new agent; keep the effort only if it supports it
@@ -244,17 +276,12 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
       <SelectItem value="default">
         Default{defaultAgentLabel ? ` (${defaultAgentLabel})` : ''}
       </SelectItem>
-      {installedAgents.map((agent) => {
-        const info = getAgentDisplayInfo(agent.id)
-        return (
-          <SelectItem key={agent.id} value={agent.id}>
-            {info?.icon} {info?.name ?? agent.name}
-          </SelectItem>
-        )
-      })}
+      {[...availableAgents, ...unavailableAgents].map((agent) => (
+        <AgentOption key={agent.id} agent={agent} />
+      ))}
       {isStaleAgent && (
         <SelectGroup>
-          <SelectLabel>{isTaskAgentType(currentAgentType) ? 'Not installed' : "Can't run tasks"}</SelectLabel>
+          <SelectLabel>{staleAgentReason}</SelectLabel>
           <SelectItem value={currentAgentType}>
             {agentInfo?.icon} {agentInfo?.name ?? currentAgentType}
           </SelectItem>
@@ -306,9 +333,9 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
             <SelectTrigger
               id={agentFieldId}
               className={cn('h-8 text-xs w-full', !showModelSelect && 'col-span-2')}
-              aria-describedby={agentNotice ? noticeId : undefined}
+              aria-describedby={agentDescribedBy}
             >
-              <SelectValue placeholder="Select agent" />
+              <SelectValue placeholder="Select agent">{agentTriggerLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>{agentOptions}</SelectContent>
           </Select>
@@ -345,6 +372,7 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
             </>
           )}
         </div>
+        <AgentNotice id={unavailableNoticeId} notice={unavailableNotice} />
         <AgentNotice id={noticeId} notice={agentNotice} />
       </div>
     )
@@ -377,9 +405,9 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
               <SelectTrigger
                 id={agentFieldId}
                 className="w-full"
-                aria-describedby={agentNotice ? noticeId : undefined}
+                aria-describedby={agentDescribedBy}
               >
-                <SelectValue placeholder="Select agent" />
+                <SelectValue placeholder="Select agent">{agentTriggerLabel}</SelectValue>
               </SelectTrigger>
               <SelectContent>{agentOptions}</SelectContent>
             </Select>
@@ -420,6 +448,7 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
             </div>
           )}
         </div>
+        <AgentNotice id={unavailableNoticeId} notice={unavailableNotice} />
         <AgentNotice id={noticeId} notice={agentNotice} />
       </CardContent>
     </Card>

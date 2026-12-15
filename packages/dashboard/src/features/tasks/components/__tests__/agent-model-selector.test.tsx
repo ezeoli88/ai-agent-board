@@ -65,6 +65,38 @@ const OPENROUTER: DetectedAgent = {
   models: [{ id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4 (OpenRouter)' }],
 }
 
+/** API-based, so always installed, but it can't run until its API key is added. */
+const MINIMAX_NO_KEY: DetectedAgent = {
+  id: 'minimax',
+  name: 'MiniMax',
+  installed: true,
+  version: null,
+  authenticated: false,
+  models: [
+    { id: 'MiniMax-M2', name: 'MiniMax M2' },
+    { id: 'MiniMax-M1', name: 'MiniMax M1' },
+  ],
+}
+
+/** A CLI that is installed but not logged in. */
+const CODEX_LOGGED_OUT: DetectedAgent = {
+  id: 'codex',
+  name: 'Codex',
+  installed: true,
+  version: '1.0.0',
+  authenticated: false,
+  models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex' }],
+}
+
+const COPILOT_NOT_INSTALLED: DetectedAgent = {
+  id: 'copilot',
+  name: 'GitHub Copilot',
+  installed: false,
+  version: null,
+  authenticated: false,
+  models: [],
+}
+
 const detectedAgentsMock = vi.hoisted(() => ({ current: [] as DetectedAgent[] }))
 const settingsMock = vi.hoisted(() => ({ defaultAgentType: 'claude-code' as string | null }))
 
@@ -317,6 +349,92 @@ describe('AgentModelSelector', () => {
 
       expect(labels.some((label) => label?.includes('OpenRouter'))).toBe(false)
       expect(labels).toEqual(['Default (System default)', 'Claude Code'])
+    })
+  })
+
+  describe('agents that are not installed or not set up', () => {
+    it('lists them disabled, with the reason and where to fix it', async () => {
+      detectedAgentsMock.current = [CLAUDE, MINIMAX_NO_KEY, CODEX_LOGGED_OUT, COPILOT_NOT_INSTALLED]
+      const user = userEvent.setup()
+      renderWithProviders(<AgentModelSelector task={opusTask()} variant="compact" />)
+
+      await user.click(screen.getByLabelText('Agent'))
+      const listbox = await screen.findByRole('listbox')
+      const option = (name: RegExp) => within(listbox).getByRole('option', { name })
+
+      expect(within(listbox).getAllByRole('option')).toHaveLength(5)
+      expect(option(/^Default/)).not.toHaveAttribute('aria-disabled')
+      expect(option(/^Claude Code$/)).not.toHaveAttribute('aria-disabled')
+
+      expect(option(/MiniMax/)).toHaveAttribute('aria-disabled', 'true')
+      expect(option(/MiniMax/)).toHaveTextContent('Not configured · Settings → Connections')
+      expect(option(/Codex/)).toHaveAttribute('aria-disabled', 'true')
+      expect(option(/Codex/)).toHaveTextContent('Not configured · Log in to its CLI')
+      expect(option(/Copilot/)).toHaveAttribute('aria-disabled', 'true')
+      expect(option(/Copilot/)).toHaveTextContent('Not installed')
+    })
+
+    it('shows a stored agent that is not set up with the reason, and switching fixes it', async () => {
+      detectedAgentsMock.current = [CLAUDE, MINIMAX_NO_KEY]
+      const task = createMockTask({
+        status: 'failed',
+        agent_type: 'minimax',
+        agent_model: 'MiniMax-M2',
+        agent_effort: null,
+      })
+      const patches = capturePatches(task)
+      const user = userEvent.setup()
+      renderWithProviders(<AgentModelSelector task={task} variant="compact" />)
+
+      const reason = "MiniMax: Not configured · Settings → Connections. Choose another agent to run this task."
+      const agentTrigger = screen.getByLabelText('Agent')
+      // The trigger names the agent; the reason is under it
+      expect(agentTrigger).toHaveTextContent('MiniMax')
+      expect(agentTrigger).not.toHaveTextContent('Not configured')
+      expect(screen.getByText(reason)).toBeInTheDocument()
+      expect(agentTrigger).toHaveAccessibleDescription(reason)
+      // Its models are known, so the stored one is not shown as missing
+      expect(screen.getByLabelText('Model')).toHaveTextContent('MiniMax M2')
+
+      await chooseOption(user, 'Agent', /^Claude Code$/)
+
+      await waitFor(() =>
+        expect(patches).toEqual([
+          { agent_type: 'claude-code', agent_model: 'claude-opus-4-5', agent_effort: null },
+        ])
+      )
+    })
+
+    it('shows the reason for a stored agent that is not installed', () => {
+      detectedAgentsMock.current = [CLAUDE, COPILOT_NOT_INSTALLED]
+      renderWithProviders(
+        <AgentModelSelector
+          task={createMockTask({ status: 'draft', agent_type: 'copilot', agent_model: null, agent_effort: null })}
+        />
+      )
+
+      expect(screen.getByLabelText('Agent')).toHaveAccessibleDescription(
+        'GitHub Copilot: Not installed. Choose another agent to run this task.'
+      )
+    })
+
+    it('does not name the default agent in Settings when it is not set up', async () => {
+      settingsMock.defaultAgentType = 'minimax'
+      detectedAgentsMock.current = [CLAUDE, MINIMAX_NO_KEY]
+      const user = userEvent.setup()
+      renderWithProviders(<AgentModelSelector task={opusTask()} variant="compact" />)
+
+      await user.click(screen.getByLabelText('Agent'))
+      const listbox = await screen.findByRole('listbox')
+
+      expect(within(listbox).getAllByRole('option')[0]).toHaveTextContent('Default (System default)')
+    })
+
+    it('says nothing for a stored agent that can run', () => {
+      detectedAgentsMock.current = [CLAUDE, MINIMAX_NO_KEY]
+      renderWithProviders(<AgentModelSelector task={opusTask()} variant="compact" />)
+
+      expect(screen.queryByText(/Choose another agent/)).not.toBeInTheDocument()
     })
   })
 

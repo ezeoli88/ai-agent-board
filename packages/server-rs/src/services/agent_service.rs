@@ -1831,8 +1831,10 @@ async fn get_workspace_diff(
     diff
 }
 
-/// Gets the list of changed files with status and line counts.
-async fn get_changed_file_list(
+/// Gets the list of changed files with status, line counts and the two
+/// contents the diff viewer compares. Also what GET /api/tasks/:id/changes
+/// lists for a task with no stored changes.
+pub(crate) async fn get_changed_file_list(
     workspace_path: &std::path::Path,
     base_ref: Option<&str>,
 ) -> Vec<serde_json::Value> {

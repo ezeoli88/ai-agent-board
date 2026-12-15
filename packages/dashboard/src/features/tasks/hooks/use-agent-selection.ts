@@ -3,6 +3,7 @@
 import { useMemo, useState } from 'react'
 import type { AgentEffort, AgentModel, DetectedAgent } from '@dash-agent/shared'
 import { getModelEffortLevels, resolveEffortForModel } from '../utils/agent-effort'
+import { isAgentAvailable } from '../utils/task-agents'
 
 export interface AgentSelectionInitialValues {
   agentType?: string | null
@@ -11,7 +12,10 @@ export interface AgentSelectionInitialValues {
 }
 
 export interface UseAgentSelectionOptions {
-  /** Detected agents (from `useDetectedAgents`); only installed ones are selectable. */
+  /**
+   * Detected agents (from `useDetectedAgents`); only installed and set up ones
+   * are selectable (see `isAgentAvailable`).
+   */
   agents: DetectedAgent[] | undefined
   /** Preferred agent when nothing (valid) is selected, usually `settings.default_agent_type`. */
   defaultAgentType?: string | null
@@ -20,8 +24,14 @@ export interface UseAgentSelectionOptions {
 }
 
 export interface AgentSelection {
-  installedAgents: DetectedAgent[]
-  /** Effective agent id ('' while agents are unknown and nothing was remembered). */
+  /** Agents that can run: installed and set up. Only these can be selected. */
+  availableAgents: DetectedAgent[]
+  /** Agents that are not installed or not set up: listed, but not selectable. */
+  unavailableAgents: DetectedAgent[]
+  /**
+   * Effective agent id, always an available one once agents are known: '' when
+   * none is. While agents are unknown it is the remembered id ('' if none).
+   */
   agentType: string
   /** Effective model id ('' when the agent exposes no models). */
   agentModel: string
@@ -43,7 +53,8 @@ export interface AgentSelection {
  * Raw state keeps what the user (or the remembered preference) picked; the
  * returned values are *derived* and self-healing, so stale remembered values
  * never reach the UI or the payload:
- * - unknown/uninstalled agent -> default agent (settings) or first installed
+ * - unknown agent, or one not installed or not set up -> default agent
+ *   (settings) if it can run, else the first one that can, else none
  * - model not offered by the agent -> first model
  * - effort not supported by the model -> null ("Default")
  *
@@ -61,18 +72,24 @@ export function useAgentSelection({
     initial?.agentEffort ?? null
   )
 
-  const installedAgents = useMemo(() => (agents ?? []).filter((a) => a.installed), [agents])
+  const availableAgents = useMemo(() => (agents ?? []).filter(isAgentAvailable), [agents])
+  const unavailableAgents = useMemo(
+    () => (agents ?? []).filter((a) => !isAgentAvailable(a)),
+    [agents]
+  )
 
-  // Until agents are known, keep the remembered id as-is (nothing is rendered yet anyway).
   const selectedAgent =
-    installedAgents.find((a) => a.id === rawAgentType) ??
-    installedAgents.find((a) => a.id === defaultAgentType) ??
-    installedAgents[0]
-  const agentType = selectedAgent?.id ?? rawAgentType
+    availableAgents.find((a) => a.id === rawAgentType) ??
+    availableAgents.find((a) => a.id === defaultAgentType) ??
+    availableAgents[0]
+  // Until agents are known, keep the remembered id as-is (nothing is rendered yet anyway).
+  // Once they are, an agent that can't run is never the selection, even if none can.
+  const agentsKnown = agents !== undefined
+  const agentType = selectedAgent?.id ?? (agentsKnown ? '' : rawAgentType)
 
   const models = selectedAgent?.models ?? []
   const selectedModel = models.find((m) => m.id === rawAgentModel) ?? models[0]
-  const agentModel = selectedModel?.id ?? (selectedAgent ? '' : rawAgentModel)
+  const agentModel = selectedModel?.id ?? (agentsKnown ? '' : rawAgentModel)
 
   const effortLevels = getModelEffortLevels(selectedModel)
   const agentEffort = resolveEffortForModel(rawAgentEffort, selectedModel)
@@ -84,7 +101,7 @@ export function useAgentSelection({
   // '' and Radix calls onValueChange(''). Treating that as a user choice would
   // wipe the effort carry-over.
   const selectAgent = (nextAgentType: string) => {
-    const nextAgent = installedAgents.find((a) => a.id === nextAgentType)
+    const nextAgent = availableAgents.find((a) => a.id === nextAgentType)
     if (!nextAgent) return
     const nextModel = nextAgent.models[0]
     setRawAgentType(nextAgent.id)
@@ -101,7 +118,8 @@ export function useAgentSelection({
   }
 
   return {
-    installedAgents,
+    availableAgents,
+    unavailableAgents,
     agentType,
     agentModel,
     agentEffort,

@@ -36,7 +36,7 @@ use tracing::{error, info, warn};
 
 use crate::agent::cli_prompts;
 use crate::agent::{APIRunnerOptions, CLIRunnerOptions, AgentEntityContext};
-use crate::services::agent_service::{PendingStart, RunnerOptions};
+use crate::services::agent_service::{self, PendingStart, RunnerOptions};
 use crate::error::AppError;
 use crate::models::task::{CreateTaskInput, Task, TaskKind, TaskStatus, UpdateTaskInput};
 use crate::routes::spec_conflicts::{Mergeable, Resolved};
@@ -1908,7 +1908,7 @@ async fn get_changes(
                     resolve_workspace_base(&local_path, tb).await
                 };
                 let diff = get_workspace_diff_text(&local_path, base_ref.as_deref()).await;
-                let files = get_workspace_changed_files(&local_path, base_ref.as_deref()).await;
+                let files = agent_service::get_changed_file_list(&local_path, base_ref.as_deref()).await;
 
                 if !files.is_empty() || !diff.is_empty() {
                     return Ok(Json(json!({
@@ -1977,157 +1977,6 @@ async fn get_workspace_diff_text(workspace_path: &std::path::Path, base_ref: Opt
         }
     }
     diff
-}
-
-/// Gets the list of changed files with status, line counts, and content.
-async fn get_workspace_changed_files(workspace_path: &std::path::Path, base_ref: Option<&str>) -> Vec<serde_json::Value> {
-    let mut file_statuses: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
-
-    // Committed changes via name-status
-    let diff_args: Vec<&str> = if let Some(base) = base_ref {
-        vec!["diff", "--name-status", base, "HEAD"]
-    } else {
-        vec!["diff", "--name-status", "--root", "HEAD"]
-    };
-
-    if let Ok(r) = GitService::exec_git(&diff_args, workspace_path, None).await {
-        if r.exit_code == 0 {
-            for line in r.stdout.lines().filter(|l| !l.is_empty()) {
-                let parts: Vec<&str> = line.splitn(2, '\t').collect();
-                if parts.len() >= 2 {
-                    let status = match parts[0] { "A" => "added", "D" => "deleted", _ => "modified" };
-                    file_statuses.insert(parts[1].to_string(), status);
-                }
-            }
-        }
-    }
-
-    // Uncommitted changes via status --porcelain
-    // NOTE: exec_git() trims the full stdout, which can strip the leading space
-    // from " M filename" on the first line. Parse defensively.
-    if let Ok(r) = GitService::exec_git(&["status", "--porcelain"], workspace_path, None).await {
-        if r.exit_code == 0 {
-            for line in r.stdout.lines().filter(|l| !l.is_empty()) {
-                let file_path = if line.len() >= 4 && line.as_bytes()[2] == b' ' {
-                    &line[3..]
-                } else if line.len() >= 3 && line.as_bytes()[1] == b' ' {
-                    &line[2..]
-                } else {
-                    continue;
-                };
-                let file_path = file_path.trim().to_string();
-                if file_path.is_empty() { continue; }
-
-                let status = if line.contains("??") || line.contains('A') {
-                    "added"
-                } else if line.contains('D') {
-                    "deleted"
-                } else {
-                    "modified"
-                };
-                file_statuses.entry(file_path).or_insert(status);
-            }
-        }
-    }
-
-    let mut files = Vec::new();
-    let max_content_size = 500_000; // 500KB limit per file
-
-    for (file_path, status) in &file_statuses {
-        let (mut additions, mut deletions) = (0i64, 0i64);
-
-        // Try committed numstat first
-        let numstat_args: Vec<&str> = if let Some(base) = base_ref {
-            vec!["diff", "--numstat", base, "HEAD", "--", file_path]
-        } else {
-            vec!["diff", "--numstat", "--root", "HEAD", "--", file_path]
-        };
-        if let Ok(r) = GitService::exec_git(&numstat_args, workspace_path, None).await {
-            if r.exit_code == 0 && !r.stdout.is_empty() {
-                let parts: Vec<&str> = r.stdout.split('\t').collect();
-                if parts.len() >= 2 {
-                    additions = parts[0].trim().parse().unwrap_or(0);
-                    deletions = parts[1].trim().parse().unwrap_or(0);
-                }
-            }
-        }
-
-        // Fallback: uncommitted numstat
-        if additions == 0 && deletions == 0 && *status != "deleted" {
-            if let Ok(r) = GitService::exec_git(&["diff", "--numstat", "--", file_path], workspace_path, None).await {
-                if r.exit_code == 0 && !r.stdout.is_empty() {
-                    let parts: Vec<&str> = r.stdout.split('\t').collect();
-                    if parts.len() >= 2 {
-                        additions = parts[0].trim().parse().unwrap_or(0);
-                        deletions = parts[1].trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-        }
-
-        // Get file content for diff rendering
-        let mut file_json = json!({
-            "path": file_path,
-            "status": status,
-            "additions": additions,
-            "deletions": deletions,
-        });
-
-        match *status {
-            "added" => {
-                file_json["oldContent"] = json!("");
-                if let Some(content) = read_file_content(workspace_path, file_path, max_content_size).await {
-                    if additions == 0 {
-                        additions = content.lines().count() as i64;
-                        file_json["additions"] = json!(additions);
-                    }
-                    file_json["newContent"] = json!(content);
-                }
-            }
-            "deleted" => {
-                if let Some(base) = base_ref {
-                    if let Some(content) = read_file_at_ref(workspace_path, file_path, base, max_content_size).await {
-                        file_json["oldContent"] = json!(content);
-                    }
-                }
-                file_json["newContent"] = json!("");
-            }
-            "modified" => {
-                if let Some(base) = base_ref {
-                    if let Some(content) = read_file_at_ref(workspace_path, file_path, base, max_content_size).await {
-                        file_json["oldContent"] = json!(content);
-                    }
-                } else {
-                    file_json["oldContent"] = json!("");
-                }
-                if let Some(content) = read_file_content(workspace_path, file_path, max_content_size).await {
-                    file_json["newContent"] = json!(content);
-                }
-            }
-            _ => {}
-        }
-
-        files.push(file_json);
-    }
-    files
-}
-
-/// Reads a file from the workspace directory.
-async fn read_file_content(workspace_path: &std::path::Path, file_path: &str, max_size: usize) -> Option<String> {
-    let full_path = workspace_path.join(file_path);
-    match tokio::fs::read_to_string(&full_path).await {
-        Ok(content) if content.len() <= max_size => Some(content),
-        _ => None,
-    }
-}
-
-/// Reads a file at a specific git ref.
-async fn read_file_at_ref(workspace_path: &std::path::Path, file_path: &str, git_ref: &str, max_size: usize) -> Option<String> {
-    let spec = format!("{git_ref}:{file_path}");
-    match GitService::exec_git(&["show", &spec], workspace_path, None).await {
-        Ok(r) if r.exit_code == 0 && r.stdout.len() <= max_size => Some(r.stdout),
-        _ => None,
-    }
 }
 
 /// POST /api/tasks/:id/pr-merged - Mark PR as merged, set status to done
@@ -2703,8 +2552,9 @@ pub(crate) async fn record_start_failed(state: &AppState, task_id: &str, start: 
 ///
 /// This is shared between `/start` and `/execute` endpoints. The messages the
 /// user sent before the agent ran are added to the task. It:
-/// 0. Resolves the task's agent ([`agent_validation::task_agent_type`]): an
-///    error, recorded by [`run_start`], when it can't run tasks
+/// 0. Resolves the task's agent, model and effort
+///    ([`agent_validation::task_agent`]: its own agent, else the default agent
+///    of Settings): an error, recorded by [`run_start`], when it can't run tasks
 /// 1. Sets up an isolated git worktree for the task
 /// 2. Builds repository context for the prompt
 /// 3. Builds the CLI runner options
@@ -2717,7 +2567,8 @@ async fn start_agent_for_task(
 ) -> Result<(), AppError> {
     let mut task = task.clone();
     // Before the worktree: a task whose agent can't run gets none.
-    let agent_type = agent_validation::task_agent_type(task.agent_type.as_deref())?;
+    let agent = agent_validation::task_agent_for_run(state, &task).await?;
+    let agent_type = agent.agent_type;
     let (cwd, repo_context) = resolve_workspace(state, task_id, &mut task).await?;
 
     // Validate (hard error) and drop stale model/effort values the detected
@@ -2726,8 +2577,8 @@ async fn start_agent_for_task(
         state,
         task_id,
         &agent_type,
-        task.agent_model.as_deref(),
-        task.agent_effort.as_deref(),
+        agent.model.as_deref(),
+        agent.effort.as_deref(),
     )
     .await?;
 
@@ -2745,7 +2596,7 @@ async fn start_agent_for_task(
         &spec,
         &task.context_files,
         repo_context.as_deref(),
-        task.agent_type.as_deref(),
+        Some(agent_type.as_str()),
         Some(cwd_str),
     );
 
@@ -2804,15 +2655,16 @@ async fn resume_agent_for_task(
     start: &PendingStart,
 ) -> Result<(), AppError> {
     let mut task = task.clone();
-    let agent_type = agent_validation::task_agent_type(task.agent_type.as_deref())?;
+    let agent = agent_validation::task_agent_for_run(state, &task).await?;
+    let agent_type = agent.agent_type;
     let (cwd, repo_context) = resolve_workspace(state, task_id, &mut task).await?;
 
     let (model, effort) = agent_validation::resolve_agent_config_for_run(
         state,
         task_id,
         &agent_type,
-        task.agent_model.as_deref(),
-        task.agent_effort.as_deref(),
+        agent.model.as_deref(),
+        agent.effort.as_deref(),
     )
     .await?;
 
@@ -2826,7 +2678,7 @@ async fn resume_agent_for_task(
         spec,
         &start.messages.join("\n\n"),
         repo_context.as_deref(),
-        task.agent_type.as_deref(),
+        Some(agent_type.as_str()),
         Some(cwd_str),
     );
 

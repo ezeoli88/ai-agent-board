@@ -10,9 +10,8 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { cn } from '@/lib/utils'
-import { getAgentDisplayInfo } from '../utils/agent-display'
 import type { AgentSelection } from '../hooks/use-agent-selection'
-import { AgentEffortSelect, AgentNotice } from './agent-effort-select'
+import { AgentEffortSelect, AgentNotice, AgentOption } from './agent-effort-select'
 
 export interface AgentConfigFieldsProps {
   /** State + actions returned by `useAgentSelection`. */
@@ -28,12 +27,14 @@ export interface AgentConfigFieldsProps {
  * Layout: two columns. Agent and Model share the first row; Effort (only for
  * models that expose `effort_levels`) takes the first column of the second row,
  * so long model names are never squeezed by a third column in a 500px dialog.
- * The agent's `notice`, if any, is shown underneath.
+ * The agent's `notice`, if any, is shown underneath. Agents that are not
+ * installed or not set up are listed after the others, disabled, with the reason.
  */
 export function AgentConfigFields({ selection, idPrefix, disabled }: AgentConfigFieldsProps) {
   const noticeId = useId()
   const {
-    installedAgents,
+    availableAgents,
+    unavailableAgents,
     agentType,
     agentModel,
     agentEffort,
@@ -46,7 +47,7 @@ export function AgentConfigFields({ selection, idPrefix, disabled }: AgentConfig
     selectEffort,
   } = selection
 
-  if (installedAgents.length === 0) return null
+  if (availableAgents.length === 0 && unavailableAgents.length === 0) return null
 
   const hasModels = models.length > 0
   const notice = selectedAgent?.notice
@@ -64,17 +65,13 @@ export function AgentConfigFields({ selection, idPrefix, disabled }: AgentConfig
               className="w-full"
               aria-describedby={notice ? noticeId : undefined}
             >
-              <SelectValue />
+              {/* The placeholder shows only when none of the agents can run */}
+              <SelectValue placeholder="None available" />
             </SelectTrigger>
             <SelectContent>
-              {installedAgents.map((agent) => {
-                const info = getAgentDisplayInfo(agent.id)
-                return (
-                  <SelectItem key={agent.id} value={agent.id}>
-                    {info?.icon} {info?.name ?? agent.name}
-                  </SelectItem>
-                )
-              })}
+              {[...availableAgents, ...unavailableAgents].map((agent) => (
+                <AgentOption key={agent.id} agent={agent} />
+              ))}
             </SelectContent>
           </Select>
         </div>
