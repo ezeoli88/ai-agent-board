@@ -1,10 +1,10 @@
 'use client'
 
 import { useLayoutEffect } from 'react'
+import { AGENT_MESSAGE_PREFIX, stripLogBlocks } from '@/lib/strip-agent-blocks'
 import { cn } from '@/lib/utils'
 import { useFollowEnd } from '../../hooks/use-follow-end'
 import type { SpecLogEntry } from '../../hooks/use-spec-sse'
-import { dropBlockLines, stripAgentBlocks, stripCutAgentBlocks } from '../../lib/strip-agent-blocks'
 
 interface SpecRunLogProps {
   /** Stream entries, oldest first (the newest is last). */
@@ -27,10 +27,6 @@ function levelClass(level: string): string {
   }
 }
 
-/** Prefixes of the `info` logs in which the server repeats the agent's text. */
-const AGENT_MESSAGE_PREFIX = 'Agent: '
-const AGENT_COPY_PREFIXES = [AGENT_MESSAGE_PREFIX, 'Result: ']
-
 /**
  * Drops the `Agent: ` copies of messages that are also in the list as `agent`
  * entries, which have the whole text (a long copy is cut). A copy with no such
@@ -46,20 +42,6 @@ function dropAgentCopies(logs: SpecLogEntry[]): SpecLogEntry[] {
 }
 
 /**
- * The entry's text without the agent's machine-readable blocks, or `null` when
- * nothing else is left. Only text the agent wrote is cleaned: a tool line or
- * an error may quote a block, and there it is the information.
- */
-function visibleText({ level, message }: SpecLogEntry): string | null {
-  if (level === 'agent') return stripAgentBlocks(message) || null
-  if (level !== 'info') return message
-  const prefix = AGENT_COPY_PREFIXES.find((p) => message.startsWith(p))
-  if (!prefix) return message
-  const text = stripCutAgentBlocks(message.slice(prefix.length))
-  return text ? prefix + text : null
-}
-
-/**
  * Live output of an agent run: a scrollable, max-height list that
  * follows new entries while the user is at the bottom. Scrolling up stops
  * that; scrolling back to the bottom resumes it.
@@ -72,10 +54,7 @@ export function SpecRunLog({ logs }: SpecRunLogProps) {
     followEnd()
   }, [logs, followEnd])
 
-  const entries = dropAgentCopies(dropBlockLines(logs)).flatMap((entry) => {
-    const text = visibleText(entry)
-    return text === null ? [] : [{ id: entry.id, level: entry.level, text }]
-  })
+  const entries = stripLogBlocks(dropAgentCopies(logs))
 
   if (entries.length === 0) {
     return (
@@ -92,7 +71,7 @@ export function SpecRunLog({ logs }: SpecRunLogProps) {
     >
       {entries.map((entry) => (
         <li key={entry.id} className={cn('break-words whitespace-pre-wrap', levelClass(entry.level))}>
-          {entry.text}
+          {entry.message}
         </li>
       ))}
     </ol>

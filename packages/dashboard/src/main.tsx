@@ -9,52 +9,25 @@ import './app/globals.css'
 initializeAuth()
 
 /**
- * Pre-render check: fetch repos from the server (bypassing all caches)
- * to detect server restarts. If repos are empty, redirect to /repos
- * before React even mounts — this is the most aggressive guard.
+ * Stores the server's id before the first render, so a restart that happened
+ * while the app was closed is not taken for one under an open page (see
+ * `ServerRestartDetector`). It never redirects: the router guard and MainLayout
+ * decide whether the page has a repo to work with, and the pages show the errors.
  */
 async function bootAndRender() {
   try {
-    const origin = window.location.origin
     const token = getAuthToken()
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (token) headers['Authorization'] = `Bearer ${token}`
 
-    const response = await fetch(`${origin}/api/repos`, {
+    const response = await fetch(`${window.location.origin}/api/repos`, {
       headers,
       cache: 'no-store',
     })
-
-    // Track server ID for restart detection across API calls
     const serverId = response.headers.get('X-Server-ID')
-    if (serverId) {
-      const stored = localStorage.getItem('agent-board-server-id')
-      localStorage.setItem('agent-board-server-id', serverId)
-      if (stored && stored !== serverId) {
-        // Server restarted — hard redirect before React mounts
-        window.location.href = '/repos'
-        return
-      }
-    }
-
-    if (response.ok) {
-      const repos = await response.json()
-      if (!Array.isArray(repos) || repos.length === 0) {
-        // No repos available — go to repo selection
-        if (window.location.pathname !== '/repos' && window.location.pathname !== '/') {
-          window.location.href = '/repos'
-          return
-        }
-      }
-    } else {
-      // Auth failed or server error — redirect to repos
-      if (window.location.pathname !== '/repos' && window.location.pathname !== '/') {
-        window.location.href = '/repos'
-        return
-      }
-    }
+    if (serverId) localStorage.setItem('agent-board-server-id', serverId)
   } catch {
-    // Network error — server might not be ready yet, continue with normal render
+    // Network error: the server might not be ready yet, render anyway
   }
 
   createRoot(document.getElementById('root')!).render(

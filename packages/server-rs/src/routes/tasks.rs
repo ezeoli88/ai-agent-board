@@ -10,7 +10,8 @@
 //! Spec chain cards (`spec_task`, `spec_pr`) follow their own rules here and
 //! in the MCP tools alike, through [`guard_spec_task`]: their chain owns their
 //! runs, the PR card's change requests come through `feedback`, and its PR is
-//! created from the spec branch by [`create_spec_pr`].
+//! created from the spec branch by [`create_spec_pr`]. Its conflicts with the
+//! base branch are in [`spec_conflicts`].
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -36,14 +37,18 @@ use tracing::{error, info, warn};
 use crate::agent::cli_prompts;
 use crate::agent::types::AgentType;
 use crate::agent::{APIRunnerOptions, CLIRunnerOptions, AgentEntityContext};
-use crate::services::agent_service::RunnerOptions;
+use crate::services::agent_service::{PendingStart, RunnerOptions};
 use crate::error::AppError;
 use crate::models::task::{CreateTaskInput, Task, TaskKind, TaskStatus, UpdateTaskInput};
-use crate::routes::spec_chain;
+use crate::routes::spec_conflicts::{Mergeable, Resolved};
+use crate::routes::{spec_chain, spec_conflicts};
 use crate::services::git_service::GitService;
-use crate::services::{checkout_git, repo_service, spec_chain_service, spec_service, task_service};
+use crate::services::spec_chain_service::PrTip;
+use crate::services::{
+    checkout_git, editor_service, repo_service, spec_chain_service, spec_service, task_service,
+};
 use crate::utils::agent_validation;
-use crate::utils::{SSEEvent, SSEEventType};
+use crate::utils::{truncate, SSEEvent, SSEEventType};
 use crate::AppState;
 
 // ============================================================================
@@ -95,6 +100,7 @@ pub fn router() -> Router<AppState> {
         // Lifecycle (stubs where noted)
         .route("/{id}/execute", post(execute_task))
         .route("/{id}/feedback", post(send_feedback))
+        .route("/{id}/verify", post(verify_spec_pr))
         .route("/{id}/cancel", post(cancel_task))
         .route("/{id}/approve", post(approve_task))
         .route("/{id}/request-changes", post(request_changes))
@@ -103,11 +109,14 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/changes", get(get_changes))
         .route("/{id}/pr-merged", post(pr_merged))
         .route("/{id}/pr-closed", post(pr_closed))
+        .route("/{id}/mark-done", post(mark_done))
         .route("/{id}/start", post(start_task))
         .route("/{id}/extend", post(extend_stub))
         .route("/{id}/cleanup-worktree", post(cleanup_worktree_stub))
         .route("/{id}/open-editor", post(open_editor))
         .route("/{id}/resolve-conflicts", post(resolve_conflicts))
+        .route("/{id}/start-merge", post(spec_conflicts::start_merge))
+        .route("/{id}/back-to-review", post(spec_conflicts::back_to_review))
         .route("/{id}/pr-comments", get(pr_comments_stub))
         // Deprecated (spec endpoints removed in favour of two-agent workflow)
         .route("/{id}/generate-spec", post(deprecated_gone))
@@ -125,7 +134,19 @@ const SPEC_MANAGED: &str = "Spec tasks are managed by their spec.";
 const REMOVED_WITH_SPEC: &str = "Spec tasks are removed with their spec.";
 const RETRY_ON_SPEC: &str = "Use Retry on the spec.";
 const CHANGES_IN_CHAT: &str = "Send the change request in the chat before creating the PR.";
+const CANT_TAKE_MESSAGES: &str =
+    "The agent can't take messages while it works. Wait for it to finish, or cancel it and then send your message.";
+/// [`CANT_TAKE_MESSAGES`] for a spec task, which takes no message once its agent
+/// ends either.
+const TASK_TAKES_NO_MESSAGE: &str =
+    "The agent can't take messages while it works. Once the spec's tasks are done, ask for changes on its PR card.";
 const NO_RUN_TO_CANCEL: &str = "No agent is running for this task.";
+const NO_CHECKS: &str = "Only the PR card of a spec has checks to run.";
+const NOT_STARTED: &str = "This task has not started yet, so it has no code to open.";
+const NO_OWN_CONFLICTS: &str =
+    "A spec's tasks have no conflicts of their own. They are resolved on the spec's PR card.";
+const RESOLVE_FIRST: &str =
+    "The PR has conflicts with its base branch. Resolve them on the PR card, or click Back to review there first.";
 
 /// Why Create PR fails when the checkout has no `origin` remote.
 const NO_ORIGIN: &str = "The checkout has no origin remote to push the spec branch to.";
@@ -142,54 +163,79 @@ pub(crate) enum TaskAction {
     Run,
     /// Delete the task. `orphaned`: it no longer belongs to an existing spec.
     Delete { orphaned: bool },
-    /// resolve-conflicts and open-editor.
+    /// resolve-conflicts, start-merge and back-to-review.
     ResolveConflicts,
+    /// open-editor.
+    OpenEditor,
     /// request-changes (MCP `request_changes`).
     RequestChanges,
     /// feedback (MCP `send_feedback`), with the task's agent running or not.
     Feedback { running: bool },
     /// cancel (MCP `cancel_task`), with the task's agent running or not.
     Cancel { running: bool },
+    /// verify: run the PR card's checks again.
+    Verify,
     /// approve: create the PR (MCP `approve_changes`).
     Approve,
     /// pr-merged and pr-closed (MCP `mark_pr_merged`, `mark_pr_closed`).
     PrOutcome,
+    /// mark-done: finish the PR card without a PR.
+    MarkDone,
 }
 
 /// The rules spec chain cards follow in the task routes and MCP tools. A
 /// standard task passes every action. A spec task or PR card is refused (409):
 /// - any edit ([`SPEC_MANAGED`]): its spec manages it;
-/// - running its agent outside the chain, and resolving conflicts
-///   ([`CHAIN_OWNED`]): the chain runs it, Retry on the spec runs it again;
+/// - running its agent outside the chain ([`CHAIN_OWNED`]): the chain runs it,
+///   Retry on the spec runs it again;
 /// - delete while it belongs to an existing spec ([`REMOVED_WITH_SPEC`]);
-/// - cancel with no agent running ([`NO_RUN_TO_CANCEL`]).
+/// - cancel with no agent running ([`NO_RUN_TO_CANCEL`]);
+/// - opening its code before it started ([`NOT_STARTED`]).
 ///
-/// A running agent takes feedback and cancel as a standard task's does. With
+/// A running agent takes feedback ([`agent_takes_feedback`]) and cancel as a
+/// standard task's does. With
 /// no agent running, a spec task takes no feedback ([`RETRY_ON_SPEC`]) and no
-/// review action ([`CHAIN_OWNED`]); the PR card takes feedback (its change
-/// request) and approve only while it awaits review, and request-changes never
-/// ([`CHANGES_IN_CHAT`]). Its PR outcome is checked by
-/// `spec_chain_service::record_pr_outcome`.
+/// review action ([`CHAIN_OWNED`], and [`NO_CHECKS`] for verify); the PR card
+/// takes feedback (its change request), verify and approve only while it awaits
+/// review, and request-changes never ([`CHANGES_IN_CHAT`]). Conflicts are resolved only on a PR card that has them
+/// (`merge_conflicts`). Its PR outcome is checked by
+/// `spec_chain_service::record_pr_outcome`, and mark-done by
+/// `spec_chain_service::mark_card_done`.
 pub(crate) fn guard_spec_task(task: &Task, action: TaskAction) -> Result<(), AppError> {
     use TaskAction as A;
     let refuse = |message: &str| Err(AppError::Conflict(message.to_string()));
     match (task.kind, action) {
         (TaskKind::Standard, _) => Ok(()),
         (_, A::Update) => refuse(SPEC_MANAGED),
-        (_, A::Run | A::ResolveConflicts) => refuse(CHAIN_OWNED),
+        (_, A::Run) => refuse(CHAIN_OWNED),
+        (_, A::OpenEditor) if task.status == TaskStatus::Draft => refuse(NOT_STARTED),
+        (_, A::OpenEditor) => Ok(()),
+        (TaskKind::SpecTask, A::ResolveConflicts) => refuse(NO_OWN_CONFLICTS),
+        (TaskKind::SpecPr, A::ResolveConflicts) if task.status != TaskStatus::MergeConflicts => {
+            Err(spec_chain_service::no_conflicts(task))
+        }
+        (TaskKind::SpecPr, A::ResolveConflicts) => Ok(()),
         (_, A::Delete { orphaned: true }) => Ok(()),
         (_, A::Delete { orphaned: false }) => refuse(REMOVED_WITH_SPEC),
         (_, A::Feedback { running: true } | A::Cancel { running: true }) => Ok(()),
         (_, A::Cancel { running: false }) => refuse(NO_RUN_TO_CANCEL),
         (TaskKind::SpecTask, A::Feedback { running: false }) => refuse(RETRY_ON_SPEC),
-        (TaskKind::SpecTask, A::RequestChanges | A::Approve | A::PrOutcome) => refuse(CHAIN_OWNED),
+        (TaskKind::SpecTask, A::Verify) => refuse(NO_CHECKS),
+        (TaskKind::SpecTask, A::RequestChanges | A::Approve | A::PrOutcome | A::MarkDone) => refuse(CHAIN_OWNED),
         (TaskKind::SpecPr, A::RequestChanges) => refuse(CHANGES_IN_CHAT),
-        (TaskKind::SpecPr, A::Feedback { running: false } | A::Approve)
+        (TaskKind::SpecPr, A::Feedback { running: false } | A::Verify | A::Approve)
+            if task.status == TaskStatus::MergeConflicts =>
+        {
+            refuse(RESOLVE_FIRST)
+        }
+        (TaskKind::SpecPr, A::Feedback { running: false } | A::Verify | A::Approve)
             if task.status != TaskStatus::AwaitingReview =>
         {
-            refuse(&format!("The PR card is not awaiting review (status: {}).", task.status))
+            Err(spec_chain_service::not_awaiting_review(task))
         }
-        (TaskKind::SpecPr, A::Feedback { running: false } | A::Approve | A::PrOutcome) => Ok(()),
+        (TaskKind::SpecPr, A::Feedback { running: false } | A::Verify | A::Approve | A::PrOutcome | A::MarkDone) => {
+            Ok(())
+        }
     }
 }
 
@@ -244,17 +290,32 @@ pub(crate) fn changes_requested_body() -> serde_json::Value {
     })
 }
 
-/// Cancel on a spec chain card: only its running agent is stopped. The run's
-/// completion records the outcome (a spec task `canceled`, which stops its
-/// chain; the PR card back in review), so no status is written here.
+/// Cancel on a spec chain card while its agent runs: stops its chain, as Stop
+/// agent on the spec does ([`spec_chain::request_stop`]), and goes on even if this
+/// request is dropped. The run's completion records the outcome (a spec task
+/// `canceled`, which stops its chain; the PR card back in review), so no status is
+/// written here.
+///
+/// The card's own agent is always told: it may have outlived its chain, when a
+/// late notification of an earlier run failed the task.
 pub(crate) async fn cancel_chain_run(state: &AppState, task: &Task) -> Result<serde_json::Value, AppError> {
     let running = state.agent_service.is_running(&task.id).await;
     guard_spec_task(task, TaskAction::Cancel { running })?;
-    state
-        .agent_service
-        .cancel_agent(&task.id)
-        .await
-        .map_err(|_| AppError::Conflict(NO_RUN_TO_CANCEL.to_string()))?;
+    let (state, id, spec_id) = (state.clone(), task.id.clone(), task.spec_id.clone());
+    detached("Stopping the agent", async move {
+        let no_run = || AppError::Conflict(NO_RUN_TO_CANCEL.to_string());
+        let stopped = match &spec_id {
+            Some(spec_id) => spec_chain::request_stop(&state, spec_id).await,
+            None => Err(no_run()),
+        };
+        let told = state.agent_service.cancel_agent(&id).await.is_ok();
+        match stopped {
+            Err(AppError::Conflict(_)) if told => Ok(()),
+            Err(AppError::Conflict(_)) => Err(no_run()),
+            other => other,
+        }
+    })
+    .await?;
     Ok(json!({
         "status": "cancel_requested",
         "message": "The agent is stopping. The card updates when its run ends.",
@@ -299,7 +360,7 @@ pub(crate) async fn mark_pr_outcome(state: &AppState, id: &str, merged: bool) ->
     })
 }
 
-async fn load_task(state: &AppState, id: &str) -> Result<Task, AppError> {
+pub(crate) async fn load_task(state: &AppState, id: &str) -> Result<Task, AppError> {
     let id = id.to_string();
     state
         .db
@@ -445,11 +506,7 @@ async fn delete_task(
     }
 
     // 4. Delete from DB (unlinks the spec the task was created from, if any)
-    let task_id = id.clone();
-    let unlinked_specs = state
-        .db
-        .call(move |conn| task_service::delete_task(conn, &task_id))
-        .await?;
+    let unlinked_specs = delete_task_row(&state, &id).await?;
 
     state
         .data_emitter
@@ -461,6 +518,23 @@ async fn delete_task(
     }
 
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Deletes the task's row, for the route and the MCP tool, and stops its agent
+/// if it was being prepared or started meanwhile. Returns the IDs of the specs
+/// that lost their link to the task.
+pub(crate) async fn delete_task_row(state: &AppState, id: &str) -> Result<Vec<String>, AppError> {
+    let (agents, task_id) = (Arc::clone(&state.agent_service), id.to_string());
+    let unlinked_specs = state
+        .db
+        .call(move |conn| {
+            let unlinked_specs = task_service::delete_task(conn, &task_id)?;
+            agents.cancel_start(&task_id);
+            Ok(unlinked_specs)
+        })
+        .await?;
+    let _ = state.agent_service.cancel_agent(id).await;
+    Ok(unlinked_specs)
 }
 
 // ============================================================================
@@ -493,74 +567,13 @@ async fn execute_task(
         )));
     }
 
-    let is_retry = task.status == TaskStatus::Failed;
     let is_resume = task.status == TaskStatus::ChangesRequested;
 
     // Update status to 'planning' SYNCHRONOUSLY before responding.
     // This ensures:
     // 1. The frontend receives the updated status and can show logs (SSE connects on planning)
     // 2. The Retry/Execute button is disabled immediately
-    // Also clear error on retry.
-    {
-        let task_id = id.clone();
-        state
-            .db
-            .call(move |conn| {
-                task_service::update_task(
-                    conn,
-                    &task_id,
-                    &UpdateTaskInput {
-                        status: Some(TaskStatus::Planning),
-                        error: if is_retry { Some(None) } else { None },
-                        ..Default::default()
-                    },
-                )
-            })
-            .await?;
-    }
-
-    // Emit SSE status event so the frontend updates immediately
-    state.sse_emitter.emit_status(&id, "planning").await;
-
-    // Start agent in background
-    let state_clone = state.clone();
-    let id_clone = id.clone();
-    let task_clone = task.clone();
-    tokio::spawn(async move {
-        if let Err(e) = start_agent_for_task(&state_clone, &id_clone, &task_clone).await {
-            warn!(task_id = %id_clone, error = %e, "Agent failed to start on execute");
-
-            // Update task to failed
-            let tid = id_clone.clone();
-            let err_msg = e.to_string();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    task_service::update_task(
-                        conn,
-                        &tid,
-                        &UpdateTaskInput {
-                            status: Some(TaskStatus::Failed),
-                            error: Some(Some(err_msg)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-
-            state_clone
-                .sse_emitter
-                .emit_error(&id_clone, &e.to_string())
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_status(&id_clone, "failed")
-                .await;
-            state_clone
-                .data_emitter
-                .emit_change("task", "updated", Some(&id_clone));
-        }
-    });
+    launch_agent(&state, &task, UpdateTaskInput::default(), None).await?;
 
     state
         .data_emitter
@@ -576,7 +589,9 @@ async fn execute_task(
 
 /// POST /api/tasks/:id/feedback - Send feedback to the agent during execution.
 ///
-/// If the agent is running, sends the message directly to its stdin.
+/// If the agent is running, sends the message directly to it (not to one the user
+/// canceled), or answers 409 and stores nothing when it can't take messages while
+/// it works: see [`agent_takes_feedback`].
 /// If the agent is NOT running, resumes the agent with the message as context
 /// (matching the TypeScript server behavior). For a spec chain card with no
 /// agent running: the PR card awaiting review takes it as a change request
@@ -600,7 +615,7 @@ async fn send_feedback(
     let chat_event = user_chat_event(&message);
 
     // If agent is running, send feedback directly
-    if state.agent_service.is_running(&id).await {
+    if agent_takes_feedback(&state, &id).await? {
         state.agent_service.send_feedback(&id, &message).await?;
 
         // Store user message in history for replay (don't broadcast)
@@ -633,60 +648,8 @@ async fn send_feedback(
     // Store user message in history for replay (don't broadcast)
     state.sse_emitter.store_event(&id, chat_event).await;
 
-    // Update status to planning so startAgent accepts it
-    let task_id = id.clone();
-    state
-        .db
-        .call(move |conn| {
-            task_service::update_task(
-                conn,
-                &task_id,
-                &UpdateTaskInput {
-                    status: Some(TaskStatus::Planning),
-                    ..Default::default()
-                },
-            )
-        })
-        .await?;
-
-    state.sse_emitter.emit_status(&id, "planning").await;
-
     // Start agent asynchronously with the user's message as resume context
-    let state_clone = state.clone();
-    let id_clone = id.clone();
-    let task_clone = task.clone();
-    let feedback_msg = message.clone();
-    tokio::spawn(async move {
-        if let Err(e) =
-            resume_agent_for_task(&state_clone, &id_clone, &task_clone, &feedback_msg).await
-        {
-            warn!(task_id = %id_clone, error = %e, "Failed to resume agent");
-            let task_id = id_clone.clone();
-            let err_msg = e.to_string();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    task_service::update_task(
-                        conn,
-                        &task_id,
-                        &UpdateTaskInput {
-                            status: Some(TaskStatus::Failed),
-                            error: Some(Some(err_msg)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_error(&id_clone, &e.to_string())
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_status(&id_clone, "failed")
-                .await;
-        }
-    });
+    launch_agent(&state, &task, UpdateTaskInput::default(), Some(message)).await?;
 
     state
         .data_emitter
@@ -695,6 +658,47 @@ async fn send_feedback(
     Ok(Json(json!({
         "status": "agent_resumed",
         "message": "Agent resumed with your message"
+    })))
+}
+
+/// Whether a message for task `id` goes to the agent that runs; 409 when that
+/// agent can't take messages while it works. The agent of a standard task the user
+/// canceled does not take it: it is tracked until its run is over, and the message
+/// starts the next one.
+pub(crate) async fn agent_takes_feedback(state: &AppState, id: &str) -> Result<bool, AppError> {
+    let agents = &state.agent_service;
+    if !agents.is_running(id).await {
+        return Ok(false);
+    }
+    let kind = load_task(state, id).await?.kind;
+    if kind == TaskKind::Standard && agents.cancel_requested(id).await {
+        return Ok(false);
+    }
+    if agents.refuses_messages(id).await {
+        let refusal = if kind == TaskKind::SpecTask { TASK_TAKES_NO_MESSAGE } else { CANT_TAKE_MESSAGES };
+        return Err(AppError::Conflict(refusal.to_string()));
+    }
+    Ok(agents.is_running(id).await)
+}
+
+/// POST /api/tasks/:id/verify - Runs the checks of a spec's PR card again, on
+/// the spec branch as it is now ([`spec_chain::run_checks_again`]). 409 for any
+/// other task, and for a card that does not await review.
+async fn verify_spec_pr(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    info!(id = %id, "POST /tasks/:id/verify");
+
+    let task = load_task(&state, &id).await?;
+    guard_spec_task(&task, TaskAction::Verify)?;
+    if task.kind != TaskKind::SpecPr {
+        return Err(AppError::Conflict(NO_CHECKS.to_string()));
+    }
+    spec_chain::run_checks_again(&state, &task).await?;
+    Ok(Json(json!({
+        "status": "verification_started",
+        "message": "Agent started on the checks",
     })))
 }
 
@@ -713,31 +717,49 @@ async fn cancel_task(
         return Ok(Json(cancel_chain_run(&state, &task).await?));
     }
 
-    let task_id = id.clone();
-    let update = UpdateTaskInput {
-        status: Some(TaskStatus::Canceled),
-        error: Some(Some("Task canceled by user".to_string())),
-        ..Default::default()
-    };
+    Ok(Json(cancel_standard_task(&state, &id).await?))
+}
 
-    state
-        .db
-        .call(move |conn| task_service::update_task(conn, &task_id, &update))
-        .await?;
+/// Cancel on a standard task, for the route and the MCP tool: the task is
+/// `canceled` at once, and its agent stops, whether it runs or is still being
+/// prepared. Its run's completion then records nothing. It goes on even if this
+/// request is dropped.
+///
+/// The start is canceled in the database call that writes the status, so the
+/// user's next message starts the agent again ([`PendingStart`]).
+pub(crate) async fn cancel_standard_task(state: &AppState, id: &str) -> Result<serde_json::Value, AppError> {
+    let (state, id) = (state.clone(), id.to_string());
+    detached("Canceling the task", async move {
+        let (agents, task_id) = (Arc::clone(&state.agent_service), id.clone());
+        let update = UpdateTaskInput {
+            status: Some(TaskStatus::Canceled),
+            error: Some(Some("Task canceled by user".to_string())),
+            ..Default::default()
+        };
+        state
+            .db
+            .call(move |conn| {
+                task_service::update_task(conn, &task_id, &update)?;
+                agents.cancel_start(&task_id);
+                Ok(())
+            })
+            .await?;
 
-    // Cancel the running agent if any
-    let _ = state.agent_service.cancel_agent(&id).await;
+        // Cancel the running agent if any
+        let _ = state.agent_service.cancel_agent(&id).await;
 
-    // Emit SSE events
-    state.sse_emitter.emit_error(&id, "Task canceled by user").await;
-    state.sse_emitter.emit_status(&id, "canceled").await;
+        // Emit SSE events
+        state.sse_emitter.emit_error(&id, "Task canceled by user").await;
+        state.sse_emitter.emit_status(&id, "canceled").await;
 
-    // Emit data-change
-    state
-        .data_emitter
-        .emit_change("task", "updated", Some(&id));
-
-    Ok(Json(json!({ "status": "canceled" })))
+        // Emit data-change
+        state
+            .data_emitter
+            .emit_change("task", "updated", Some(&id));
+        Ok(())
+    })
+    .await?;
+    Ok(json!({ "status": "canceled" }))
 }
 
 /// POST /api/tasks/:id/approve - Approve changes and create PR.
@@ -1151,14 +1173,10 @@ fn pr_provider(repo_url: &str) -> Result<PrProvider, AppError> {
         crate::services::gitlab_service::parse_gitlab_url(repo_url)?;
         return Ok(PrProvider::GitLab { url: repo_url.to_string() });
     }
-    let re = regex_lite::Regex::new(r"github\.com[/:]([^/]+)/([^/\s.]+)").unwrap();
-    let caps = re.captures(repo_url).ok_or_else(|| {
+    let (owner, repo) = crate::services::github_service::parse_github_url(repo_url).ok_or_else(|| {
         AppError::Validation(format!("Cannot parse GitHub owner/repo from URL: {repo_url}"))
     })?;
-    Ok(PrProvider::GitHub {
-        owner: caps[1].to_string(),
-        repo: caps[2].trim_end_matches(".git").to_string(),
-    })
+    Ok(PrProvider::GitHub { owner, repo })
 }
 
 /// A provider and its token (Settings > Connections): everything a PR needs
@@ -1199,7 +1217,8 @@ async fn pr_target(state: &AppState, repo_url: &str) -> Result<PrTarget, AppErro
 
 /// Opens the PR (GitHub) or MR (GitLab) from `head` into `base`, logged on
 /// `task_id`'s stream. Returns its url and number. Both PR paths (a task's
-/// worktree and a spec's branch) create it here.
+/// worktree and a spec's branch) create it here. Test builds never reach a
+/// provider: there the PR is always created.
 async fn open_pr(
     state: &AppState,
     task_id: &str,
@@ -1209,6 +1228,9 @@ async fn open_pr(
     title: &str,
     body: &str,
 ) -> Result<(String, i64), AppError> {
+    if cfg!(test) {
+        return Ok((format!("https://example.invalid/{base}...{head}"), 7));
+    }
     match &target.provider {
         PrProvider::GitLab { url } => {
             state
@@ -1264,14 +1286,22 @@ async fn answered_within<T>(
 ///
 /// Refuses, changing nothing, when [`spec_chain::ensure_pr_checkout`] does
 /// (`CHAIN_RUNNING`, no checkout, `WRONG_BRANCH` / `HEAD_MOVED` /
-/// `DIRTY_TREE`) or the card can't be claimed (409). Then the card is
-/// `approved` and, in order: `origin` must be a GitHub or GitLab repository
-/// whose token is set; the branch is pushed; the PR is opened
-/// ([`push_and_open_spec_pr`]). Neither the push (`checkout_git::push_branch`)
-/// nor the provider ([`PR_PROVIDER_TIMEOUT`]) can hold the card forever.
-/// Success: the card is `pr_created` with the PR's url and number. Any
-/// failure: the card returns to `awaiting_review` with the error (nothing was
-/// pushed when the provider or token is wrong).
+/// `MERGE_IN_PROGRESS` / `DIRTY_TREE`) or the card can't be claimed (409). Then
+/// the card is `approved`, with the commits the user made on the spec branch
+/// recorded, and, in order: `origin` must be a GitHub or GitLab repository
+/// whose token is set; the base branch must not conflict; the branch is pushed;
+/// the PR is opened ([`push_and_open_spec_pr`]). Neither git's network commands
+/// (`checkout_git::fetch_branch`, `push_branch`) nor the provider
+/// ([`PR_PROVIDER_TIMEOUT`]) can hold the card forever.
+/// - Success: the card is `pr_created` with the PR's url and number, answered
+///   as `{status: "approved", pr_url}`, with `warnings` when there is something
+///   the user should know ([`spec_conflicts::with_warnings`]).
+/// - Conflicts: nothing is pushed and the card is `merge_conflicts`, answered
+///   as `{status: "merge_conflicts", conflict_files, message}`
+///   ([`spec_conflicts::record_conflicts`]).
+/// - Any failure: the card returns to `awaiting_review` with the error, which is
+///   also the answer (409). Nothing was pushed when the provider or token is
+///   wrong.
 ///
 /// Once claimed, the card settles even if this request is dropped, as when the
 /// page is reloaded ([`create_claimed_pr`]).
@@ -1288,7 +1318,7 @@ pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<
             checkout_git::short_sha(&sha)
         )));
     }
-    spec_chain::ensure_pr_checkout(state, &chain, None).await?;
+    let commits = spec_chain::ensure_pr_checkout(state, &chain, None).await.map_err(spec_chain::readable)?;
     let base = chain
         .spec
         .base_branch
@@ -1296,24 +1326,36 @@ pub(crate) async fn create_spec_pr(state: &AppState, card: Task) -> Result<Json<
         .ok_or_else(|| AppError::Conflict("The spec has no base branch.".to_string()))?;
 
     let opening = push_and_open_spec_pr(state.clone(), chain, card, base);
-    let pr_url = create_claimed_pr(state, &id, &spec_id, opening).await?;
-    Ok(Json(json!({ "status": "approved", "pr_url": pr_url })))
+    create_claimed_pr(state, &id, &spec_id, commits, opening).await.map(Json)
 }
 
-/// Pushes the spec branch and opens its PR into `base` for the PR `card`.
-/// Returns the PR's url and number.
-async fn push_and_open_spec_pr(
+/// What came of opening a spec's PR.
+pub(crate) enum SpecPr {
+    Opened { url: String, number: i64, warnings: Vec<String> },
+    /// Nothing was pushed: the PR's `base` branch conflicts in `files` (git may
+    /// name none).
+    Conflicts { base: String, files: Vec<String> },
+}
+
+/// Pushes the spec branch and opens its PR into `base` for the PR `card`,
+/// unless `base` conflicts with it.
+pub(crate) async fn push_and_open_spec_pr(
     state: AppState,
     chain: spec_chain::Chain,
     card: Task,
     base: String,
-) -> Result<(String, i64), AppError> {
+) -> Result<SpecPr, AppError> {
     let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
     let origin = checkout_git::origin_url(repo)
         .await?
         .ok_or_else(|| AppError::Validation(NO_ORIGIN.to_string()))?;
-    let repo_url = crate::services::gitlab_service::strip_credentials_from_url(&origin);
-    let target = pr_target(&state, &repo_url).await?;
+    let target = pr_target(&state, &origin).await?;
+    let mut warnings = vec![];
+    match spec_conflicts::find_conflicts(&state, &card.id, repo, branch, &base).await {
+        Mergeable::Yes => {}
+        Mergeable::No(files) => return Ok(SpecPr::Conflicts { base, files }),
+        Mergeable::Unknown(warning) => warnings.push(warning),
+    }
     let spec_id = chain.spec.id.clone();
     let tasks = state
         .db
@@ -1324,57 +1366,90 @@ async fn push_and_open_spec_pr(
         .emit_log(&card.id, "info", &format!("Pushing {branch} to origin"), None)
         .await;
     checkout_git::push_branch(repo, branch).await?;
-    let body = spec_pr_body(&card, &tasks);
+    // As it is now: claiming it may have recorded new commits.
+    let card = tasks.iter().find(|task| task.id == card.id).unwrap_or(&card);
+    let body = spec_pr_body(card, &tasks);
     let opening = open_pr(&state, &card.id, &target, branch, &base, &card.title, &body);
-    answered_within(PR_PROVIDER_TIMEOUT, opening).await
+    let (url, number) = answered_within(PR_PROVIDER_TIMEOUT, opening).await?;
+    Ok(SpecPr::Opened { url, number, warnings })
 }
 
-/// Claims the PR card (`approved`, 409 when it can't be), runs `opening`, and
-/// settles the card with its result: `pr_created`, or `awaiting_review` with
-/// the error. Returns the PR's url.
-///
-/// All of it runs in a task of its own. The server drops a request whose
-/// client disconnects: run by the request, `opening` would stop half way and
-/// nothing would settle the card until a restart.
+/// Runs `work` to its end in a task of its own. The server drops a request
+/// whose client disconnects, and run by the request, `work` would stop half way
+/// and nothing would settle its card until a restart. The log gets the error
+/// that such a client doesn't.
+pub(crate) async fn detached<T: Send + 'static>(
+    what: &'static str,
+    work: impl std::future::Future<Output = Result<T, AppError>> + Send + 'static,
+) -> Result<T, AppError> {
+    let work = tokio::spawn(work);
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result =
+            work.await.unwrap_or_else(|e| Err(AppError::Internal(anyhow::anyhow!("{what} stopped: {e}"))));
+        // Without a request to take it, the result comes back.
+        if let Err(Err(e)) = answer.send(result) {
+            warn!(error = %e, "{what} failed after its request was dropped");
+        }
+    });
+    // Only a server that is shutting down drops `answer`.
+    answered.await.unwrap_or_else(|_| Err(AppError::Internal(anyhow::anyhow!("{what} stopped"))))
+}
+
+/// Claims the PR card (`approved`, 409 when it can't be), which records the
+/// user's `commits` on it, runs `opening`, and settles the card with its result
+/// ([`open_claimed_pr`]). Returns what the request answers.
 pub(crate) async fn create_claimed_pr(
     state: &AppState,
     card_id: &str,
     spec_id: &str,
-    opening: impl std::future::Future<Output = Result<(String, i64), AppError>> + Send + 'static,
-) -> Result<String, AppError> {
+    commits: Option<PrTip>,
+    opening: impl std::future::Future<Output = Result<SpecPr, AppError>> + Send + 'static,
+) -> Result<serde_json::Value, AppError> {
     let (state, id, spec_id) = (state.clone(), card_id.to_string(), spec_id.to_string());
-    let creating = tokio::spawn(async move {
+    detached("Creating the PR", async move {
         let claimed = id.clone();
+        let sha = commits.as_ref().map(|tip| tip.commit_sha.clone());
         state
             .db
-            .call(move |conn| spec_chain_service::begin_pr_creation(conn, &claimed))
+            .call(move |conn| spec_chain_service::begin_pr_creation(conn, &claimed, commits.as_ref()))
             .await?;
+        if let Some(sha) = sha {
+            spec_chain::log_recorded_commits(&state, &id, &sha).await;
+        }
         state.sse_emitter.emit_status(&id, "approved").await;
         state.data_emitter.emit_change("task", "updated", Some(&id));
-
-        // Another task, so that a panic in it is one more error here.
-        let opened = tokio::spawn(opening).await.unwrap_or_else(|e| {
-            error!(task_id = %id, error = %e, "Creating the spec PR stopped");
-            Err(AppError::Internal(anyhow::anyhow!(
-                "It stopped unexpectedly. Check whether the PR was created before trying again."
-            )))
-        });
-        settle_pr_creation(&state, &id, &spec_id, opened).await
-    });
-    creating
-        .await
-        .unwrap_or_else(|e| Err(AppError::Internal(anyhow::anyhow!("Creating the PR stopped: {e}"))))
+        open_claimed_pr(&state, &id, &spec_id, None, opening).await
+    })
+    .await
 }
 
-/// Records on the claimed card how its PR creation ended, and announces it.
-async fn settle_pr_creation(
+/// Runs `opening` for a claimed PR card (`approved`), records how it ended and
+/// announces it: `pr_created`, `merge_conflicts`, or `awaiting_review` with the
+/// error. `resolved` is what Conflicts resolved did just before, if it was that:
+/// it stays whatever happens here, and the texts say so.
+///
+/// A failure is a warning on the card's log, not an `error` event: the card goes
+/// on, and an open page takes one for a failed task and stops listening.
+pub(crate) async fn open_claimed_pr(
     state: &AppState,
     id: &str,
     spec_id: &str,
-    opened: Result<(String, i64), AppError>,
-) -> Result<String, AppError> {
+    resolved: Option<Resolved>,
+    opening: impl std::future::Future<Output = Result<SpecPr, AppError>> + Send + 'static,
+) -> Result<serde_json::Value, AppError> {
+    // Another task, so that a panic in it is one more error here.
+    let opened = tokio::spawn(opening).await.unwrap_or_else(|e| {
+        error!(task_id = %id, error = %e, "Creating the spec PR stopped");
+        Err(AppError::Internal(anyhow::anyhow!(
+            "It stopped unexpectedly. Check whether the PR was created before trying again."
+        )))
+    });
     match opened {
-        Ok((pr_url, pr_number)) => {
+        Ok(SpecPr::Conflicts { base, files }) => {
+            spec_conflicts::record_conflicts(state, id, spec_id, &base, files, resolved).await
+        }
+        Ok(SpecPr::Opened { url: pr_url, number: pr_number, warnings: found }) => {
             let (task_id, url) = (id.to_string(), pr_url.clone());
             state
                 .db
@@ -1403,20 +1478,45 @@ async fn settle_pr_creation(
             state.sse_emitter.emit_status(id, "pr_created").await;
             state.data_emitter.emit_change("task", "updated", Some(id));
             state.data_emitter.emit_change("spec", "updated", Some(spec_id));
-            Ok(pr_url)
+            let mut warnings = resolved.map(|resolved| resolved.warnings).unwrap_or_default();
+            warnings.extend(found);
+            Ok(spec_conflicts::with_warnings(json!({ "status": "approved", "pr_url": pr_url }), warnings))
         }
         Err(e) => {
-            let err_msg = format!("Failed to create PR: {e}");
-            warn!(task_id = %id, error = %err_msg, "Spec PR not created");
-            revert_to_awaiting_review(state, id, &err_msg).await;
-            state.data_emitter.emit_change("task", "updated", Some(id));
-            Err(AppError::Internal(anyhow::anyhow!(err_msg)))
+            let reason = spec_chain::reason_text(&e);
+            let message = match resolved {
+                None => format!("Failed to create PR: {reason}"),
+                Some(Resolved { done, warnings }) => {
+                    let parts = [
+                        vec![format!("{done}, but the PR was not created.")],
+                        warnings,
+                        vec![format!("Click Create PR to try again. Reason: {reason}")],
+                    ];
+                    parts.concat().join(" ")
+                }
+            };
+            warn!(task_id = %id, error = %message, "Spec PR not created");
+            let (card_id, error) = (id.to_string(), message.clone());
+            match state
+                .db
+                .call(move |conn| spec_chain_service::record_pr_not_created(conn, &card_id, &error))
+                .await
+            {
+                Ok(()) => {
+                    state.sse_emitter.emit_log(id, "warn", &message, None).await;
+                    spec_chain::task_changed(state, spec_id, id, "awaiting_review").await;
+                }
+                // A restart returns it.
+                Err(e) => error!(task_id = %id, error = %e, "Could not return the PR card to review"),
+            }
+            Err(AppError::Conflict(message))
         }
     }
 }
 
 /// The body of a spec's PR: its tasks with their commits, then what the
-/// verification found.
+/// verification found. Once the card has commits that it did not see (a change
+/// request's, a merge, the user's), the body says so.
 fn spec_pr_body(card: &Task, tasks: &[Task]) -> String {
     let listed: Vec<String> = tasks
         .iter()
@@ -1433,12 +1533,18 @@ fn spec_pr_body(card: &Task, tasks: &[Task]) -> String {
         .collect();
     let checks = match &card.verification {
         Some(v) => {
-            let notes = v.notes.trim();
-            if notes.is_empty() {
-                format!("**Result:** {} · **Tests:** {}", v.result, v.tests)
-            } else {
-                format!("**Result:** {} · **Tests:** {}\n\n{notes}", v.result, v.tests)
+            let mut checks = vec![format!("**Result:** {} · **Tests:** {}", v.result, v.tests)];
+            if let Some(sha) = card.commit_sha.as_ref().filter(|_| v.is_stale(card)) {
+                checks.push(format!(
+                    "These checks ran before the last commits on this branch (up to `{}`).",
+                    checkout_git::short_sha(sha)
+                ));
             }
+            let notes = v.notes.trim();
+            if !notes.is_empty() {
+                checks.push(notes.to_string());
+            }
+            checks.join("\n\n")
         }
         None => "No verification was recorded.".to_string(),
     };
@@ -1483,9 +1589,22 @@ async fn revert_to_awaiting_review(state: &AppState, task_id: &str, error_msg: &
         .await;
 }
 
+/// What the error of a task in `changes_requested` starts with, before the text
+/// of the user. The MCP tool stores the text alone.
+const CHANGES_REQUESTED: &str = "Changes requested: ";
+
+/// The changes the user requested on a task that still waits for its agent to be
+/// resumed: its error holds them until then.
+fn requested_changes(task: &Task) -> Option<String> {
+    let text = task.error.as_deref().filter(|_| task.status == TaskStatus::ChangesRequested)?;
+    Some(text.strip_prefix(CHANGES_REQUESTED).unwrap_or(text).to_string())
+}
+
 /// POST /api/tasks/:id/request-changes - Request changes on a task.
 ///
-/// Updates status to `changes_requested` and emits a data-change event.
+/// Updates status to `changes_requested`, adds the request to the task's chat and
+/// emits a data-change event. The next start of the agent, on Resume or on a
+/// message, takes the request with it ([`mark_planning`]).
 async fn request_changes(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1503,7 +1622,7 @@ async fn request_changes(
     let task_id = id.clone();
     let update = UpdateTaskInput {
         status: Some(TaskStatus::ChangesRequested),
-        error: Some(Some(format!("Changes requested: {feedback}"))),
+        error: Some(Some(format!("{CHANGES_REQUESTED}{feedback}"))),
         ..Default::default()
     };
 
@@ -1512,6 +1631,7 @@ async fn request_changes(
         .call(move |conn| task_service::update_task(conn, &task_id, &update))
         .await?;
 
+    state.sse_emitter.emit_chat_message(&id, "user", &feedback).await;
     state
         .data_emitter
         .emit_change("task", "updated", Some(&id));
@@ -2029,6 +2149,31 @@ async fn pr_closed(
     Ok(Json(mark_pr_outcome(&state, &id, false).await?))
 }
 
+/// POST /api/tasks/:id/mark-done - Finish a spec's PR card without a PR: the
+/// repository has no remote, or the user merged the branch by hand. The card
+/// is `done` and its spec closes `ready` (`spec_chain_service::mark_card_done`).
+/// It only writes to the database: no git runs.
+async fn mark_done(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    info!(id = %id, "POST /tasks/:id/mark-done");
+
+    let task = load_task(&state, &id).await?;
+    guard_spec_task(&task, TaskAction::MarkDone)?;
+    let task_id = id.clone();
+    state
+        .db
+        .call(move |conn| spec_chain_service::mark_card_done(conn, &task_id))
+        .await?;
+
+    state.data_emitter.emit_change("task", "updated", Some(&id));
+    if let Some(spec_id) = task.spec_id.as_deref() {
+        state.data_emitter.emit_change("spec", "updated", Some(spec_id));
+    }
+    Ok(Json(json!({ "status": "done", "message": "Marked as done." })))
+}
+
 /// POST /api/tasks/:id/start - Start task execution directly (chat mode).
 ///
 /// Replaces the old generate-spec -> approve-spec -> execute flow.
@@ -2051,8 +2196,24 @@ async fn start_task(
         )));
     }
 
-    // Generate branch name: feature/{title-slug}-{task-id-prefix}
-    let title_slug: String = task
+    // Update task: set branch, status to planning. Then start agent in background
+    let update = UpdateTaskInput {
+        branch_name: Some(Some(task_branch_name(&task))),
+        ..Default::default()
+    };
+    launch_agent(&state, &task, update, None).await?;
+
+    state
+        .data_emitter
+        .emit_change("task", "updated", Some(&id));
+
+    Ok(Json(json!({ "status": "started", "message": "Agent started" })))
+}
+
+/// The branch of a standard task, for the route and the MCP tool that start it:
+/// `feature/{title-slug}-{task-id-prefix}`.
+pub(crate) fn task_branch_name(task: &Task) -> String {
+    let title_slug = task
         .title
         .to_lowercase()
         .chars()
@@ -2062,74 +2223,7 @@ async fn start_task(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let title_slug = &title_slug[..title_slug.len().min(40)];
-    let task_suffix = &id[..id.len().min(8)];
-    let branch_name = format!("feature/{title_slug}-{task_suffix}");
-
-    let is_retry = task.status == TaskStatus::Failed;
-
-    // Update task: set branch, status to planning, clear error if retry
-    let task_id = id.clone();
-    let branch_clone = branch_name.clone();
-    state
-        .db
-        .call(move |conn| {
-            task_service::update_task(
-                conn,
-                &task_id,
-                &UpdateTaskInput {
-                    branch_name: Some(Some(branch_clone)),
-                    status: Some(TaskStatus::Planning),
-                    error: if is_retry { Some(None) } else { None },
-                    ..Default::default()
-                },
-            )
-        })
-        .await?;
-
-    // Emit SSE status change
-    state.sse_emitter.emit_status(&id, "planning").await;
-
-    // Start agent in background
-    let state_clone = state.clone();
-    let id_clone = id.clone();
-    let task_clone = task.clone();
-    tokio::spawn(async move {
-        if let Err(e) = start_agent_for_task(&state_clone, &id_clone, &task_clone).await {
-            warn!(task_id = %id_clone, error = %e, "Failed to start agent");
-            // Update task to failed
-            let task_id = id_clone.clone();
-            let err_msg = e.to_string();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    task_service::update_task(
-                        conn,
-                        &task_id,
-                        &UpdateTaskInput {
-                            status: Some(TaskStatus::Failed),
-                            error: Some(Some(err_msg)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_status(&id_clone, "failed")
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_error(&id_clone, &e.to_string())
-                .await;
-        }
-    });
-
-    state
-        .data_emitter
-        .emit_change("task", "updated", Some(&id));
-
-    Ok(Json(json!({ "status": "started", "message": "Agent started" })))
+    format!("feature/{}-{}", truncate(&title_slug, 40), truncate(&task.id, 8))
 }
 
 /// POST /api/tasks/:id/extend - STUB (Agent System, Phase 4). A spec chain
@@ -2156,82 +2250,48 @@ async fn cleanup_worktree_stub() -> impl IntoResponse {
     }))
 }
 
-/// POST /api/tasks/:id/open-editor - Open VS Code at the worktree path.
+/// POST /api/tasks/:id/open-editor - Opens the task's code in VS Code.
 ///
-/// Only valid for tasks with status `merge_conflicts`.
+/// It only opens a window, so the task can be in any status and its agent can
+/// be running. Answers `{opened: true, path}`, or 400 when there is no folder
+/// to open or VS Code can't be started.
 async fn open_editor(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /tasks/:id/open-editor");
-
-    // 1. Load task
     let task = load_task(&state, &id).await?;
-    guard_spec_task(&task, TaskAction::ResolveConflicts)?;
+    guard_spec_task(&task, TaskAction::OpenEditor)?;
+    let folder = code_folder(&state, &task).await?;
+    editor_service::open_in_vscode(&folder)?;
+    Ok(Json(json!({ "opened": true, "path": folder.display().to_string() })))
+}
 
-    // 2. Validate status
-    if task.status != TaskStatus::MergeConflicts {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "Invalid task status",
-                "message": format!(
-                    "Cannot open editor for task with status: {}. Expected: merge_conflicts",
-                    task.status.as_str()
-                )
-            })),
-        ));
+/// Where the task's code is: its worktree, or for a spec card the repository's
+/// checkout. Runs no git.
+async fn code_folder(state: &AppState, task: &Task) -> Result<std::path::PathBuf, AppError> {
+    if task.kind == TaskKind::Standard {
+        let worktree = state.git_service.get_worktree_path(&task.id).await;
+        return worktree.filter(|path| path.is_dir()).ok_or_else(|| {
+            AppError::Validation(
+                "This task has no worktree to open: it has not started yet, or its worktree was removed.".to_string(),
+            )
+        });
     }
-
-    // 3. Get worktree path
-    let worktree_path = state.git_service.get_worktree_path(&id).await;
-    let worktree_path = match worktree_path {
-        Some(p) => p,
-        None => {
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "No worktree",
-                    "message": "No worktree found for this task."
-                })),
-            ));
-        }
+    let repository = match task.repository_id.clone() {
+        Some(id) => state.db.call(move |conn| repo_service::get_repository_by_id(conn, &id)).await?,
+        None => None,
     };
-
-    // 4. Open VS Code (fire-and-forget)
-    // On Windows, `code` is actually `code.cmd` — must run via shell.
-    let path_str = worktree_path.display().to_string();
-    let mut cmd = if cfg!(target_os = "windows") {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "code", &path_str]);
-        c
-    } else {
-        let mut c = std::process::Command::new("code");
-        c.arg(&path_str);
-        c
-    };
-    match cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(_) => {
-            info!(id = %id, path = %path_str, "VS Code opened for merge conflict resolution");
-        }
-        Err(e) => {
-            warn!(id = %id, error = %e, "Failed to launch VS Code");
-        }
-    }
-
-    Ok((StatusCode::OK, Json(json!({ "opened": true, "path": path_str }))))
+    repository.as_ref().and_then(repo_service::get_repo_local_path).ok_or_else(|| {
+        AppError::Validation("The repository has no local checkout, so there is no folder to open.".to_string())
+    })
 }
 
 /// POST /api/tasks/:id/resolve-conflicts - Mark conflicts as resolved and create PR.
 ///
 /// Called when the user finishes resolving merge conflicts in VS Code.
 /// Validates that no conflict markers remain, completes the merge commit,
-/// then pushes and creates the PR.
+/// then pushes and creates the PR. On a spec's PR card, [`spec_conflicts::resolve`].
 async fn resolve_conflicts(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2241,6 +2301,9 @@ async fn resolve_conflicts(
     // 1. Load task & validate status
     let task = load_task(&state, &id).await?;
     guard_spec_task(&task, TaskAction::ResolveConflicts)?;
+    if task.kind == TaskKind::SpecPr {
+        return Ok(spec_conflicts::resolve(&state, task).await?.into_response());
+    }
 
     if task.status != TaskStatus::MergeConflicts {
         return Err(AppError::Validation(format!(
@@ -2531,17 +2594,123 @@ async fn resolve_workspace(
     Ok((workspace_path, repo_context))
 }
 
+/// Marks `task` `planning`, with the other fields of `update` and without the
+/// error that stopped it, and starts its agent in the background: on the task
+/// itself, or resumed with the user's `feedback`. Every route and MCP tool that
+/// runs a standard task's agent starts it here, so a cancel stops it whenever it
+/// arrives.
+pub(crate) async fn launch_agent(
+    state: &AppState,
+    task: &Task,
+    update: UpdateTaskInput,
+    feedback: Option<String>,
+) -> Result<(), AppError> {
+    let start = mark_planning(state, task, update, feedback).await?;
+
+    // Emit SSE status event so the frontend updates immediately
+    state.sse_emitter.emit_status(&task.id, "planning").await;
+
+    let (state, task) = (state.clone(), task.clone());
+    tokio::spawn(async move { run_start(&state, &task, &start).await });
+    Ok(())
+}
+
+/// Marks `task` `planning` and begins the start of its agent, on the changes the
+/// user requested, if any, and their `feedback`. From then on the start has the
+/// requested changes, and the retry of it or of its run if one fails, so the task's
+/// error no longer holds them. 409 when the user canceled the task after the caller
+/// read it.
+pub(crate) async fn mark_planning(
+    state: &AppState,
+    task: &Task,
+    update: UpdateTaskInput,
+    feedback: Option<String>,
+) -> Result<PendingStart, AppError> {
+    let (agents, id) = (Arc::clone(&state.agent_service), task.id.clone());
+    let was_canceled = task.status == TaskStatus::Canceled;
+    let update = UpdateTaskInput { status: Some(TaskStatus::Planning), error: Some(None), ..update };
+    state
+        .db
+        .call(move |conn| {
+            let current = task_service::get_task_by_id(conn, &id)?;
+            if current.status == TaskStatus::Canceled && !was_canceled {
+                return Err(AppError::Conflict("The task was canceled meanwhile.".to_string()));
+            }
+            task_service::update_task(conn, &id, &update)?;
+            let message = match (requested_changes(&current), feedback) {
+                (Some(changes), Some(feedback)) => Some(format!("{changes}\n\n{feedback}")),
+                (changes, feedback) => changes.or(feedback),
+            };
+            Ok(agents.begin_start(&id, message, current.status == TaskStatus::Failed))
+        })
+        .await
+}
+
+/// Prepares and starts the agent of a `task` marked by [`mark_planning`], and
+/// records why it could not start.
+pub(crate) async fn run_start(state: &AppState, task: &Task, start: &PendingStart) {
+    // A start of the task canceled just now may still be preparing its worktree,
+    // or a canceled agent still be working there.
+    let _turn = state.agent_service.wait_for_turn(&task.id, start).await;
+    if start.is_canceled() {
+        info!(task_id = %task.id, "Start canceled before it was prepared");
+        return;
+    }
+    if state.agent_service.hand_to_running_agent(&task.id, start).await {
+        info!(task_id = %task.id, "The agent already runs; no other one starts");
+        return;
+    }
+    let started = if start.first_run {
+        start_agent_for_task(state, &task.id, task, start).await
+    } else {
+        resume_agent_for_task(state, &task.id, task, start).await
+    };
+    if let Err(e) = started {
+        record_start_failed(state, &task.id, start, &e).await;
+    }
+}
+
+/// Marks a task whose agent could not start as `failed`, unless its `start` was
+/// canceled: the task is then the user's to keep `canceled`, or a later start's.
+pub(crate) async fn record_start_failed(state: &AppState, task_id: &str, start: &PendingStart, reason: &AppError) {
+    let (id, start, error) = (task_id.to_string(), start.clone(), reason.to_string());
+    let recorded = state
+        .db
+        .call(move |conn| {
+            if start.is_canceled() {
+                return Ok(false);
+            }
+            let failed = UpdateTaskInput {
+                status: Some(TaskStatus::Failed),
+                error: Some(Some(error)),
+                ..Default::default()
+            };
+            task_service::update_task(conn, &id, &failed).map(|_| true)
+        })
+        .await;
+    if matches!(recorded, Ok(false)) {
+        info!(task_id, reason = %reason, "Start canceled; no agent started");
+        return;
+    }
+    warn!(task_id, error = %reason, "Agent failed to start");
+    state.sse_emitter.emit_error(task_id, &reason.to_string()).await;
+    state.sse_emitter.emit_status(task_id, "failed").await;
+    state.data_emitter.emit_change("task", "updated", Some(task_id));
+}
+
 /// Builds CLIRunnerOptions from a task and starts the agent.
 ///
-/// This is shared between `/start` and `/execute` endpoints. It:
+/// This is shared between `/start` and `/execute` endpoints. The messages the
+/// user sent before the agent ran are added to the task. It:
 /// 1. Sets up an isolated git worktree for the task
 /// 2. Builds repository context for the prompt
 /// 3. Builds the CLI runner options
-/// 4. Calls agent_service.start_agent()
-pub async fn start_agent_for_task(
+/// 4. Calls agent_service.start_pending(), an error if `start` was canceled
+async fn start_agent_for_task(
     state: &AppState,
     task_id: &str,
     task: &crate::models::task::Task,
+    start: &PendingStart,
 ) -> Result<(), AppError> {
     let mut task = task.clone();
     let (cwd, repo_context) = resolve_workspace(state, task_id, &mut task).await?;
@@ -2567,11 +2736,15 @@ pub async fn start_agent_for_task(
     let env = std::collections::HashMap::new();
 
     let cwd_str = cwd.to_str().unwrap_or("");
-    let spec = task.user_input.as_deref().unwrap_or(&task.description);
+    let mut spec = task.user_input.as_deref().unwrap_or(&task.description).to_string();
+    if !start.messages.is_empty() {
+        spec.push_str("\n\n**Messages the user added:**\n");
+        spec.push_str(&start.messages.join("\n\n"));
+    }
 
     let prompt = cli_prompts::build_task_prompt(
         &task.title,
-        spec,
+        &spec,
         &task.context_files,
         repo_context.as_deref(),
         task.agent_type.as_deref(),
@@ -2616,7 +2789,7 @@ pub async fn start_agent_for_task(
 
     state
         .agent_service
-        .start_agent(AgentEntityContext::Task { task_id: task_id.to_string() }, runner_options)
+        .start_pending(start, AgentEntityContext::Task { task_id: task_id.to_string() }, runner_options)
         .await?;
 
     Ok(())
@@ -2625,12 +2798,12 @@ pub async fn start_agent_for_task(
 /// Resumes an agent for a task with user feedback as additional context.
 ///
 /// Similar to `start_agent_for_task` but uses `build_resume_prompt` instead
-/// of `build_task_prompt`, incorporating the user's feedback message.
-pub async fn resume_agent_for_task(
+/// of `build_task_prompt`, incorporating the user's feedback messages.
+async fn resume_agent_for_task(
     state: &AppState,
     task_id: &str,
     task: &crate::models::task::Task,
-    feedback: &str,
+    start: &PendingStart,
 ) -> Result<(), AppError> {
     let mut task = task.clone();
     let (cwd, repo_context) = resolve_workspace(state, task_id, &mut task).await?;
@@ -2658,7 +2831,7 @@ pub async fn resume_agent_for_task(
     let prompt = cli_prompts::build_resume_prompt(
         &task.title,
         spec,
-        feedback,
+        &start.messages.join("\n\n"),
         repo_context.as_deref(),
         task.agent_type.as_deref(),
         Some(cwd_str),
@@ -2700,7 +2873,7 @@ pub async fn resume_agent_for_task(
 
     state
         .agent_service
-        .start_agent(AgentEntityContext::Task { task_id: task_id.to_string() }, runner_options)
+        .start_pending(start, AgentEntityContext::Task { task_id: task_id.to_string() }, runner_options)
         .await?;
 
     Ok(())
@@ -2727,6 +2900,54 @@ mod tests {
     use crate::models::task::{SpecPrVerification, Task, TaskKind};
 
     const CHAIN: &str = "This task belongs to a spec chain. Use Retry on the spec.";
+
+    #[tokio::test]
+    async fn detached_work_logs_the_error_that_its_caller_is_not_there_to_get() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Log {
+            fn take(&self) -> String {
+                String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+            }
+        }
+        async fn fail(what: &str) -> Result<(), AppError> {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Err(AppError::Conflict(what.to_string()))
+        }
+        async fn panic() -> Result<(), AppError> {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            panic!("on purpose")
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        // Of this thread, where this test's tasks run too.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // Their caller gets them.
+        assert!(matches!(detached("Stopping", fail("refused")).await, Err(AppError::Conflict(m)) if m == "refused"));
+        let stopped = detached("Stopping", panic()).await.unwrap_err().to_string();
+        assert!(stopped.contains("Stopping stopped: "), "{stopped}");
+        assert_eq!(log.take(), "");
+
+        // The request was dropped.
+        let leave = Duration::from_millis(1);
+        assert!(tokio::time::timeout(leave, detached("Starting", fail("no base"))).await.is_err());
+        assert!(tokio::time::timeout(leave, detached("Merging", panic())).await.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let logged = log.take();
+        assert_eq!(logged.lines().count(), 2, "{logged}");
+        assert!(logged.contains("WARN") && logged.contains("Starting") && logged.contains("no base"), "{logged}");
+        assert!(logged.contains("Merging stopped: "), "{logged}");
+    }
 
     fn task(kind: TaskKind, status: TaskStatus) -> Task {
         serde_json::from_value(json!({
@@ -2763,19 +2984,28 @@ mod tests {
             TaskAction::Delete { orphaned: false },
             TaskAction::Delete { orphaned: true },
             TaskAction::ResolveConflicts,
+            TaskAction::OpenEditor,
             TaskAction::RequestChanges,
             TaskAction::Feedback { running: true },
             TaskAction::Feedback { running: false },
             TaskAction::Cancel { running: true },
             TaskAction::Cancel { running: false },
+            TaskAction::Verify,
             TaskAction::Approve,
             TaskAction::PrOutcome,
+            TaskAction::MarkDone,
         ]
     }
 
     #[test]
     fn standard_tasks_pass_every_guard() {
-        for status in [TaskStatus::Draft, TaskStatus::Coding, TaskStatus::AwaitingReview, TaskStatus::PrCreated] {
+        for status in [
+            TaskStatus::Draft,
+            TaskStatus::Coding,
+            TaskStatus::AwaitingReview,
+            TaskStatus::MergeConflicts,
+            TaskStatus::PrCreated,
+        ] {
             let standard = task(TaskKind::Standard, status);
             for action in every_action() {
                 assert_eq!(refusal(&standard, action), None, "{action:?}");
@@ -2789,7 +3019,6 @@ mod tests {
             let card = task(kind, TaskStatus::AwaitingReview);
             assert_eq!(refusal(&card, TaskAction::Update).as_deref(), Some("Spec tasks are managed by their spec."));
             assert_eq!(refusal(&card, TaskAction::Run).as_deref(), Some(CHAIN), "{kind}");
-            assert_eq!(refusal(&card, TaskAction::ResolveConflicts).as_deref(), Some(CHAIN), "{kind}");
             assert_eq!(
                 refusal(&card, TaskAction::Delete { orphaned: false }).as_deref(),
                 Some("Spec tasks are removed with their spec.")
@@ -2810,9 +3039,18 @@ mod tests {
                 refusal(&spec_task, TaskAction::Feedback { running: false }).as_deref(),
                 Some("Use Retry on the spec.")
             );
-            for action in [TaskAction::RequestChanges, TaskAction::Approve, TaskAction::PrOutcome] {
+            for action in [
+                TaskAction::RequestChanges,
+                TaskAction::Approve,
+                TaskAction::PrOutcome,
+                TaskAction::MarkDone,
+            ] {
                 assert_eq!(refusal(&spec_task, action).as_deref(), Some(CHAIN), "{action:?}");
             }
+            assert_eq!(
+                refusal(&spec_task, TaskAction::Verify).as_deref(),
+                Some("Only the PR card of a spec has checks to run.")
+            );
         }
     }
 
@@ -2824,27 +3062,87 @@ mod tests {
             Some("Send the change request in the chat before creating the PR.")
         );
         assert_eq!(refusal(&card, TaskAction::Feedback { running: false }), None);
+        assert_eq!(refusal(&card, TaskAction::Verify), None);
         assert_eq!(refusal(&card, TaskAction::Approve), None);
         assert_eq!(refusal(&card, TaskAction::PrOutcome), None);
+        assert_eq!(refusal(&card, TaskAction::MarkDone), None);
 
         let created = task(TaskKind::SpecPr, TaskStatus::PrCreated);
-        for action in [TaskAction::Feedback { running: false }, TaskAction::Approve] {
+        for action in [TaskAction::Feedback { running: false }, TaskAction::Verify, TaskAction::Approve] {
             assert_eq!(
                 refusal(&created, action).as_deref(),
                 Some("The PR card is not awaiting review (status: pr_created)."),
                 "{action:?}"
             );
         }
-        // Its PR's outcome: the service checks the card's status atomically.
+        // Its PR's outcome and mark-done: the service checks the card's status atomically.
         assert_eq!(refusal(&created, TaskAction::PrOutcome), None);
+        assert_eq!(refusal(&created, TaskAction::MarkDone), None);
+    }
+
+    const EVERY_STATUS: [TaskStatus; 9] = [
+        TaskStatus::Draft,
+        TaskStatus::Coding,
+        TaskStatus::AwaitingReview,
+        TaskStatus::Approved,
+        TaskStatus::MergeConflicts,
+        TaskStatus::PrCreated,
+        TaskStatus::Done,
+        TaskStatus::Failed,
+        TaskStatus::Canceled,
+    ];
+
+    #[test]
+    fn only_a_pr_card_with_conflicts_resolves_them() {
+        for status in EVERY_STATUS {
+            assert_eq!(
+                refusal(&task(TaskKind::SpecTask, status.clone()), TaskAction::ResolveConflicts).as_deref(),
+                Some("A spec's tasks have no conflicts of their own. They are resolved on the spec's PR card."),
+                "{status}"
+            );
+            let expected = (status != TaskStatus::MergeConflicts).then(|| {
+                format!("The PR card has no conflicts to resolve now (status: {status}). Reload the page to see where it is.")
+            });
+            assert_eq!(refusal(&task(TaskKind::SpecPr, status), TaskAction::ResolveConflicts), expected);
+        }
     }
 
     #[test]
-    fn pr_provider_parses_github_and_gitlab_urls_as_before() {
+    fn a_pr_card_with_conflicts_takes_no_review_action_but_their_resolution() {
+        let card = task(TaskKind::SpecPr, TaskStatus::MergeConflicts);
+        let resolve_first = "The PR has conflicts with its base branch. Resolve them on the PR card, or click Back to review there first.";
+        for action in [TaskAction::Approve, TaskAction::Verify, TaskAction::Feedback { running: false }] {
+            assert_eq!(refusal(&card, action).as_deref(), Some(resolve_first), "{action:?}");
+        }
+        assert_eq!(refusal(&card, TaskAction::Run).as_deref(), Some(CHAIN));
+        assert!(refusal(&card, TaskAction::RequestChanges).is_some());
+        assert!(refusal(&card, TaskAction::Cancel { running: false }).is_some());
+    }
+
+    #[test]
+    fn a_spec_card_opens_its_code_once_it_started() {
+        for kind in [TaskKind::SpecTask, TaskKind::SpecPr] {
+            for status in EVERY_STATUS {
+                let expected = (status == TaskStatus::Draft)
+                    .then(|| "This task has not started yet, so it has no code to open.".to_string());
+                assert_eq!(refusal(&task(kind, status.clone()), TaskAction::OpenEditor), expected, "{kind} {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn pr_provider_parses_github_and_gitlab_urls() {
         for url in ["https://github.com/acme/app.git", "git@github.com:acme/app.git", "https://github.com/acme/app"] {
             assert_eq!(
                 pr_provider(url).unwrap(),
                 PrProvider::GitHub { owner: "acme".into(), repo: "app".into() },
+                "{url}"
+            );
+        }
+        for url in ["https://github.com/acme/my.app.git", "git@github.com:acme/my.app.git", "https://github.com/acme/my.app/"] {
+            assert_eq!(
+                pr_provider(url).unwrap(),
+                PrProvider::GitHub { owner: "acme".into(), repo: "my.app".into() },
                 "{url}"
             );
         }
@@ -2872,6 +3170,7 @@ mod tests {
             tests: "fail".into(),
             notes: "2 tests fail.".into(),
             dirty_files: vec![],
+            commit_sha: Some("2222222abcdef0123".into()),
         });
         let tasks: Vec<Task> = (1..=2)
             .map(|n| {
@@ -2890,6 +3189,22 @@ mod tests {
         assert!(body.contains("**Result:** done · **Tests:** fail"), "{body}");
         assert!(body.contains("2 tests fail."), "{body}");
         assert!(!body.contains("Email alerts ("), "the card is not a task: {body}");
+        assert!(!body.contains("These checks ran before"), "{body}");
+
+        // A merge, a change request or the user's commits came after them.
+        card.commit_sha = Some("abcdef0123456789".into());
+        let body = spec_pr_body(&card, &tasks);
+        let checks = "**Result:** done · **Tests:** fail\n\nThese checks ran before the last commits on this branch (up to `abcdef0`).\n\n2 tests fail.\n";
+        assert!(body.contains(checks), "{body}");
+
+        // The checks ran again on them.
+        card.verification.as_mut().unwrap().commit_sha = card.commit_sha.clone();
+        let body = spec_pr_body(&card, &tasks);
+        assert!(!body.contains("These checks ran before"), "{body}");
+
+        // Checks stored before they had their commit.
+        card.verification.as_mut().unwrap().commit_sha = None;
+        assert!(spec_pr_body(&card, &tasks).contains(checks));
 
         card.verification = None;
         assert!(spec_pr_body(&card, &tasks).contains("No verification was recorded."));

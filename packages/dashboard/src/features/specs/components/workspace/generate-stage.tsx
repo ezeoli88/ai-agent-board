@@ -52,7 +52,7 @@ export function GenerateStage({ spec, tab, onTabChange }: GenerateStageProps) {
               <h3 id="previous-version-heading" className="text-sm font-medium">
                 Previous version
               </h3>
-              <GeneratedSpecView spec={spec} editable={false} />
+              <GeneratedSpecView spec={spec} />
               <GeneratedTaskList tasks={spec.generated_tasks} />
             </section>
           )}

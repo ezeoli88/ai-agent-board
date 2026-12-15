@@ -16,7 +16,7 @@ import { Label } from '@/components/ui/label'
 import { toast } from 'sonner'
 import { ALLOWED_ATTACHMENT_EXTENSIONS, MAX_ATTACHMENT_BYTES, type Spec } from '../types'
 import { useSpecUIStore } from '../stores/spec-ui-store'
-import { useCreateSpec } from '../hooks/use-spec-mutations'
+import { useCreateSpec, useIsCreatingSpec } from '../hooks/use-spec-mutations'
 import { useRefineSpec } from '../hooks/use-spec-actions'
 import { useUploadSpecAttachments } from '../hooks/use-spec-attachments'
 import { ATTACHMENT_ACCEPT, checkAttachmentFiles, formatFileSize } from '../lib/attachment-files'
@@ -27,6 +27,7 @@ import { useSettings } from '@/features/setup/hooks/use-settings'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import { useAgentSelection } from '@/features/tasks/hooks/use-agent-selection'
 import { AgentConfigFields } from '@/features/tasks/components/agent-config-fields'
+import { useDraftStore, useDraftText, type DraftFile, type DraftKey } from '@/stores/draft-store'
 
 const ATTACHMENT_HINT = `${ALLOWED_ATTACHMENT_EXTENSIONS.join(' ')}, up to ${
   MAX_ATTACHMENT_BYTES / (1024 * 1024)
@@ -41,9 +42,14 @@ function withHint(error: unknown, hint: string): string {
   return `${errorMessage(error).replace(/\.\s*$/, '')}. ${hint}`
 }
 
+const NO_FILES: DraftFile[] = []
+
 /**
  * New Spec dialog. Submitting creates the spec, uploads the picked files,
  * starts the refine agent and opens the spec in the workspace.
+ *
+ * The idea and its files are a draft of the selected repo. Closing the dialog
+ * keeps it: only Cancel, and the creation of the spec (`useCreateSpec`), discard it.
  */
 export function CreateSpecDialog() {
   const isCreateModalOpen = useSpecUIStore((state) => state.isCreateModalOpen)
@@ -56,11 +62,21 @@ export function CreateSpecDialog() {
   const { data: agents } = useDetectedAgents()
   const { data: settings } = useSettings()
 
-  const [userInput, setUserInput] = useState('')
-  const [files, setFiles] = useState<File[]>([])
-  // Covers the whole create → upload → refine chain, including the gaps
-  // between mutations, so the form cannot be submitted twice.
-  const [isSubmitting, setIsSubmitting] = useState(false)
+  const draftKey: DraftKey = `new-spec:${selectedRepoId ?? ''}`
+  const draft = useDraftText(draftKey)
+  const draftFiles = useDraftStore((state) => state.files[draftKey]) ?? NO_FILES
+  const setFiles = useDraftStore((state) => state.setFiles)
+  const discardDraft = useDraftStore((state) => state.discard)
+
+  // What is being submitted. It covers the whole create → upload → refine chain,
+  // including the gaps between mutations, so the form cannot be submitted twice.
+  // The form shows it meanwhile: the draft is gone once the spec exists.
+  const [submission, setSubmission] = useState<{ userInput: string; files: DraftFile[] } | null>(null)
+  const { userInput, files } = submission ?? { userInput: draft.text, files: draftFiles }
+  // The user can leave while the spec is being created and find this dialog, with its draft, on return
+  const isCreating = useIsCreatingSpec()
+  const isSubmitting = submission !== null || isCreating
+  const missingFiles = files.filter(({ file }) => !file)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   // Last agent choice is shared with the New Task dialog (task UI store), so
@@ -88,10 +104,9 @@ export function CreateSpecDialog() {
   // the request then omits the agent and the server defaults to Claude Code.
   const specAgentType = isSpecAgentType(agentType) ? agentType : null
 
-  const resetAndClose = () => {
+  const handleCancel = () => {
+    discardDraft(draftKey)
     closeCreateModal()
-    setUserInput('')
-    setFiles([])
   }
 
   const handleFilesPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -101,16 +116,19 @@ export function CreateSpecDialog() {
     for (const { message } of rejected) toast.error(message)
     if (accepted.length === 0) return
     // Picking a file with the same name again replaces the earlier one
-    setFiles((prev) => [...prev.filter((f) => !accepted.some((a) => a.name === f.name)), ...accepted])
+    setFiles(draftKey, [
+      ...files.filter((f) => !accepted.some((a) => a.name === f.name)),
+      ...accepted.map((file) => ({ name: file.name, file })),
+    ])
   }
 
-  const removeFile = (name: string) => setFiles((prev) => prev.filter((f) => f.name !== name))
+  const removeFile = (name: string) => setFiles(draftKey, files.filter((f) => f.name !== name))
 
   /** Uploads the picked files; false (after telling the user which ones) if it failed. */
   const uploadFiles = async (specId: string): Promise<boolean> => {
     if (files.length === 0) return true
     try {
-      await uploadMutation.mutateAsync({ id: specId, files })
+      await uploadMutation.mutateAsync({ id: specId, files: files.flatMap(({ file }) => file ?? []) })
       return true
     } catch (error) {
       console.error('Failed to upload spec attachments:', error)
@@ -147,11 +165,13 @@ export function CreateSpecDialog() {
       return
     }
 
-    setIsSubmitting(true)
+    if (missingFiles.length > 0) return // The reason is next to the files
+
+    setSubmission({ userInput, files })
     try {
       await createUploadAndRefine(selectedRepoId, idea)
     } finally {
-      setIsSubmitting(false)
+      setSubmission(null)
     }
   }
 
@@ -188,12 +208,12 @@ export function CreateSpecDialog() {
       await startRefining(spec.id)
     }
 
-    resetAndClose()
+    closeCreateModal()
     navigate({ to: '/specs/$specId', params: { specId: spec.id } })
   }
 
   const handleOpenChange = (open: boolean) => {
-    if (!open && !isSubmitting) resetAndClose()
+    if (!open && !isSubmitting) closeCreateModal()
   }
 
   const pendingLabel = uploadMutation.isPending
@@ -223,7 +243,7 @@ export function CreateSpecDialog() {
             <Textarea
               id="spec-user-input"
               value={userInput}
-              onChange={(e) => setUserInput(e.target.value)}
+              onChange={(e) => draft.change(e.target.value)}
               placeholder="e.g., Add a notification system with email and in-app channels"
               className="min-h-[120px] resize-none"
               disabled={isSubmitting}
@@ -262,27 +282,37 @@ export function CreateSpecDialog() {
             />
             {files.length > 0 && (
               <ul aria-label="Files to attach" className="max-h-32 space-y-1 overflow-y-auto rounded-md border p-2">
-                {files.map((file) => (
-                  <li key={file.name} className="flex items-center gap-2 text-sm">
+                {files.map(({ name, file }) => (
+                  <li key={name} className="flex items-center gap-2 text-sm">
                     <Paperclip className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate" title={file.name}>
-                      {file.name}
+                    <span className="min-w-0 flex-1 truncate" title={name}>
+                      {name}
                     </span>
-                    <span className="text-xs text-muted-foreground">{formatFileSize(file.size)}</span>
+                    {file ? (
+                      <span className="text-xs text-muted-foreground">{formatFileSize(file.size)}</span>
+                    ) : (
+                      <span className="text-xs text-destructive">Not attached</span>
+                    )}
                     <Button
                       type="button"
                       variant="ghost"
                       size="icon"
                       className="h-6 w-6"
-                      aria-label={`Remove ${file.name}`}
+                      aria-label={`Remove ${name}`}
                       disabled={isSubmitting}
-                      onClick={() => removeFile(file.name)}
+                      onClick={() => removeFile(name)}
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </Button>
                   </li>
                 ))}
               </ul>
+            )}
+            {missingFiles.length > 0 && (
+              <p id="spec-missing-files" className="text-xs wrap-anywhere text-destructive">
+                The page was reloaded, so these files are no longer attached:{' '}
+                {missingFiles.map(({ name }) => name).join(', ')}. Add them again or remove them.
+              </p>
             )}
             <p id="spec-attachments-hint" className="text-xs text-muted-foreground">
               Optional mockups, notes or docs for the agent: {ATTACHMENT_HINT}.
@@ -297,14 +327,15 @@ export function CreateSpecDialog() {
             <Button
               type="button"
               variant="ghost"
-              onClick={() => handleOpenChange(false)}
+              onClick={handleCancel}
               disabled={isSubmitting}
             >
               Cancel
             </Button>
             <Button
               type="submit"
-              disabled={!selectedRepoId || !userInput.trim() || isSubmitting}
+              disabled={!selectedRepoId || !userInput.trim() || missingFiles.length > 0 || isSubmitting}
+              aria-describedby={missingFiles.length > 0 ? 'spec-missing-files' : undefined}
             >
               {isSubmitting ? (
                 <>

@@ -294,6 +294,9 @@ export const tasksApi = {
   approve: (id: string) =>
     apiClient.post<ActionResponse>(`/tasks/${id}/approve`),
 
+  /** Run the spec PR's checks again on its last commit (status: awaiting_review -> coding) */
+  verify: (id: string) => apiClient.post<ActionResponse>(`/tasks/${id}/verify`),
+
   /** Cancel running agent */
   cancel: (id: string) => apiClient.post<ActionResponse>(`/tasks/${id}/cancel`),
 
@@ -369,6 +372,10 @@ export const specsApi = {
 
   confirmBrief: (id: string, brief: string | null) =>
     apiClient.post<Spec>(`/specs/${id}/confirm-brief`, { brief }),
+
+  /** Saves the user's edit of the proposed brief, without confirming it */
+  saveBrief: (id: string, brief: string) =>
+    apiClient.put<Spec>(`/specs/${id}/brief`, { brief }),
 
   reopenBrief: (id: string) =>
     apiClient.post<Spec>(`/specs/${id}/reopen-brief`),

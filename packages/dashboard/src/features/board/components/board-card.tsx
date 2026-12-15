@@ -6,7 +6,8 @@ import { cn } from '@/lib/utils'
 import { formatRelativeTime, truncateText } from '@/lib/formatters'
 import { StatusBadge } from '@/components/shared/status-badge'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
-import { isChainTask, isVerificationClean, shortSha } from '@/features/tasks/utils/spec-chain'
+import { areChecksCanceled } from '@/features/tasks/utils/cancellation'
+import { isChainTask, isVerificationClean, isVerificationStale, shortSha } from '@/features/tasks/utils/spec-chain'
 import { useSpecs } from '@/features/specs/hooks/use-specs'
 import type { Task } from '@/features/tasks/types'
 
@@ -53,6 +54,9 @@ export function BoardCard({ task, isOverlay }: BoardCardProps) {
 
   // Statuses that show a spinner (agent is working)
   const isWorking = task.status === 'refining' || task.status === 'coding' || task.status === 'approved'
+
+  // The spec PR's checks ran before its last commits: their result says nothing about them
+  const checksAreStale = isVerificationStale(task)
 
   // Status that indicates error
   const isFailed = task.status === 'failed'
@@ -128,10 +132,20 @@ export function BoardCard({ task, isOverlay }: BoardCardProps) {
             {task.kind === 'spec_pr' && (
               <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Spec PR</span>
             )}
-            {task.kind === 'spec_pr' && task.verification && !isVerificationClean(task.verification) && (
-              <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-xs font-medium text-destructive">
-                Checks failed
+            {/* Only while they can be run again: a finished card would keep the tag forever */}
+            {checksAreStale && task.status === 'awaiting_review' && (
+              <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+                Checks out of date
               </span>
+            )}
+            {task.kind === 'spec_pr' && task.verification && !checksAreStale && !isVerificationClean(task.verification) && (
+              areChecksCanceled(task.verification.notes) ? (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Checks canceled</span>
+              ) : (
+                <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-xs font-medium text-destructive">
+                  Checks failed
+                </span>
+              )
             )}
           </div>
         )}

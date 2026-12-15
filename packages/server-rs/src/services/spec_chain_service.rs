@@ -18,12 +18,29 @@ use crate::services::task_service::{self, ChainTaskInput};
 use crate::services::spec_service;
 use crate::utils::{SSEEvent, SSEEventType};
 
-/// Why a restart left a chain task failed (or a PR card's run unfinished).
+/// Why a restart left a chain task failed.
 pub(crate) const RESTART_NOTE: &str = "Interrupted by a server restart. Retry to run it again.";
+
+/// Why a PR card is back in review after a restart cut its change request. The
+/// card has no Retry, and takes no request over uncommitted changes.
+pub(crate) const CHANGES_RESTART_NOTE: &str =
+    "The change request was interrupted by a server restart. Ask for the changes again in the chat. If the agent left uncommitted changes in your checkout, commit or stash them first.";
+
+/// What a PR card says of its checks when a restart cut them: nothing runs them
+/// again by itself.
+pub(crate) const CHECKS_RESTART_NOTE: &str =
+    "The checks were interrupted by a server restart and did not finish. Click Run checks again, or create the PR without them.";
 
 /// Why a PR card is back in review after a restart cut its Create PR.
 pub(crate) const PR_RESTART_NOTE: &str =
     "Creating the PR was interrupted by a server restart. Check the repository for the PR, then create it again.";
+
+/// Why a PR card is back in `merge_conflicts` after a restart cut its Resolve in
+/// VS Code or its Conflicts resolved. The merge may not have started, be in
+/// progress or be committed: each button goes on from there, or says which one
+/// does.
+pub(crate) const MERGE_RESTART_NOTE: &str =
+    "The merge was interrupted by a server restart. Click Resolve in VS Code to start it or go on with it, or Conflicts resolved if the conflicts are already fixed.";
 
 /// Why a chain run stopped when the user canceled it.
 pub(crate) const RUN_CANCELED: &str = "Agent run canceled by user";
@@ -137,7 +154,9 @@ fn json<T: serde::Serialize>(value: &T) -> Result<String, AppError> {
         .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize chain value: {e}")))
 }
 
-/// Refuses while another spec of the same repository runs its chain.
+/// Refuses while another spec of the same repository holds its checkout: its
+/// chain runs, or the server starts or finishes the merge of its PR card
+/// ([`is_merging`]).
 pub(crate) fn ensure_no_other_chain_running(
     conn: &Connection,
     repository_id: &str,
@@ -155,6 +174,22 @@ pub(crate) fn ensure_no_other_chain_running(
         return Err(AppError::Precondition {
             code: "CHAIN_RUNNING",
             message: "Another spec is running in this repository's checkout.".to_string(),
+            files: vec![],
+        });
+    }
+    let merging: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks t JOIN specs s ON s.id = t.spec_id
+             WHERE s.repository_id = ?1 AND s.id != ?2 AND t.kind = 'spec_pr'
+               AND t.status = 'approved' AND t.conflict_files IS NOT NULL",
+            rusqlite::params![repository_id, spec_id],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if merging > 0 {
+        return Err(AppError::Precondition {
+            code: "CHAIN_RUNNING",
+            message: "The merge of another spec's PR is being started or finished in this repository's checkout. Try again when it ends.".to_string(),
             files: vec![],
         });
     }
@@ -303,8 +338,8 @@ pub fn next_step(conn: &Connection, spec_id: &str) -> Result<ChainStep, AppError
 
 /// The commit the spec branch is at once its tasks are done: the last chain
 /// task's commit, else the spec's base commit (`None` only before send). The
-/// verification run must start there, and its completion checks the checkout
-/// is still there, so both read it from here.
+/// verification run starts there, or at the user's commits after it, which the
+/// PR card then has: see [`pr_tip`].
 pub fn chain_tip(conn: &Connection, spec_id: &str) -> Result<Option<String>, AppError> {
     let spec = spec_service::get_spec_by_id(conn, spec_id)?;
     let tasks = task_service::list_spec_tasks(conn, spec_id)?;
@@ -316,9 +351,9 @@ pub fn chain_tip(conn: &Connection, spec_id: &str) -> Result<Option<String>, App
         .or(spec.base_commit))
 }
 
-/// The commit the spec branch must be at for an action on its PR card (a
-/// change request, Create PR, the end of a changes run): the card's last
-/// review-changes commit, else [`chain_tip`].
+/// The commit the spec branch must be at for an action on its PR card (its
+/// checks, a change request, Create PR, the end of a run): the card's last
+/// commit (a change request's, a merge, the user's), else [`chain_tip`].
 pub fn pr_tip(conn: &Connection, spec_id: &str) -> Result<Option<String>, AppError> {
     let card_commit = task_service::list_spec_tasks(conn, spec_id)?
         .into_iter()
@@ -515,17 +550,50 @@ pub fn stop_chain(conn: &Connection, spec_id: &str, status: SpecStatus) -> Resul
     Ok(())
 }
 
-/// Creates the PR card (already `coding`: verification is about to run).
-pub fn create_pr_task(conn: &Connection, spec_id: &str) -> Result<Task, AppError> {
+/// Stop agent on a running chain, at any moment of it. While one of its rows is
+/// `coding`, an agent runs or is about to: nothing changes, and the row's id is
+/// returned for the caller to stop its agent. With none, the chain is between two
+/// runs and no agent is alive: it stops here as `cancelled`, so [`begin_task_run`]
+/// and [`create_pr_task`] refuse the next run. 409 when the chain does not run.
+pub fn stop_between_runs(conn: &Connection, spec_id: &str) -> Result<Option<String>, AppError> {
+    let spec = spec_service::get_spec_by_id(conn, spec_id)?;
+    if spec.stage != SpecStage::Sent || spec.status != SpecStatus::Generating {
+        return Err(AppError::Conflict("No agent is running for this spec.".to_string()));
+    }
+    let running = task_service::list_spec_tasks(conn, spec_id)?
+        .into_iter()
+        .find(|t| t.status == TaskStatus::Coding)
+        .map(|t| t.id);
+    if running.is_none() {
+        stop_chain(conn, spec_id, SpecStatus::Cancelled)?;
+    }
+    Ok(running)
+}
+
+/// Creates the PR card of a running chain (already `coding`: verification is
+/// about to run). `base_commit` is where the spec's changes start from now, when
+/// its commits have a merge of the base branch; `None` keeps the one it has. With
+/// `commits` the user made after the last task's, the card gets them in the same
+/// step, as in [`begin_pr_changes`].
+pub fn create_pr_task(
+    conn: &Connection,
+    spec_id: &str,
+    base_commit: Option<&str>,
+    commits: Option<&PrTip>,
+) -> Result<Task, AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
     let spec = spec_service::get_spec_by_id(&tx, spec_id)?;
     if spec.stage != SpecStage::Sent {
         return Err(AppError::Conflict("The spec was not sent.".to_string()));
     }
+    if spec.status != SpecStatus::Generating {
+        return Err(AppError::Conflict("The spec's chain is not running.".to_string()));
+    }
     if spec.pr_task_id.is_some() {
         return Err(AppError::Conflict("The spec already has a PR card.".to_string()));
     }
     let missing = |what: &str| AppError::Internal(anyhow::anyhow!("spec {spec_id} has no {what}"));
+    let base_commit = base_commit.map(str::to_string).or_else(|| spec.base_commit.clone());
     let task = task_service::create_chain_task(
         &tx,
         &ChainTaskInput {
@@ -539,7 +607,7 @@ pub fn create_pr_task(conn: &Connection, spec_id: &str) -> Result<Task, AppError
             status: TaskStatus::Coding,
             branch_name: Some(spec.branch_name.clone().ok_or_else(|| missing("branch"))?),
             target_branch: spec.base_branch.clone().ok_or_else(|| missing("base branch"))?,
-            base_commit: spec.base_commit.clone(),
+            base_commit: base_commit.clone(),
             agent_type: spec.agent_type.clone(),
             agent_model: spec.agent_model.clone(),
             agent_effort: spec.agent_effort.clone(),
@@ -549,12 +617,16 @@ pub fn create_pr_task(conn: &Connection, spec_id: &str) -> Result<Task, AppError
         &tx,
         spec_id,
         &UpdateSpecInput {
+            base_commit: Some(base_commit),
             pr_task_id: Some(Some(task.id.clone())),
             ..Default::default()
         },
     )?;
+    if let Some(tip) = commits {
+        store_tip(&tx, &task, tip)?;
+    }
     tx.commit().map_err(db)?;
-    Ok(task)
+    task_service::get_task_by_id(conn, &task.id)
 }
 
 // ---------------------------------------------------------------- PR card
@@ -600,14 +672,33 @@ pub fn record_verification(
 }
 
 /// The user asks for changes on the PR card: card and spec run again. With
-/// `recovered`, the commit of the previous request and the branch's changes,
-/// which were never recorded (the server stopped in between), the card gets
-/// them in the same step, so a refused request records nothing.
+/// `commits` on the branch that the card does not have yet (the user's, or the
+/// previous request's when the server stopped before recording it), the card
+/// gets them in the same step, so a refused request records nothing.
 pub fn begin_pr_changes(
     conn: &Connection,
     task_id: &str,
     request: &str,
-    recovered: Option<(&str, &str)>,
+    commits: Option<&PrTip>,
+) -> Result<Task, AppError> {
+    begin_pr_run(conn, task_id, Some(request), commits)
+}
+
+/// The user runs the checks again on the PR card: card and spec run again, with
+/// the card's `commits` as in [`begin_pr_changes`]. The card loses its old checks
+/// here: a running card without any is being verified, for the run's completion
+/// and for [`reset_interrupted_chains`], which give it new ones however the run
+/// ends.
+pub fn begin_pr_checks(conn: &Connection, task_id: &str, commits: Option<&PrTip>) -> Result<Task, AppError> {
+    begin_pr_run(conn, task_id, None, commits)
+}
+
+/// Runs the PR card again: on the user's `request`, or on its checks without one.
+fn begin_pr_run(
+    conn: &Connection,
+    task_id: &str,
+    request: Option<&str>,
+    commits: Option<&PrTip>,
 ) -> Result<Task, AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
     let task = task_service::get_task_by_id(&tx, task_id)?;
@@ -627,24 +718,18 @@ pub fn begin_pr_changes(
     }
     let changed = tx
         .execute(
-            "UPDATE tasks SET status = 'coding', run_note = ?2, error = NULL, updated_at = ?3,
-                              commit_sha = COALESCE(?4, commit_sha),
-                              changes_data = COALESCE(?5, changes_data)
+            "UPDATE tasks SET status = 'coding', error = NULL, updated_at = ?3,
+                              run_note = COALESCE(?2, run_note),
+                              verification = CASE WHEN ?2 IS NULL THEN NULL ELSE verification END
              WHERE id = ?1 AND status = 'awaiting_review'",
-            rusqlite::params![
-                task_id,
-                request,
-                now(),
-                recovered.map(|(commit_sha, _)| commit_sha),
-                recovered.map(|(_, changes_data)| changes_data)
-            ],
+            rusqlite::params![task_id, request, now()],
         )
         .map_err(db)?;
     if changed == 0 {
-        return Err(AppError::Conflict(format!(
-            "The PR card is not awaiting review (status: {}).",
-            task.status
-        )));
+        return Err(not_awaiting_review(&task));
+    }
+    if let Some(tip) = commits {
+        store_tip(&tx, &task, tip)?;
     }
     tx.commit().map_err(db)?;
     task_service::get_task_by_id(conn, task_id)
@@ -706,8 +791,10 @@ pub fn record_recovered_pr_changes(
 
 /// Create PR on the PR card: `awaiting_review` → `approved` (error cleared),
 /// while no other spec's chain runs in the checkout. The request that claims
-/// the card then owns it until the PR is created or the card returns to review.
-pub fn begin_pr_creation(conn: &Connection, task_id: &str) -> Result<(), AppError> {
+/// the card then owns it until the PR is created or the card returns to review
+/// ([`record_pr_not_created`]). The card gets the user's `commits` in the same
+/// step, as in [`begin_pr_changes`].
+pub fn begin_pr_creation(conn: &Connection, task_id: &str, commits: Option<&PrTip>) -> Result<(), AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
     let task = task_service::get_task_by_id(&tx, task_id)?;
     require_kind(&task, TaskKind::SpecPr)?;
@@ -716,25 +803,246 @@ pub fn begin_pr_creation(conn: &Connection, task_id: &str) -> Result<(), AppErro
     ensure_no_other_chain_running(&tx, &spec.repository_id, spec_id)?;
     let changed = tx
         .execute(
-            "UPDATE tasks SET status = 'approved', error = NULL, updated_at = ?2
+            "UPDATE tasks SET status = 'approved', conflict_files = NULL, error = NULL, updated_at = ?2
              WHERE id = ?1 AND status = 'awaiting_review'",
             rusqlite::params![task_id, now()],
         )
         .map_err(db)?;
     if changed == 0 {
-        return Err(AppError::Conflict(format!(
-            "The PR card is not awaiting review (status: {}).",
-            task.status
-        )));
+        return Err(not_awaiting_review(&task));
+    }
+    if let Some(tip) = commits {
+        store_tip(&tx, &task, tip)?;
     }
     tx.commit().map_err(db)?;
     Ok(())
 }
 
+/// The claimed card's PR could not be created: `approved` → `awaiting_review`
+/// with `error`, which the next action on the card clears.
+pub fn record_pr_not_created(conn: &Connection, task_id: &str, error: &str) -> Result<(), AppError> {
+    let card = pr_card(conn, task_id)?;
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET status = 'awaiting_review', error = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'approved'",
+            rusqlite::params![task_id, error, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(not_creating_its_pr(&card));
+    }
+    Ok(())
+}
+
+/// The spec branch's tip after commits that the card does not have yet, such as
+/// a merge of the base branch or the user's, as the PR card records it.
+#[derive(Debug, Clone)]
+pub struct PrTip {
+    pub commit_sha: String,
+    /// The spec branch's own changes up to it.
+    pub changes_data: String,
+    /// Where those changes start from now; `None` keeps the base it has.
+    pub base_commit: Option<String>,
+}
+
+/// Loads the PR card `task_id`; any other task is refused.
+fn pr_card(conn: &Connection, task_id: &str) -> Result<Task, AppError> {
+    let card = task_service::get_task_by_id(conn, task_id)?;
+    require_kind(&card, TaskKind::SpecPr)?;
+    Ok(card)
+}
+
+/// Create PR found that the base branch conflicts in `files` (git may name
+/// none): `approved` → `merge_conflicts`, with `error` as the reason. The spec
+/// stays `ready`: nothing runs in the checkout.
+pub fn record_pr_conflicts(conn: &Connection, task_id: &str, files: &[String], error: &str) -> Result<(), AppError> {
+    let card = pr_card(conn, task_id)?;
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET status = 'merge_conflicts', conflict_files = ?2, error = ?3, updated_at = ?4
+             WHERE id = ?1 AND status = 'approved'",
+            rusqlite::params![task_id, json(&files)?, error, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(not_creating_its_pr(&card));
+    }
+    Ok(())
+}
+
+/// The merge of the base branch started in the checkout, with conflicts in
+/// `files`: the claimed card waits for the user in `merge_conflicts`, with them
+/// and `note`.
+pub fn record_merge_started(conn: &Connection, task_id: &str, files: &[String], note: &str) -> Result<(), AppError> {
+    let card = pr_card(conn, task_id)?;
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET status = 'merge_conflicts', conflict_files = ?2, error = ?3, updated_at = ?4
+             WHERE id = ?1 AND status = 'approved'",
+            rusqlite::params![task_id, json(&files)?, note, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(not_merging(&card));
+    }
+    Ok(())
+}
+
+/// Resolve in VS Code and Conflicts resolved on the PR card: `merge_conflicts` →
+/// `approved` (error cleared), while no other spec holds the checkout. The
+/// request that claims the card then owns it and the checkout, as in
+/// [`begin_pr_creation`], until the merge waits for the user
+/// ([`record_merge_started`], [`return_to_conflicts`]) or is recorded
+/// ([`record_pr_merge`]).
+///
+/// `conflict_files` stays meanwhile, never NULL: by it every other action, on
+/// this card or in this checkout, and [`reset_interrupted_chains`] tell a merge
+/// from the creation of a PR ([`is_merging`]).
+pub fn begin_conflict_resolution(conn: &Connection, task_id: &str) -> Result<(), AppError> {
+    let tx = conn.unchecked_transaction().map_err(db)?;
+    let card = pr_card(&tx, task_id)?;
+    let spec_id = task_spec_id(&card)?;
+    let spec = spec_service::get_spec_by_id(&tx, spec_id)?;
+    ensure_no_other_chain_running(&tx, &spec.repository_id, spec_id)?;
+    let changed = tx
+        .execute(
+            "UPDATE tasks SET status = 'approved', conflict_files = COALESCE(conflict_files, '[]'),
+                              error = NULL, updated_at = ?2
+             WHERE id = ?1 AND status = 'merge_conflicts'",
+            rusqlite::params![task_id, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(no_conflicts(&card));
+    }
+    tx.commit().map_err(db)?;
+    Ok(())
+}
+
+/// The merge could not be started, committed or recorded: the claimed card
+/// returns to `merge_conflicts` with its files and `error`.
+pub fn return_to_conflicts(conn: &Connection, task_id: &str, error: &str) -> Result<(), AppError> {
+    let card = pr_card(conn, task_id)?;
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET status = 'merge_conflicts', error = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'approved'",
+            rusqlite::params![task_id, error, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(not_merging(&card));
+    }
+    Ok(())
+}
+
+/// The merge is committed: the claimed card, still `approved` (its PR is
+/// created next), has the branch's `tip` and no more conflicts.
+pub fn record_pr_merge(conn: &Connection, task_id: &str, tip: &PrTip) -> Result<(), AppError> {
+    let tx = conn.unchecked_transaction().map_err(db)?;
+    let card = pr_card(&tx, task_id)?;
+    let changed = tx
+        .execute(
+            "UPDATE tasks SET conflict_files = NULL, error = NULL, updated_at = ?2
+             WHERE id = ?1 AND status = 'approved'",
+            rusqlite::params![task_id, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(not_merging(&card));
+    }
+    store_tip(&tx, &card, tip)?;
+    tx.commit().map_err(db)?;
+    Ok(())
+}
+
+/// Back to review on the PR card: `merge_conflicts` → `awaiting_review`, with no
+/// conflicts and no error. The card gets the `commits` the user made on the spec
+/// branch, such as the merge, in the same step.
+pub fn back_to_review(conn: &Connection, task_id: &str, commits: Option<&PrTip>) -> Result<(), AppError> {
+    let tx = conn.unchecked_transaction().map_err(db)?;
+    let card = pr_card(&tx, task_id)?;
+    let changed = tx
+        .execute(
+            "UPDATE tasks SET status = 'awaiting_review', conflict_files = NULL, error = NULL, updated_at = ?2
+             WHERE id = ?1 AND status = 'merge_conflicts'",
+            rusqlite::params![task_id, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(no_conflicts(&card));
+    }
+    if let Some(tip) = commits {
+        store_tip(&tx, &card, tip)?;
+    }
+    tx.commit().map_err(db)?;
+    Ok(())
+}
+
+/// Stores `tip` on the card, and its new base on the card and its spec: every
+/// later diff of the spec branch starts there.
+fn store_tip(conn: &Connection, card: &Task, tip: &PrTip) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE tasks SET commit_sha = ?2, changes_data = ?3, base_commit = COALESCE(?4, base_commit) WHERE id = ?1",
+        rusqlite::params![card.id, tip.commit_sha, tip.changes_data, tip.base_commit],
+    )
+    .map_err(db)?;
+    conn.execute(
+        "UPDATE specs SET base_commit = COALESCE(?2, base_commit), updated_at = ?3 WHERE id = ?1",
+        rusqlite::params![task_spec_id(card)?, tip.base_commit, now()],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Whether the server is starting or finishing the merge of this PR card
+/// ([`begin_conflict_resolution`]). A card whose PR is being created is also
+/// `approved`, without conflicts.
+pub(crate) fn is_merging(card: &Task) -> bool {
+    card.status == TaskStatus::Approved && card.conflict_files.is_some()
+}
+
+/// Why nothing else can be done on a card that [`is_merging`].
+pub(crate) fn busy_merging() -> AppError {
+    AppError::Conflict(
+        "The merge of this PR is being started or finished right now. Wait for it to end, then try again.".to_string(),
+    )
+}
+
+/// Why a card that is not in `merge_conflicts` has nothing to resolve.
+pub(crate) fn no_conflicts(card: &Task) -> AppError {
+    if is_merging(card) {
+        return busy_merging();
+    }
+    AppError::Conflict(format!(
+        "The PR card has no conflicts to resolve now (status: {}). Reload the page to see where it is.",
+        card.status
+    ))
+}
+
+/// Why a card that is not in `awaiting_review` takes no change request and
+/// creates no PR.
+pub(crate) fn not_awaiting_review(card: &Task) -> AppError {
+    if is_merging(card) {
+        return busy_merging();
+    }
+    AppError::Conflict(format!("The PR card is not awaiting review (status: {}).", card.status))
+}
+
+fn not_creating_its_pr(card: &Task) -> AppError {
+    AppError::Conflict(format!("The PR card is not creating its PR (status: {}).", card.status))
+}
+
+fn not_merging(card: &Task) -> AppError {
+    AppError::Conflict(format!("The PR card is not starting or finishing a merge (status: {}).", card.status))
+}
+
 /// The PR card's PR was merged (card `done`, spec closed `ready`) or closed
 /// (card `canceled`, spec closed `cancelled`), in one transaction. A merge
 /// needs the PR (`pr_created`); a close also gives up a card still awaiting
-/// review. Never while a run holds the card.
+/// review, and with it the reason its last action failed. Never while a run
+/// holds the card.
 pub fn record_pr_outcome(conn: &Connection, task_id: &str, merged: bool) -> Result<(), AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
     let task = task_service::get_task_by_id(&tx, task_id)?;
@@ -748,7 +1056,7 @@ pub fn record_pr_outcome(conn: &Connection, task_id: &str, merged: bool) -> Resu
     } else {
         (
             TaskStatus::Canceled,
-            "UPDATE tasks SET status = ?2, updated_at = ?3
+            "UPDATE tasks SET status = ?2, error = NULL, updated_at = ?3
              WHERE id = ?1 AND status IN ('awaiting_review', 'pr_created')",
         )
     };
@@ -763,6 +1071,31 @@ pub fn record_pr_outcome(conn: &Connection, task_id: &str, merged: bool) -> Resu
         )));
     }
     close_spec_for_pr(&tx, task_id, merged)?;
+    tx.commit().map_err(db)?;
+    Ok(())
+}
+
+/// The user finished the PR card without a PR (card `done`, spec closed
+/// `ready`), in one transaction. Only a card awaiting review; the reason its
+/// last action failed is cleared. Never while a run holds the card.
+pub fn mark_card_done(conn: &Connection, task_id: &str) -> Result<(), AppError> {
+    let tx = conn.unchecked_transaction().map_err(db)?;
+    let task = task_service::get_task_by_id(&tx, task_id)?;
+    require_kind(&task, TaskKind::SpecPr)?;
+    let changed = tx
+        .execute(
+            "UPDATE tasks SET status = 'done', error = NULL, updated_at = ?2
+             WHERE id = ?1 AND status = 'awaiting_review'",
+            rusqlite::params![task_id, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(AppError::Conflict(format!(
+            "The PR card can't be marked as done now (status: {}).",
+            task.status
+        )));
+    }
+    close_spec_for_pr(&tx, task_id, true)?;
     tx.commit().map_err(db)?;
     Ok(())
 }
@@ -815,7 +1148,8 @@ pub fn cancel_chain(conn: &Connection, spec_id: &str) -> Result<Vec<String>, App
     Ok(canceled)
 }
 
-/// The PR card ended: the spec closes `ready` when merged, else `cancelled`.
+/// The PR card ended: the spec closes `ready` when merged (or marked as done),
+/// else `cancelled`.
 pub fn close_spec_for_pr(conn: &Connection, task_id: &str, merged: bool) -> Result<(), AppError> {
     let task = task_service::get_task_by_id(conn, task_id)?;
     require_kind(&task, TaskKind::SpecPr)?;
@@ -831,14 +1165,20 @@ pub fn close_spec_for_pr(conn: &Connection, task_id: &str, merged: bool) -> Resu
 // ---------------------------------------------------------------- restart
 
 /// After a restart nothing is running: settle every chain row left `coding`,
-/// every PR card left `approved` (its Create PR was cut: back to review with
-/// [`PR_RESTART_NOTE`]) and every spec left `generating`. Each changed task's
-/// log gets an `error` event saying why it stopped (persisted with the
-/// changes, as the SSE emitter would store it). Returns the task ids changed.
+/// every PR card left `approved` and every spec left `generating`. An `approved`
+/// card had its Create PR cut (back to review with [`PR_RESTART_NOTE`]) or,
+/// while it still has `conflict_files`, its merge, which may be half started or
+/// half committed (back to `merge_conflicts` with [`MERGE_RESTART_NOTE`]).
+///
+/// Each changed task's log gets an event saying why it stopped (persisted with
+/// the changes, as the SSE emitter would store it): an `error` for a spec task,
+/// which failed, and a `log` for a PR card, which goes on (an open page takes an
+/// `error` for a failed task and stops listening). Returns the ids changed.
 pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppError> {
     let tx = conn.unchecked_transaction().map_err(db)?;
-    let mut changed = Vec::new();
-    let mut pr_creations = Vec::new();
+    // What to say of each changed task.
+    let mut failed: Vec<(String, &str)> = Vec::new();
+    let mut cut: Vec<(String, &str)> = Vec::new();
 
     let ids = |sql: &str| -> Result<Vec<String>, AppError> {
         let mut stmt = tx.prepare(sql).map_err(db)?;
@@ -852,7 +1192,7 @@ pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppErr
             rusqlite::params![id, RESTART_NOTE, now()],
         )
         .map_err(db)?;
-        changed.push(id);
+        failed.push((id, RESTART_NOTE));
     }
 
     for id in ids("SELECT id FROM tasks WHERE kind = 'spec_pr' AND status = 'coding'")? {
@@ -863,19 +1203,22 @@ pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppErr
                 |row| row.get(0),
             )
             .map_err(db)?;
+        let note = if has_verification { CHANGES_RESTART_NOTE } else { CHECKS_RESTART_NOTE };
         if has_verification {
             tx.execute(
                 "UPDATE tasks SET status = 'awaiting_review', error = ?2, updated_at = ?3
                  WHERE id = ?1",
-                rusqlite::params![id, RESTART_NOTE, now()],
+                rusqlite::params![id, note, now()],
             )
             .map_err(db)?;
         } else {
+            let spec_id = task_service::get_task_by_id(&tx, &id)?.spec_id;
             let blocked = SpecPrVerification {
                 result: "blocked".to_string(),
                 tests: "n/a".to_string(),
-                notes: RESTART_NOTE.to_string(),
+                notes: note.to_string(),
                 dirty_files: vec![],
+                commit_sha: spec_id.and_then(|spec_id| pr_tip(&tx, &spec_id).ok().flatten()),
             };
             tx.execute(
                 "UPDATE tasks SET status = 'awaiting_review', verification = ?2, updated_at = ?3
@@ -884,16 +1227,19 @@ pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppErr
             )
             .map_err(db)?;
         }
-        changed.push(id);
+        cut.push((id, note));
+    }
+
+    for id in ids(
+        "SELECT id FROM tasks WHERE kind = 'spec_pr' AND status = 'approved' AND conflict_files IS NOT NULL",
+    )? {
+        return_to_conflicts(&tx, &id, MERGE_RESTART_NOTE)?;
+        cut.push((id, MERGE_RESTART_NOTE));
     }
 
     for id in ids("SELECT id FROM tasks WHERE kind = 'spec_pr' AND status = 'approved'")? {
-        tx.execute(
-            "UPDATE tasks SET status = 'awaiting_review', error = ?2, updated_at = ?3 WHERE id = ?1",
-            rusqlite::params![id, PR_RESTART_NOTE, now()],
-        )
-        .map_err(db)?;
-        pr_creations.push(id);
+        record_pr_not_created(&tx, &id, PR_RESTART_NOTE)?;
+        cut.push((id, PR_RESTART_NOTE));
     }
 
     tx.execute(
@@ -907,27 +1253,25 @@ pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppErr
     .map_err(db)?;
 
     let at = now();
-    let notes = changed
+    // Same shapes as `SSEEmitter::emit_error` and `emit_log`.
+    let error = |note: &str| (SSEEventType::Error, serde_json::json!({ "message": note }));
+    let log = |note: &str| (SSEEventType::Log, serde_json::json!({ "timestamp": at, "level": "warn", "message": note }));
+    let notes = failed
         .iter()
-        .map(|id| (id, RESTART_NOTE))
-        .chain(pr_creations.iter().map(|id| (id, PR_RESTART_NOTE)));
+        .map(|(id, note)| (id, error(note)))
+        .chain(cut.iter().map(|(id, note)| (id, log(note))));
     let events: Vec<PersistEvent> = notes
-        .map(|(id, note)| PersistEvent {
+        .map(|(id, (event_type, data))| PersistEvent {
             entity_id: id.clone(),
             entity_type: "task".to_string(),
-            // Same shape as `SSEEmitter::emit_error`.
-            event: SSEEvent {
-                event_type: SSEEventType::Error,
-                data: serde_json::json!({ "message": note }),
-            },
+            event: SSEEvent { event_type, data },
             timestamp: at.clone(),
         })
         .collect();
     task_event_service::insert_events(&tx, &events)?;
 
     tx.commit().map_err(db)?;
-    changed.extend(pr_creations);
-    Ok(changed)
+    Ok(failed.into_iter().chain(cut).map(|(id, _)| id).collect())
 }
 
 // ----------------------------------------------------------------- delete
@@ -1228,7 +1572,7 @@ mod tests {
         }
         run_and_commit(&conn, &tasks[2], "sha2", "sha3");
         assert!(matches!(next_step(&conn, &spec.id).unwrap(), ChainStep::Verify));
-        create_pr_task(&conn, &spec.id).unwrap();
+        create_pr_task(&conn, &spec.id, None, None).unwrap();
         assert!(matches!(next_step(&conn, &spec.id).unwrap(), ChainStep::Idle));
     }
 
@@ -1241,7 +1585,7 @@ mod tests {
         assert_eq!(chain_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha1"));
         run_and_commit(&conn, &tasks[1], "sha1", "sha2");
         // The PR card's commits (change requests) are not chain tasks.
-        let card = create_pr_task(&conn, &spec.id).unwrap();
+        let card = create_pr_task(&conn, &spec.id, None, None).unwrap();
         conn.execute("UPDATE tasks SET commit_sha = 'card1' WHERE id = ?1", [&card.id]).unwrap();
         assert_eq!(chain_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha2"));
         assert!(matches!(chain_tip(&conn, "nope"), Err(AppError::NotFound(_))));
@@ -1393,23 +1737,69 @@ mod tests {
 
     #[test]
     fn begin_pr_changes_records_a_recovered_commit_only_when_it_claims_the_card() {
-        let recovered = Some(("sha9", "{\"files\":[1]}"));
+        let tip = PrTip { commit_sha: "sha9".into(), changes_data: "{\"files\":[1]}".into(), base_commit: None };
         // Refused: the spec is not ready.
         let conn = migrated_db();
         let (spec, card) = verified_card(&conn);
         let before = task_of(&conn, &card.id);
         conn.execute("UPDATE specs SET status = 'failed' WHERE id = ?1", [&spec.id]).unwrap();
-        assert!(begin_pr_changes(&conn, &card.id, "rename it", recovered).is_err());
+        assert!(begin_pr_changes(&conn, &card.id, "rename it", Some(&tip)).is_err());
         let after = task_of(&conn, &card.id);
         assert_eq!((after.status, &after.commit_sha), (TaskStatus::AwaitingReview, &before.commit_sha));
         assert_eq!(after.changes_data, before.changes_data);
 
         // Claimed: the card has the commit it goes on from.
         conn.execute("UPDATE specs SET status = 'ready' WHERE id = ?1", [&spec.id]).unwrap();
-        let running = begin_pr_changes(&conn, &card.id, "rename it", recovered).unwrap();
+        let running = begin_pr_changes(&conn, &card.id, "rename it", Some(&tip)).unwrap();
         assert_eq!((running.status, running.commit_sha.as_deref()), (TaskStatus::Coding, Some("sha9")));
         assert_eq!(running.changes_data.as_deref(), Some("{\"files\":[1]}"));
         assert_eq!(pr_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha9"));
+        assert_eq!(spec_of(&conn, &spec.id).base_commit.as_deref(), Some("base000"));
+    }
+
+    #[test]
+    fn begin_pr_creation_records_the_users_commits_only_when_it_claims_the_card() {
+        let conn = migrated_db();
+        let (spec, card) = verified_card(&conn);
+        let other = ready_spec(&conn, "repo-1", 1);
+        begin_send(&conn, &other.id, &plan()).unwrap();
+        assert!(is_chain_running(begin_pr_creation(&conn, &card.id, Some(&merge(Some("base111")))).unwrap_err()));
+        let refused = task_of(&conn, &card.id);
+        assert_eq!((refused.status, refused.commit_sha), (TaskStatus::AwaitingReview, None));
+        stop_chain(&conn, &other.id, SpecStatus::Failed).unwrap();
+
+        begin_pr_creation(&conn, &card.id, Some(&merge(Some("base111")))).unwrap();
+
+        let claimed = task_of(&conn, &card.id);
+        assert_eq!(claimed.status, TaskStatus::Approved);
+        assert_eq!((claimed.commit_sha.as_deref(), claimed.changes_data.as_deref()), (Some("merge1"), Some("merged diff")));
+        assert_eq!(claimed.base_commit.as_deref(), Some("base111"));
+        assert_eq!(spec_of(&conn, &spec.id).base_commit.as_deref(), Some("base111"));
+    }
+
+    /// The card says why its last action failed until the next one starts.
+    #[test]
+    fn the_next_action_clears_the_error_of_the_last_one() {
+        let actions: [(&str, fn(&Connection, &str) -> Result<(), AppError>); 5] = [
+            ("Create PR", |conn, id| begin_pr_creation(conn, id, None)),
+            ("change request", |conn, id| begin_pr_changes(conn, id, "x", None).map(|_| ())),
+            ("recovered commit", |conn, id| record_recovered_pr_changes(conn, id, "sha", "d").map(|_| ())),
+            ("close", |conn, id| record_pr_outcome(conn, id, false)),
+            ("mark as done", mark_card_done),
+        ];
+        for (what, act) in actions {
+            let conn = migrated_db();
+            let (_, card) = verified_card(&conn);
+            begin_pr_creation(&conn, &card.id, None).unwrap();
+            record_pr_not_created(&conn, &card.id, "The push failed.").unwrap();
+            let failed = task_of(&conn, &card.id);
+            assert_eq!((failed.status, failed.error.as_deref()), (TaskStatus::AwaitingReview, Some("The push failed.")));
+
+            act(&conn, &card.id).unwrap();
+
+            assert_eq!(task_of(&conn, &card.id).error, None, "{what}");
+        }
+        assert_only_from("approved", |conn, id| record_pr_not_created(conn, id, "x"));
     }
 
     #[test]
@@ -1420,7 +1810,7 @@ mod tests {
         assert!(!record_recovered_pr_changes(&conn, &card.id, "sha9", "{\"files\":[]}").unwrap());
 
         reset_interrupted_chains(&conn).unwrap();
-        assert_eq!(task_of(&conn, &card.id).error.as_deref(), Some(RESTART_NOTE));
+        assert_eq!(task_of(&conn, &card.id).error.as_deref(), Some(CHANGES_RESTART_NOTE));
         assert!(record_recovered_pr_changes(&conn, &card.id, "sha9", "{\"files\":[]}").unwrap());
 
         let after = task_of(&conn, &card.id);
@@ -1429,7 +1819,7 @@ mod tests {
         assert_eq!(after.changes_data.as_deref(), Some("{\"files\":[]}"));
         assert_eq!(pr_tip(&conn, &spec.id).unwrap().as_deref(), Some("sha9"));
 
-        begin_pr_creation(&conn, &card.id).unwrap();
+        begin_pr_creation(&conn, &card.id, None).unwrap();
         assert!(!record_recovered_pr_changes(&conn, &card.id, "sha10", "{}").unwrap());
         // Never another kind of task.
         let task = task_service::list_spec_tasks(&conn, &spec.id).unwrap().remove(0);
@@ -1476,11 +1866,122 @@ mod tests {
     }
 
     #[test]
+    fn create_pr_task_moves_where_the_changes_start() {
+        let conn = migrated_db();
+        let (spec, tasks) = sent_spec(&conn, "repo-1", 1);
+        run_and_commit(&conn, &tasks[0], "base000", "sha1");
+        let card = create_pr_task(&conn, &spec.id, Some("base111"), None).unwrap();
+        assert_eq!((card.base_commit.as_deref(), card.commit_sha), (Some("base111"), None));
+        assert_eq!(spec_of(&conn, &spec.id).base_commit.as_deref(), Some("base111"));
+    }
+
+    #[test]
+    fn stop_between_runs_leaves_a_running_agent_to_its_caller() {
+        let conn = migrated_db();
+        let (spec, tasks) = sent_spec(&conn, "repo-1", 1);
+        begin_task_run(&conn, &tasks[0].id, "base000", None).unwrap();
+
+        // A task, then the PR card: the spec keeps the checkout.
+        assert_eq!(stop_between_runs(&conn, &spec.id).unwrap().as_ref(), Some(&tasks[0].id));
+        assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Generating);
+        assert_eq!(task_of(&conn, &tasks[0].id).status, TaskStatus::Coding);
+        record_task_committed(&conn, &tasks[0].id, "sha1", "{}", &[]).unwrap();
+        let card = create_pr_task(&conn, &spec.id, None, None).unwrap();
+        assert_eq!(stop_between_runs(&conn, &spec.id).unwrap(), Some(card.id));
+        assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Generating);
+    }
+
+    #[test]
+    fn stop_between_runs_stops_a_chain_with_no_agent() {
+        let conn = migrated_db();
+        let (spec, tasks) = sent_spec(&conn, "repo-1", 2);
+        run_and_commit(&conn, &tasks[0], "base000", "sha1");
+
+        assert_eq!(stop_between_runs(&conn, &spec.id).unwrap(), None);
+
+        assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Cancelled);
+        assert!(matches!(begin_task_run(&conn, &tasks[1].id, "sha1", None), Err(AppError::Conflict(_))));
+        assert!(matches!(create_pr_task(&conn, &spec.id, None, None), Err(AppError::Conflict(_))));
+        assert_eq!(task_service::list_spec_tasks(&conn, &spec.id).unwrap().len(), 2);
+        // Nothing runs any more.
+        let refused = stop_between_runs(&conn, &spec.id).unwrap_err();
+        assert!(matches!(refused, AppError::Conflict(m) if m == "No agent is running for this spec."));
+    }
+
+    #[test]
+    fn create_pr_task_takes_the_users_commits() {
+        let conn = migrated_db();
+        let (spec, tasks) = sent_spec(&conn, "repo-1", 1);
+        run_and_commit(&conn, &tasks[0], "base000", "sha1");
+        let tip = PrTip {
+            commit_sha: "mine".into(),
+            changes_data: "with mine".into(),
+            base_commit: Some("base111".into()),
+        };
+
+        let card = create_pr_task(&conn, &spec.id, tip.base_commit.as_deref(), Some(&tip)).unwrap();
+
+        assert_eq!(card.commit_sha.as_deref(), Some("mine"));
+        assert_eq!(card.changes_data.as_deref(), Some("with mine"));
+        assert_eq!(card.base_commit.as_deref(), Some("base111"));
+        assert_eq!(spec_of(&conn, &spec.id).base_commit.as_deref(), Some("base111"));
+        assert_eq!(pr_tip(&conn, &spec.id).unwrap().as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn begin_pr_checks_runs_the_card_again_without_its_old_checks() {
+        let conn = migrated_db();
+        let (spec, card) = verified_card(&conn);
+        begin_pr_changes(&conn, &card.id, "rename it", None).unwrap();
+        record_pr_changes(&conn, &card.id, Ok(("sha2".into(), "changed".into()))).unwrap();
+
+        let running = begin_pr_checks(&conn, &card.id, None).unwrap();
+
+        assert_eq!((running.status, running.verification), (TaskStatus::Coding, None));
+        assert_eq!(running.commit_sha.as_deref(), Some("sha2"));
+        assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Generating);
+        assert!(matches!(begin_pr_checks(&conn, &card.id, None), Err(AppError::Conflict(_))));
+        // A restart now gives it checks that say so, on the commit they had.
+        reset_interrupted_chains(&conn).unwrap();
+        let cut = task_of(&conn, &card.id);
+        assert_eq!(cut.status, TaskStatus::AwaitingReview);
+        let checks = cut.verification.clone().unwrap();
+        assert_eq!((checks.result.as_str(), checks.notes.as_str()), ("blocked", CHECKS_RESTART_NOTE));
+        assert_eq!(checks.commit_sha.as_deref(), Some("sha2"));
+        assert!(!checks.is_stale(&cut));
+
+        // Not while another spec of the repository runs.
+        let other = ready_spec(&conn, "repo-1", 1);
+        begin_send(&conn, &other.id, &plan()).unwrap();
+        assert!(is_chain_running(begin_pr_checks(&conn, &card.id, None).unwrap_err()));
+        assert!(task_of(&conn, &card.id).verification.is_some());
+    }
+
+    #[test]
+    fn checks_are_stale_once_the_card_has_commits_they_did_not_see() {
+        let conn = migrated_db();
+        let (_, card) = verified_card(&conn);
+        let mut card = task_of(&conn, &card.id);
+        let mut checks = card.verification.clone().unwrap();
+        assert!(!checks.is_stale(&card), "no commits after the tasks'");
+        card.commit_sha = Some("sha2".into());
+        assert!(checks.is_stale(&card));
+        checks.commit_sha = Some("sha2".into());
+        assert!(!checks.is_stale(&card));
+        // Stored before they had their commit.
+        let old = r#"{"result":"done","tests":"pass","notes":"ok","dirty_files":[]}"#;
+        let old: SpecPrVerification = serde_json::from_str(old).unwrap();
+        assert!(old.commit_sha.is_none() && old.is_stale(&card));
+        card.commit_sha = None;
+        assert!(!old.is_stale(&card));
+    }
+
+    #[test]
     fn create_pr_task_makes_the_card() {
         let conn = migrated_db();
         let (spec, tasks) = sent_spec(&conn, "repo-1", 1);
         run_and_commit(&conn, &tasks[0], "base000", "sha1");
-        let card = create_pr_task(&conn, &spec.id).unwrap();
+        let card = create_pr_task(&conn, &spec.id, None, None).unwrap();
         assert_eq!(card.kind, TaskKind::SpecPr);
         assert_eq!(card.status, TaskStatus::Coding);
         assert_eq!(card.title, "My Spec: Do It!");
@@ -1488,18 +1989,19 @@ mod tests {
         assert_eq!(card.branch_name.as_deref(), Some("spec/x-12345678"));
         assert_eq!(card.target_branch, "main");
         assert_eq!(spec_of(&conn, &spec.id).pr_task_id.as_deref(), Some(card.id.as_str()));
-        assert!(matches!(create_pr_task(&conn, &spec.id), Err(AppError::Conflict(_))));
+        assert!(matches!(create_pr_task(&conn, &spec.id, None, None), Err(AppError::Conflict(_))));
     }
 
     fn verified_card(conn: &Connection) -> (Spec, Task) {
         let (spec, tasks) = sent_spec(conn, "repo-1", 1);
         run_and_commit(conn, &tasks[0], "base000", "sha1");
-        let card = create_pr_task(conn, &spec.id).unwrap();
+        let card = create_pr_task(conn, &spec.id, None, None).unwrap();
         let verification = SpecPrVerification {
             result: "done".into(),
             tests: "pass".into(),
             notes: "ok".into(),
             dirty_files: vec![],
+            commit_sha: Some("sha1".into()),
         };
         record_verification(conn, &card.id, &verification, "full diff").unwrap();
         (spec, card)
@@ -1649,25 +2151,25 @@ mod tests {
         // Not while another spec of the repository runs.
         let other = ready_spec(&conn, "repo-1", 1);
         begin_send(&conn, &other.id, &plan()).unwrap();
-        assert!(is_chain_running(begin_pr_creation(&conn, &card.id).unwrap_err()));
+        assert!(is_chain_running(begin_pr_creation(&conn, &card.id, None).unwrap_err()));
         assert_eq!(task_of(&conn, &card.id).status, TaskStatus::AwaitingReview);
         stop_chain(&conn, &other.id, SpecStatus::Failed).unwrap();
 
-        begin_pr_creation(&conn, &card.id).unwrap();
+        begin_pr_creation(&conn, &card.id, None).unwrap();
         let approved = task_of(&conn, &card.id);
         assert_eq!((approved.status, approved.error), (TaskStatus::Approved, None));
         // Once: the card no longer awaits review.
-        assert!(matches!(begin_pr_creation(&conn, &card.id), Err(AppError::Conflict(_))));
+        assert!(matches!(begin_pr_creation(&conn, &card.id, None), Err(AppError::Conflict(_))));
         // Only a PR card.
         let (_, tasks) = sent_spec(&conn, "repo-2", 1);
-        assert!(begin_pr_creation(&conn, &tasks[0].id).is_err());
+        assert!(begin_pr_creation(&conn, &tasks[0].id, None).is_err());
     }
 
     #[test]
     fn a_pr_creation_cut_by_a_restart_returns_the_card_to_review() {
         let conn = migrated_db();
         let (spec, card) = verified_card(&conn);
-        begin_pr_creation(&conn, &card.id).unwrap();
+        begin_pr_creation(&conn, &card.id, None).unwrap();
 
         assert_eq!(reset_interrupted_chains(&conn).unwrap(), vec![card.id.clone()]);
 
@@ -1677,10 +2179,284 @@ mod tests {
         assert_eq!(after.verification.as_ref().unwrap().result, "done", "the checks stay");
         let events = crate::services::task_event_service::get_events_for_entity(&conn, &card.id).unwrap();
         assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, SSEEventType::Log);
         assert_eq!(events[0].data["message"], PR_RESTART_NOTE);
         assert_eq!(spec_of(&conn, &spec.id).stage, SpecStage::Sent);
         // Idempotent.
         assert!(reset_interrupted_chains(&conn).unwrap().is_empty());
+    }
+
+    /// A PR card left as [`record_pr_conflicts`] leaves it.
+    fn conflicted_card(conn: &Connection) -> (Spec, Task) {
+        let (spec, card) = verified_card(conn);
+        begin_pr_creation(conn, &card.id, None).unwrap();
+        record_pr_conflicts(conn, &card.id, &["a.txt".into(), "b c.txt".into()], "2 files conflict.").unwrap();
+        (spec, task_of(conn, &card.id))
+    }
+
+    fn set_status(conn: &Connection, id: &str, status: &str) {
+        conn.execute("UPDATE tasks SET status = ?2 WHERE id = ?1", [id, status]).unwrap();
+    }
+
+    fn merge(base_commit: Option<&str>) -> PrTip {
+        PrTip {
+            commit_sha: "merge1".into(),
+            changes_data: "merged diff".into(),
+            base_commit: base_commit.map(str::to_string),
+        }
+    }
+
+    /// Runs `transition` on a conflicted card forced into every status, and
+    /// asserts that it is refused, changing nothing, unless it is `allowed`.
+    fn assert_only_from(allowed: &str, transition: impl Fn(&Connection, &str) -> Result<(), AppError>) {
+        for status in ["draft", "coding", "awaiting_review", "approved", "merge_conflicts", "pr_created", "done", "canceled"] {
+            let conn = migrated_db();
+            let (spec, card) = conflicted_card(&conn);
+            set_status(&conn, &card.id, status);
+            let before = serde_json::to_value(task_of(&conn, &card.id)).unwrap();
+            let outcome = transition(&conn, &card.id);
+            if status == allowed {
+                outcome.unwrap_or_else(|e| panic!("{status}: {e}"));
+                continue;
+            }
+            // Approved with conflicts: the server has the merge now.
+            let reason = if status == "approved" { "started or finished right now" } else { status };
+            assert!(
+                matches!(&outcome, Err(AppError::Conflict(message)) if message.contains(reason)),
+                "{status}: {outcome:?}"
+            );
+            assert_eq!(serde_json::to_value(task_of(&conn, &card.id)).unwrap(), before, "{status}");
+            assert_eq!(spec_of(&conn, &spec.id).base_commit.as_deref(), Some("base000"), "{status}");
+        }
+        // Only a PR card.
+        let conn = migrated_db();
+        let (_, tasks) = sent_spec(&conn, "repo-1", 1);
+        set_status(&conn, &tasks[0].id, allowed);
+        assert!(matches!(transition(&conn, &tasks[0].id), Err(AppError::Validation(_))));
+    }
+
+    #[test]
+    fn record_pr_conflicts_keeps_the_files_and_the_reason() {
+        let conn = migrated_db();
+        let (spec, card) = conflicted_card(&conn);
+        assert_eq!(card.status, TaskStatus::MergeConflicts);
+        assert_eq!(card.conflict_files.as_deref(), Some(r#"["a.txt","b c.txt"]"#));
+        assert_eq!(card.error.as_deref(), Some("2 files conflict."));
+        // The spec is not running: the user may edit the checkout.
+        assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Ready);
+
+        // Git may name no file: still told from a card with no conflicts.
+        set_status(&conn, &card.id, "approved");
+        record_pr_conflicts(&conn, &card.id, &[], "Conflicts.").unwrap();
+        assert_eq!(task_of(&conn, &card.id).conflict_files.as_deref(), Some("[]"));
+
+        assert_only_from("approved", |conn, id| record_pr_conflicts(conn, id, &[], "x"));
+    }
+
+    #[test]
+    fn record_merge_started_replaces_the_files_and_the_reason() {
+        let conn = migrated_db();
+        let (_, card) = conflicted_card(&conn);
+        begin_conflict_resolution(&conn, &card.id).unwrap();
+        record_merge_started(&conn, &card.id, &["c.txt".into()], "The merge started.").unwrap();
+        let after = task_of(&conn, &card.id);
+        assert_eq!(after.status, TaskStatus::MergeConflicts);
+        assert_eq!(after.conflict_files.as_deref(), Some(r#"["c.txt"]"#));
+        assert_eq!(after.error.as_deref(), Some("The merge started."));
+
+        assert_only_from("approved", |conn, id| record_merge_started(conn, id, &[], "x"));
+    }
+
+    #[test]
+    fn begin_conflict_resolution_claims_the_card_and_keeps_its_files() {
+        let conn = migrated_db();
+        let (_, card) = conflicted_card(&conn);
+        // Not while another spec of the repository runs.
+        let other = ready_spec(&conn, "repo-1", 1);
+        begin_send(&conn, &other.id, &plan()).unwrap();
+        assert!(is_chain_running(begin_conflict_resolution(&conn, &card.id).unwrap_err()));
+        assert_eq!(task_of(&conn, &card.id).status, TaskStatus::MergeConflicts);
+        stop_chain(&conn, &other.id, SpecStatus::Failed).unwrap();
+
+        begin_conflict_resolution(&conn, &card.id).unwrap();
+        let claimed = task_of(&conn, &card.id);
+        assert_eq!((claimed.status, claimed.error), (TaskStatus::Approved, None));
+        assert_eq!(claimed.conflict_files, card.conflict_files);
+
+        assert_only_from("merge_conflicts", begin_conflict_resolution);
+    }
+
+    /// The claim of a merge holds the repository's checkout, as a chain does.
+    #[test]
+    fn nothing_else_starts_in_the_checkout_while_the_server_merges() {
+        let conn = migrated_db();
+        let sendable = ready_spec(&conn, "repo-1", 1);
+        let (stopped, _) = sent_spec(&conn, "repo-1", 1);
+        stop_chain(&conn, &stopped.id, SpecStatus::Failed).unwrap();
+        let (_, in_review) = verified_card(&conn);
+        let (_, also_conflicted) = conflicted_card(&conn);
+        let (_, card) = conflicted_card(&conn);
+        let starts: [(&str, &dyn Fn() -> Result<(), AppError>); 5] = [
+            ("send", &|| begin_send(&conn, &sendable.id, &plan()).map(|_| ())),
+            ("retry", &|| claim_chain(&conn, &stopped.id)),
+            ("change request", &|| begin_pr_changes(&conn, &in_review.id, "x", None).map(|_| ())),
+            ("Create PR", &|| begin_pr_creation(&conn, &in_review.id, None)),
+            ("merge", &|| begin_conflict_resolution(&conn, &also_conflicted.id)),
+        ];
+
+        // Git may have named no file.
+        for files in [r#"["a.txt"]"#, "[]"] {
+            conn.execute("UPDATE tasks SET conflict_files = ?2 WHERE id = ?1", [card.id.as_str(), files]).unwrap();
+            begin_conflict_resolution(&conn, &card.id).unwrap();
+            for (what, start) in &starts {
+                let Err(AppError::Precondition { code, message, .. }) = start() else { panic!("{what} started") };
+                assert_eq!(code, "CHAIN_RUNNING", "{what}");
+                assert_eq!(
+                    message,
+                    "The merge of another spec's PR is being started or finished in this repository's checkout. Try again when it ends."
+                );
+            }
+            return_to_conflicts(&conn, &card.id, "x").unwrap();
+        }
+
+        // It only holds its own repository, and only until it waits for the user.
+        begin_conflict_resolution(&conn, &card.id).unwrap();
+        let elsewhere = ready_spec(&conn, "repo-2", 1);
+        begin_send(&conn, &elsewhere.id, &plan()).unwrap();
+        return_to_conflicts(&conn, &card.id, "x").unwrap();
+        // Neither does a PR that is being created: it does not use the checkout.
+        begin_pr_creation(&conn, &in_review.id, None).unwrap();
+        begin_send(&conn, &sendable.id, &plan()).unwrap();
+    }
+
+    /// Every other action on the card says that it is busy, not that it has no
+    /// conflicts.
+    #[test]
+    fn a_card_whose_merge_the_server_has_is_busy() {
+        let conn = migrated_db();
+        let (_, card) = conflicted_card(&conn);
+        begin_conflict_resolution(&conn, &card.id).unwrap();
+        let before = serde_json::to_value(task_of(&conn, &card.id)).unwrap();
+        for refused in [
+            begin_conflict_resolution(&conn, &card.id),
+            back_to_review(&conn, &card.id, None),
+            begin_pr_creation(&conn, &card.id, None),
+            begin_pr_changes(&conn, &card.id, "x", None).map(|_| ()),
+        ] {
+            let busy = "The merge of this PR is being started or finished right now. Wait for it to end, then try again.";
+            assert!(matches!(&refused, Err(AppError::Conflict(message)) if message == busy), "{refused:?}");
+        }
+        assert_eq!(serde_json::to_value(task_of(&conn, &card.id)).unwrap(), before);
+
+        // The merge is recorded: now it is its PR that is being created.
+        record_pr_merge(&conn, &card.id, &merge(None)).unwrap();
+        let refused = begin_conflict_resolution(&conn, &card.id).unwrap_err().to_string();
+        assert!(refused.contains("has no conflicts to resolve now (status: approved)"), "{refused}");
+    }
+
+    #[test]
+    fn return_to_conflicts_keeps_the_files_and_says_why() {
+        let conn = migrated_db();
+        let (_, card) = conflicted_card(&conn);
+        begin_conflict_resolution(&conn, &card.id).unwrap();
+        return_to_conflicts(&conn, &card.id, "A hook said no.").unwrap();
+        let after = task_of(&conn, &card.id);
+        assert_eq!((after.status, after.error.as_deref()), (TaskStatus::MergeConflicts, Some("A hook said no.")));
+        assert_eq!(after.conflict_files, card.conflict_files);
+
+        assert_only_from("approved", |conn, id| return_to_conflicts(conn, id, "x"));
+    }
+
+    #[test]
+    fn record_pr_merge_updates_the_card_and_the_base_of_its_spec() {
+        let conn = migrated_db();
+        let (spec, card) = conflicted_card(&conn);
+        begin_conflict_resolution(&conn, &card.id).unwrap();
+        record_pr_merge(&conn, &card.id, &merge(Some("base111"))).unwrap();
+
+        let after = task_of(&conn, &card.id);
+        assert_eq!(after.status, TaskStatus::Approved, "its PR is created next");
+        assert_eq!((after.conflict_files, after.error), (None, None));
+        assert_eq!(after.commit_sha.as_deref(), Some("merge1"));
+        assert_eq!(after.changes_data.as_deref(), Some("merged diff"));
+        assert_eq!(after.base_commit.as_deref(), Some("base111"));
+        assert_eq!(spec_of(&conn, &spec.id).base_commit.as_deref(), Some("base111"));
+        assert_eq!(pr_tip(&conn, &spec.id).unwrap().as_deref(), Some("merge1"));
+
+        // With no new base, both keep theirs.
+        let conn = migrated_db();
+        let (spec, card) = conflicted_card(&conn);
+        begin_conflict_resolution(&conn, &card.id).unwrap();
+        record_pr_merge(&conn, &card.id, &merge(None)).unwrap();
+        assert_eq!(task_of(&conn, &card.id).base_commit.as_deref(), Some("base000"));
+        assert_eq!(spec_of(&conn, &spec.id).base_commit.as_deref(), Some("base000"));
+
+        assert_only_from("approved", |conn, id| record_pr_merge(conn, id, &merge(Some("base111"))));
+    }
+
+    #[test]
+    fn back_to_review_clears_the_conflicts() {
+        let conn = migrated_db();
+        let (spec, card) = conflicted_card(&conn);
+        back_to_review(&conn, &card.id, None).unwrap();
+        let after = task_of(&conn, &card.id);
+        assert_eq!(after.status, TaskStatus::AwaitingReview);
+        assert_eq!((after.conflict_files, after.error, after.commit_sha), (None, None, None));
+        // The card takes a change request and a PR again.
+        begin_pr_changes(&conn, &card.id, "rename it", None).unwrap();
+        record_pr_changes(&conn, &card.id, Err("x".into())).unwrap();
+        begin_pr_creation(&conn, &card.id, None).unwrap();
+        assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Ready);
+
+        // With the merge the user committed, in the same step.
+        let conn = migrated_db();
+        let (spec, card) = conflicted_card(&conn);
+        back_to_review(&conn, &card.id, Some(&merge(Some("base111")))).unwrap();
+        let after = task_of(&conn, &card.id);
+        assert_eq!((after.status, after.conflict_files), (TaskStatus::AwaitingReview, None));
+        assert_eq!(after.commit_sha.as_deref(), Some("merge1"));
+        assert_eq!(after.changes_data.as_deref(), Some("merged diff"));
+        assert_eq!(after.base_commit.as_deref(), Some("base111"));
+        assert_eq!(spec_of(&conn, &spec.id).base_commit.as_deref(), Some("base111"));
+
+        assert_only_from("merge_conflicts", |conn, id| back_to_review(conn, id, Some(&merge(Some("base111")))));
+    }
+
+    #[test]
+    fn a_restart_returns_an_unfinished_merge_to_its_conflicts() {
+        let conn = migrated_db();
+        let (spec, card) = conflicted_card(&conn);
+        // Waiting for the user: a restart changes nothing.
+        assert!(reset_interrupted_chains(&conn).unwrap().is_empty());
+        assert_eq!(task_of(&conn, &card.id).error.as_deref(), Some("2 files conflict."));
+
+        // Git may have named no file.
+        for files in [card.conflict_files.as_deref().unwrap(), "[]"] {
+            conn.execute("UPDATE tasks SET conflict_files = ?2 WHERE id = ?1", [&card.id, files]).unwrap();
+            conn.execute("DELETE FROM event_logs", []).unwrap();
+            begin_conflict_resolution(&conn, &card.id).unwrap();
+
+            assert_eq!(reset_interrupted_chains(&conn).unwrap(), vec![card.id.clone()], "{files}");
+
+            let after = task_of(&conn, &card.id);
+            assert_eq!(after.status, TaskStatus::MergeConflicts, "{files}");
+            assert_eq!(after.error.as_deref(), Some(MERGE_RESTART_NOTE));
+            assert_eq!(after.conflict_files.as_deref(), Some(files));
+            assert_eq!(spec_of(&conn, &spec.id).status, SpecStatus::Ready);
+            // No `error` event: an open chat shows it as a failed task.
+            let events = crate::services::task_event_service::get_events_for_entity(&conn, &card.id).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_type, SSEEventType::Log);
+            assert_eq!(events[0].data["message"], MERGE_RESTART_NOTE);
+            assert_eq!(events[0].data["level"], "warn");
+        }
+
+        // Once the merge is recorded, it is a Create PR that was cut.
+        begin_conflict_resolution(&conn, &card.id).unwrap();
+        record_pr_merge(&conn, &card.id, &merge(None)).unwrap();
+        assert_eq!(reset_interrupted_chains(&conn).unwrap(), vec![card.id.clone()]);
+        let after = task_of(&conn, &card.id);
+        assert_eq!((after.status, after.error.as_deref()), (TaskStatus::AwaitingReview, Some(PR_RESTART_NOTE)));
     }
 
     #[test]
@@ -1723,6 +2499,44 @@ mod tests {
     }
 
     #[test]
+    fn mark_card_done_closes_a_card_awaiting_review_and_its_spec() {
+        let conn = migrated_db();
+        let (spec, card) = verified_card(&conn);
+        conn.execute("UPDATE tasks SET updated_at = 'before' WHERE id = ?1", [&card.id]).unwrap();
+        mark_card_done(&conn, &card.id).unwrap();
+        let done = task_of(&conn, &card.id);
+        assert_eq!(done.status, TaskStatus::Done);
+        assert_ne!(done.updated_at, "before");
+        let closed = spec_of(&conn, &spec.id);
+        assert_eq!((closed.stage, closed.status), (SpecStage::Closed, SpecStatus::Ready));
+
+        // From any other status: nothing changes.
+        for status in ["draft", "coding", "approved", "merge_conflicts", "pr_created", "done", "failed", "canceled"] {
+            let conn = migrated_db();
+            let (spec, card) = verified_card(&conn);
+            set_status(&conn, &card.id, status);
+            let before = serde_json::to_value(task_of(&conn, &card.id)).unwrap();
+            let outcome = mark_card_done(&conn, &card.id);
+            let expected = format!("The PR card can't be marked as done now (status: {status}).");
+            assert!(matches!(&outcome, Err(AppError::Conflict(message)) if *message == expected), "{status}: {outcome:?}");
+            assert_eq!(serde_json::to_value(task_of(&conn, &card.id)).unwrap(), before, "{status}");
+            assert_eq!(spec_of(&conn, &spec.id).stage, SpecStage::Sent, "{status}");
+        }
+
+        // The card and its spec change together or not at all.
+        let conn = migrated_db();
+        let (_, card) = verified_card(&conn);
+        conn.execute("UPDATE tasks SET spec_id = NULL WHERE id = ?1", [&card.id]).unwrap();
+        assert!(mark_card_done(&conn, &card.id).is_err());
+        assert_eq!(task_of(&conn, &card.id).status, TaskStatus::AwaitingReview);
+
+        // Only a PR card.
+        let (_, tasks) = sent_spec(&conn, "repo-2", 1);
+        set_status(&conn, &tasks[0].id, "awaiting_review");
+        assert!(matches!(mark_card_done(&conn, &tasks[0].id), Err(AppError::Validation(_))));
+    }
+
+    #[test]
     fn reset_interrupted_chains_covers_each_case() {
         let conn = migrated_db();
         let note = "Interrupted by a server restart. Retry to run it again.";
@@ -1735,14 +2549,14 @@ mod tests {
         // 2. A PR card being verified (no verification yet): blocked, spec ready.
         let (spec_b, tasks_b) = sent_spec(&conn, "repo-2", 1);
         run_and_commit(&conn, &tasks_b[0], "base000", "sha1");
-        let card_b = create_pr_task(&conn, &spec_b.id).unwrap();
+        let card_b = create_pr_task(&conn, &spec_b.id, None, None).unwrap();
 
         // 3. A PR card running changes (has a verification): error set, spec ready.
         conn.execute("INSERT INTO repositories (id, name, url) VALUES ('repo-3','r3','file:///r3')", [])
             .unwrap();
         let (spec_c, tasks_c) = sent_spec(&conn, "repo-3", 1);
         run_and_commit(&conn, &tasks_c[0], "base000", "sha1");
-        let card_c = create_pr_task(&conn, &spec_c.id).unwrap();
+        let card_c = create_pr_task(&conn, &spec_c.id, None, None).unwrap();
         record_verification(
             &conn,
             &card_c.id,
@@ -1751,6 +2565,7 @@ mod tests {
                 tests: "pass".into(),
                 notes: "ok".into(),
                 dirty_files: vec![],
+                commit_sha: Some("sha1".into()),
             },
             "d",
         )
@@ -1782,12 +2597,19 @@ mod tests {
         let mut expected = vec![tasks_a[1].id.clone(), card_b.id.clone(), card_c.id.clone()];
         expected.sort();
         assert_eq!(changed, expected);
-        // Each changed task's log says why its run stopped.
-        for id in &expected {
+        // Each changed task's log says why its run stopped and what to do. The PR
+        // card has no Retry, and did not fail.
+        let checks = "The checks were interrupted by a server restart and did not finish. Click Run checks again, or create the PR without them.";
+        let changes = "The change request was interrupted by a server restart. Ask for the changes again in the chat. If the agent left uncommitted changes in your checkout, commit or stash them first.";
+        for (id, event_type, message) in [
+            (&tasks_a[1].id, SSEEventType::Error, note),
+            (&card_b.id, SSEEventType::Log, checks),
+            (&card_c.id, SSEEventType::Log, changes),
+        ] {
             let events = crate::services::task_event_service::get_events_for_entity(&conn, id).unwrap();
             assert_eq!(events.len(), 1, "{id}");
-            assert_eq!(events[0].event_type, crate::utils::SSEEventType::Error, "{id}");
-            assert_eq!(events[0].data["message"], note, "{id}");
+            assert_eq!(events[0].event_type, event_type, "{id}");
+            assert_eq!(events[0].data["message"], message, "{id}");
         }
         assert!(crate::services::task_event_service::get_events_for_entity(&conn, &tasks_a[0].id)
             .unwrap()
@@ -1805,15 +2627,16 @@ mod tests {
             Some(SpecPrVerification {
                 result: "blocked".into(),
                 tests: "n/a".into(),
-                notes: note.into(),
+                notes: checks.into(),
                 dirty_files: vec![],
+                commit_sha: Some("sha1".into()),
             })
         );
         assert_eq!(spec_of(&conn, &spec_b.id).status, SpecStatus::Ready);
 
         let c = task_of(&conn, &card_c.id);
         assert_eq!(c.status, TaskStatus::AwaitingReview);
-        assert_eq!(c.error.as_deref(), Some(note));
+        assert_eq!(c.error.as_deref(), Some(changes));
         assert_eq!(c.verification.as_ref().unwrap().result, "done");
         assert_eq!(spec_of(&conn, &spec_c.id).status, SpecStatus::Ready);
 
@@ -1830,7 +2653,7 @@ mod tests {
         let (spec, tasks) = sent_spec(&conn, "repo-1", 2);
         run_and_commit(&conn, &tasks[0], "base000", "sha1");
         run_and_commit(&conn, &tasks[1], "sha1", "sha2");
-        let card = create_pr_task(&conn, &spec.id).unwrap();
+        let card = create_pr_task(&conn, &spec.id, None, None).unwrap();
         let mut ids = delete_chain_tasks(&conn, &spec.id).unwrap();
         ids.sort();
         let mut expected = vec![tasks[0].id.clone(), tasks[1].id.clone(), card.id.clone()];

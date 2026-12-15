@@ -1,10 +1,15 @@
-import ReactMarkdown, { type Components } from 'react-markdown'
+import ReactMarkdown, { type Components, type Options } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { cn } from '@/lib/utils'
 
 interface MarkdownProps {
   content: string
   className?: string
+  /**
+   * Shows every newline as a line break, for chat messages. By default a single
+   * newline is a space, as Markdown says: the lines of a document may be hard-wrapped.
+   */
+  lineBreaks?: boolean
 }
 
 /**
@@ -42,12 +47,23 @@ const components: Components = {
   ),
 }
 
+/** Puts a `<br>` at each newline of a text. Code is not a `text` node, so it stays as it is. */
+const lineBreakOptions: Options['remarkRehypeOptions'] = {
+  handlers: {
+    text: (_state, node: { value: string }) =>
+      node.value.split(/\r?\n|\r/).flatMap((line, i) => [
+        ...(i > 0 ? [{ type: 'element' as const, tagName: 'br', properties: {}, children: [] }] : []),
+        { type: 'text' as const, value: line },
+      ]),
+  },
+}
+
 /**
  * Renders Markdown (GitHub flavored: tables, task lists, strikethrough).
  * Safe for agent output: raw HTML is not rendered and react-markdown drops
  * unsafe URLs such as `javascript:` links.
  */
-export function Markdown({ content, className }: MarkdownProps) {
+export function Markdown({ content, className, lineBreaks = false }: MarkdownProps) {
   return (
     <div
       className={cn(
@@ -60,7 +76,11 @@ export function Markdown({ content, className }: MarkdownProps) {
         className
       )}
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        remarkRehypeOptions={lineBreaks ? lineBreakOptions : undefined}
+        components={components}
+      >
         {content}
       </ReactMarkdown>
     </div>

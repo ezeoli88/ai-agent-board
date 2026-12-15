@@ -312,14 +312,21 @@ async fn get_username(client: &Client) -> Result<String, AppError> {
     Ok(user.login)
 }
 
+/// The owner and repository that a GitHub `url` (HTTPS or SSH) names, without the
+/// `.git` at its end. A repository's name may have dots (`my.app`).
+pub fn parse_github_url(url: &str) -> Option<(String, String)> {
+    let re = regex_lite::Regex::new(r"github\.com[/:]([^/]+)/([^/\s]+)").unwrap();
+    let caps = re.captures(url)?;
+    let repo = caps[2].strip_suffix(".git").unwrap_or(&caps[2]);
+    Some((caps[1].to_string(), repo.to_string()))
+}
+
 /// Validates a repository URL by checking if it is accessible with the given token.
 pub async fn validate_repo_url(token: &str, url: &str) -> Result<RepoValidation, AppError> {
     info!(url, "Validating repository URL");
 
-    // Parse owner/repo from the URL
-    let re = regex_lite::Regex::new(r"github\.com[/:]([^/]+)/([^/\s.]+)").unwrap();
-    let caps = match re.captures(url) {
-        Some(c) => c,
+    let (owner, repo) = match parse_github_url(url) {
+        Some(parsed) => parsed,
         None => {
             return Ok(RepoValidation {
                 valid: false,
@@ -329,10 +336,7 @@ pub async fn validate_repo_url(token: &str, url: &str) -> Result<RepoValidation,
         }
     };
 
-    let owner = caps.get(1).unwrap().as_str();
-    let repo = caps.get(2).unwrap().as_str().trim_end_matches(".git");
-
-    match get_repo(token, owner, repo).await {
+    match get_repo(token, &owner, &repo).await {
         Ok(repo_info) => Ok(RepoValidation {
             valid: true,
             error: None,

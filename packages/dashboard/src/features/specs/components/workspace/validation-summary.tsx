@@ -10,10 +10,13 @@ import { ApiClientError } from '@/lib/api-client'
 import { useOverrideValidation, useSendToTasks, useValidateSpec } from '../../hooks/use-spec-actions'
 import { canSendToTasks, currentValidation, isOverridden } from '../../lib/stage'
 import { DirtyTreeBox } from './dirty-tree-box'
+import { UnsavedEditReason } from './unsaved-edit-reason'
 import type { Spec, ValidationGap } from '../../types'
 
 interface ValidationSummaryProps {
   spec: Spec
+  /** Blocks what would go on with the spec as it was before the user's edit. */
+  hasUnsavedEdit?: boolean
 }
 
 const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
@@ -22,7 +25,7 @@ const formatGap = (gap: ValidationGap) =>
   `${gap.id} · ${capitalize(gap.kind)} · ${capitalize(gap.artifact)} — ${gap.description}`
 
 /** Result of the coverage validation and the actions that follow from it. */
-export function ValidationSummary({ spec }: ValidationSummaryProps) {
+export function ValidationSummary({ spec, hasUnsavedEdit = false }: ValidationSummaryProps) {
   const validate = useValidateSpec()
   const override = useOverrideValidation()
   const send = useSendToTasks()
@@ -49,10 +52,19 @@ export function ValidationSummary({ spec }: ValidationSummaryProps) {
     const stale = !!spec.validation?.stale
     return (
       <div className="flex items-center justify-between gap-3 rounded-lg border p-4">
-        <p className="text-sm text-muted-foreground">
-          {stale ? 'The spec changed since the last check.' : 'Not checked for gaps yet.'}
-        </p>
-        <Button type="button" size="sm" disabled={validate.isPending} onClick={runValidate}>
+        <div className="min-w-0 space-y-1">
+          <p className="text-sm text-muted-foreground">
+            {stale ? 'The spec changed since the last check.' : 'Not checked for gaps yet.'}
+          </p>
+          {hasUnsavedEdit && <UnsavedEditReason id="check-blocked-reason" document="spec" />}
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          disabled={validate.isPending || hasUnsavedEdit}
+          aria-describedby={hasUnsavedEdit ? 'check-blocked-reason' : undefined}
+          onClick={runValidate}
+        >
           {stale ? 'Check gaps again' : 'Check gaps'}
         </Button>
       </div>
@@ -92,9 +104,18 @@ export function ValidationSummary({ spec }: ValidationSummaryProps) {
 
       {canSendToTasks(spec) && (
         <div className="space-y-3">
-          <Button type="button" size="sm" disabled={send.isPending} onClick={runSend}>
-            Start coding
-          </Button>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              type="button"
+              size="sm"
+              disabled={send.isPending || hasUnsavedEdit}
+              aria-describedby={hasUnsavedEdit ? 'start-coding-blocked-reason' : undefined}
+              onClick={runSend}
+            >
+              Start coding
+            </Button>
+            {hasUnsavedEdit && <UnsavedEditReason id="start-coding-blocked-reason" document="spec" />}
+          </div>
           {dirtyFiles && <DirtyTreeBox files={dirtyFiles} />}
         </div>
       )}

@@ -6,6 +6,8 @@ import { generateId } from '@/lib/utils'
 import { getAuthToken } from '@/lib/auth'
 import { taskKeys } from './query-keys'
 import { useTaskUIStore } from '../stores/task-ui-store'
+import { isCancelMessage } from '../utils/cancellation'
+import { isTerminalStatus } from '../types'
 import type {
   LogEntry,
   TaskStatus,
@@ -55,7 +57,6 @@ function createSSEConnectionManager() {
   let eventSource: EventSource | null = null;
   let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
   let status: ConnectionStatus = 'disconnected';
-  let receivedTerminalEvent = false;
   const listeners = new Set<() => void>();
 
   function setStatus(newStatus: ConnectionStatus) {
@@ -83,7 +84,8 @@ function createSSEConnectionManager() {
     // Close existing connection
     disconnect();
 
-    receivedTerminalEvent = false;
+    // The last one this connection reported
+    let taskStatus: TaskStatus | null = null;
     setStatus('connecting');
 
     const baseUrl = import.meta.env.VITE_API_BASE_URL || window.location.origin;
@@ -119,6 +121,7 @@ function createSSEConnectionManager() {
       es.addEventListener('status', (event) => {
         try {
           const parsed = JSON.parse(event.data) as SSEStatusEvent['data'];
+          taskStatus = parsed.status;
           onStatusChange?.(parsed.status);
           invalidateQueries();
         } catch (e) {
@@ -153,27 +156,28 @@ function createSSEConnectionManager() {
         }
       });
 
-      // Handle 'complete' event - task execution completed successfully
+      // Handle 'complete' event - task execution completed successfully. The stream goes on:
+      // a task with a PR can run again.
       es.addEventListener('complete', (event) => {
         try {
           const parsed = JSON.parse(event.data) as SSECompleteEvent['data'];
-          receivedTerminalEvent = true;
           onComplete?.(parsed.pr_url ?? '');
           invalidateQueries();
-          es.close();
-          setStatus('disconnected');
         } catch (e) {
           console.error('Failed to parse complete event:', e);
         }
       });
 
-      // Handle 'error' event - task execution failed
+      // Handle 'error' event - task execution failed, or the user canceled it
       es.addEventListener('error', (event) => {
         try {
           const parsed = JSON.parse((event as MessageEvent).data) as SSEErrorEvent['data'];
-          receivedTerminalEvent = true;
-          // Don't trigger onError for cancelled tasks - the cancel action already shows a toast
-          if (parsed.code !== 'CANCELLED') {
+          // Don't trigger onError for canceled tasks - the cancel action already shows a toast.
+          // Live, the error comes before the status, so its message tells. The history of a
+          // canceled task has the status first, and any message (why it had failed before).
+          const isCanceled =
+            parsed.code === 'CANCELLED' || taskStatus === 'canceled' || isCancelMessage(parsed.message);
+          if (!isCanceled) {
             onError?.(parsed.message);
           }
           // Invalidate queries so task.error is fetched and displayed in the UI
@@ -218,11 +222,14 @@ function createSSEConnectionManager() {
         } catch { /* ignore */ }
       });
 
-      es.onerror = () => {
+      es.onerror = (event) => {
+        // The server's own 'error' events come here too. They end a run, not the stream,
+        // which also carries the next run.
+        if (event instanceof MessageEvent) return;
         es.close();
-        // Don't reconnect if we received a terminal event (complete/error data)
-        // — the server closed the connection intentionally after sending final data
-        if (receivedTerminalEvent) {
+        // The server ends the stream of a finished task once it has replayed its history.
+        // Connecting again would only replay it again, with its toast.
+        if (taskStatus && isTerminalStatus(taskStatus)) {
           setStatus('disconnected');
           return;
         }

@@ -2,14 +2,13 @@
 
 import { useState, useCallback, useMemo } from 'react'
 import { AlertTriangle, Check, FolderSearch, GitBranch, Loader2, HardDrive, ArrowRight, Plug } from 'lucide-react'
-import { useRouter, Link } from '@tanstack/react-router'
+import { useRouter, useSearch, Link } from '@tanstack/react-router'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { useLocalRepos, useAddLocalRepo } from '@/features/repos/hooks/use-local-repos'
 import { useRepos } from '@/features/repos/hooks/use-repos'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
-import { apiClient } from '@/lib/api-client'
 import type { LocalRepository, Repository } from '@/features/repos/types'
 import { useSecretsStatus } from '@/features/setup/hooks/use-secrets-status'
 
@@ -27,8 +26,11 @@ const REPO_GRID_CLASS = 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-
 export default function ReposPage() {
   const router = useRouter()
 
+  // Set when the user was sent here from a page that needs a repo (checked by the route)
+  const { from: returnPath } = useSearch({ from: '/repos' })
+
   // Fetch already-registered repos from the API
-  const { data: registeredRepos } = useRepos()
+  const { data: registeredRepos, refetch: refetchRepos } = useRepos()
 
   // Scan local repos automatically
   const { data: localReposData, isLoading: isScanning, error: scanError } = useLocalRepos(true)
@@ -70,6 +72,12 @@ export default function ReposPage() {
     setSelectedPath((prev) => (prev === path ? null : path))
   }, [])
 
+  const openRepo = useCallback((repo: Repository) => {
+    setSelectedRepo(repo)
+    if (returnPath) router.navigate({ href: returnPath })
+    else router.navigate({ to: '/board' })
+  }, [setSelectedRepo, router, returnPath])
+
   const handleContinue = useCallback(async () => {
     const repo = allRepos.find((r) => r.path === selectedPath)
     if (!repo) return
@@ -77,8 +85,7 @@ export default function ReposPage() {
     // Si el repo ya esta registrado, seleccionarlo directamente sin POST
     const existingRepo = findRegisteredRepo(repo.path)
     if (existingRepo) {
-      setSelectedRepo(existingRepo)
-      router.navigate({ to: '/board' })
+      openRepo(existingRepo)
       return
     }
 
@@ -89,20 +96,16 @@ export default function ReposPage() {
         default_branch: repo.default_branch ?? repo.current_branch,
         remote_url: repo.remote_url,
       })
-      setSelectedRepo(created)
-      router.navigate({ to: '/board' })
+      openRepo(created)
     } catch {
-      // Repo might already exist (409) -- fetch existing and navigate
-      const repos = await apiClient.get<Repository[]>('/repos')
-      const existing = repos.find(
+      // Repo might already exist (409): the list here is out of date, so load it again
+      const { data: repos } = await refetchRepos()
+      const existing = repos?.find(
         (r) => normalizePath(r.url) === normalizePath(`file://${repo.path}`)
       )
-      if (existing) {
-        setSelectedRepo(existing)
-        router.navigate({ to: '/board' })
-      }
+      if (existing) openRepo(existing)
     }
-  }, [allRepos, selectedPath, findRegisteredRepo, addLocalRepo, setSelectedRepo, router])
+  }, [allRepos, selectedPath, findRegisteredRepo, addLocalRepo, openRepo, refetchRepos])
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-gradient-to-b from-background to-muted/20 p-4">
@@ -157,10 +160,7 @@ export default function ReposPage() {
                 <button
                   key={repo.id}
                   type="button"
-                  onClick={() => {
-                    setSelectedRepo(repo)
-                    router.navigate({ to: '/board' })
-                  }}
+                  onClick={() => openRepo(repo)}
                   className="relative rounded-lg border-2 border-primary/30 bg-primary/5 p-4 text-left transition-all hover:border-primary hover:bg-primary/10"
                 >
                   <FolderSearch className="size-5 text-primary mb-2" />

@@ -34,6 +34,7 @@ use crate::error::AppError;
 use crate::models::repository::{
     CreateRepositoryInput, LearnedPattern, Repository, UpdateRepositoryInput,
 };
+use crate::routes::spec_runs;
 use crate::services::{spec_attachment_service, spec_service};
 use crate::AppState;
 
@@ -406,8 +407,9 @@ async fn update_repo(
 ///
 /// Its specs go with it, with their chain tasks and PR cards, as a spec delete
 /// removes them; refused (409), changing nothing, while one of its chains
-/// holds the checkout (see `spec_service::delete_specs_for_repository`). Only
-/// database rows change: no git command runs.
+/// holds the checkout (see `spec_service::delete_specs_for_repository`). The
+/// checkout is not touched: git runs only to remove the directories the specs
+/// were planned in (see `spec_runs::discard_plan_dir`).
 async fn delete_repo(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -445,6 +447,9 @@ async fn delete_repo(
     // The transaction committed: the attachment rows went with their specs
     // (ON DELETE CASCADE), now remove their files.
     spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted.spec_ids);
+    for spec_id in &deleted.spec_ids {
+        spec_runs::discard_plan_dir(&state, spec_id);
+    }
 
     for task_id in &deleted.deleted_tasks {
         state.data_emitter.emit_change("task", "deleted", Some(task_id));

@@ -21,7 +21,7 @@ use crate::agent::tools;
 use crate::agent::types::{APIRunnerOptions, AgentRunResult};
 use crate::agent::xml_parser;
 use crate::error::AppError;
-use crate::utils::SSEEmitter;
+use crate::utils::{truncate, SSEEmitter};
 
 /// Maximum agentic loop turns before stopping.
 const MAX_TURNS: usize = 50;
@@ -516,7 +516,7 @@ impl APIAgentRunner {
         sse.emit_log(
             task_id,
             "info",
-            &format!("Spawning sub-agent (max_turns: {max_turns}): {}", &task[..task.len().min(100)]),
+            &format!("Spawning sub-agent (max_turns: {max_turns}): {}", truncate(task, 100)),
             None,
         )
         .await;
@@ -570,14 +570,9 @@ impl APIAgentRunner {
                     if msg.get("role").and_then(|r| r.as_str()) == Some("tool") {
                         if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
                             if content.len() > 4000 {
-                                let end = content
-                                    .char_indices()
-                                    .nth(1500)
-                                    .map(|(idx, _)| idx)
-                                    .unwrap_or(content.len().min(1500));
                                 msg["content"] = serde_json::json!(format!(
                                     "{}...\n[truncated, originally {} chars]",
-                                    &content[..end],
+                                    truncate(content, 1500),
                                     content.len()
                                 ));
                             }
@@ -633,14 +628,9 @@ impl APIAgentRunner {
                     }
                     if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
                         if content.len() > 500 {
-                            let end = content
-                                .char_indices()
-                                .nth(200)
-                                .map(|(idx, _)| idx)
-                                .unwrap_or(200);
                             msg["content"] = serde_json::json!(format!(
                                 "{}...[compressed]",
-                                &content[..end]
+                                truncate(content, 200)
                             ));
                         }
                     }
@@ -689,7 +679,7 @@ fn format_tool_summary(name: &str, args: &Value) -> String {
         "bash" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("...");
             let cmd_short = if cmd.len() > 60 {
-                format!("{}...", &cmd[..60])
+                format!("{}...", truncate(cmd, 60))
             } else {
                 cmd.to_string()
             };
@@ -714,7 +704,7 @@ fn format_tool_summary(name: &str, args: &Value) -> String {
         "sub_agent" => {
             let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("...");
             let short = if task.len() > 60 {
-                format!("{}...", &task[..60])
+                format!("{}...", truncate(task, 60))
             } else {
                 task.to_string()
             };
@@ -729,4 +719,50 @@ fn timestamp_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Byte 60 is inside a `ñ`.
+    #[test]
+    fn a_tool_summary_is_cut_between_letters() {
+        for (tool, arg, prefix) in [("bash", "command", "$ "), ("sub_agent", "task", "sub_agent: ")] {
+            let summary = |text: String| format_tool_summary(tool, &serde_json::json!({ arg: text }));
+            assert_eq!(summary(format!("a{}", "ñ".repeat(40))), format!("{prefix}a{}...", "ñ".repeat(29)));
+            assert_eq!(summary("a".repeat(70)), format!("{prefix}{}...", "a".repeat(60)));
+        }
+    }
+
+    /// Few characters of many bytes each, so that the cut is at a byte: 1500 and
+    /// 200 are inside a `—` here.
+    #[tokio::test]
+    async fn old_messages_are_cut_between_letters() {
+        let mut runner = APIAgentRunner::new(APIRunnerOptions {
+            entity_id: "task-1".into(),
+            agent_type: crate::agent::types::AgentType::MiniMax,
+            prompt: String::new(),
+            model: None,
+            effort: None,
+            cwd: std::env::temp_dir(),
+            api_key: String::new(),
+        });
+        let message = |role: &str, content: String| serde_json::json!({ "role": role, "content": content });
+        runner.history = vec![
+            message("system", String::new()),
+            message("tool", format!("a{}", "—".repeat(1400))),
+            message("assistant", format!("a{}", "—".repeat(190))),
+        ];
+        // The messages that are kept whole, long enough for the others to be compressed.
+        let recent = "a".repeat(COMPRESSION_THRESHOLD * 4 / MESSAGES_TO_KEEP);
+        runner.history.extend((0..MESSAGES_TO_KEEP).map(|_| message("user", recent.clone())));
+
+        let sent = runner.build_messages_for_api();
+        let tool = sent[1]["content"].as_str().unwrap();
+        assert!(tool.starts_with(&format!("a{}...", "—".repeat(499))), "{tool}");
+
+        runner.compress_history_if_needed().await;
+        assert_eq!(runner.history[2]["content"], format!("a{}...[compressed]", "—".repeat(66)));
+    }
 }

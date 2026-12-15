@@ -73,6 +73,8 @@ export interface ActionResponse {
   message?: string;
   pr_url?: string;
   new_timeout?: string;
+  /** What went differently in an action that worked, as sentences to show. */
+  warnings?: string[];
 }
 
 // Cleanup worktree response

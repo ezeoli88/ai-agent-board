@@ -6,6 +6,7 @@ pub mod mcp;
 pub mod models;
 pub mod routes;
 pub mod services;
+mod serving;
 pub mod utils;
 
 use std::net::SocketAddr;
@@ -20,7 +21,6 @@ use axum::{
     Router,
 };
 use serde_json::json;
-use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -301,31 +301,14 @@ fn find_public_dir(is_binary_mode: bool) -> Option<std::path::PathBuf> {
     }
 }
 
-/// Tries to find an available port starting from the given port.
-async fn find_available_port(start: u16, max_attempts: u16) -> anyhow::Result<u16> {
-    for i in 0..max_attempts {
-        let port = start + i;
-        let addr: SocketAddr = ([0, 0, 0, 0], port).into();
-        match TcpListener::bind(addr).await {
-            Ok(_) => return Ok(port),
-            Err(_) => {
-                info!("Port {port} is in use, trying next...");
-            }
-        }
-    }
-    anyhow::bail!(
-        "No available port found in range {start}-{}",
-        start + max_attempts - 1
-    );
-}
-
 /// No agent survives a restart: rows a crashed or killed server left
-/// `coding` or `generating` would show as running forever. Put them back to a
-/// status they can be retried from. Spec chains go first: their tasks and PR
-/// cards are settled (a PR card cut while creating its PR returns to review)
+/// `planning`, `coding` or `generating` would show as running forever. Put them
+/// back to a status they can be retried from. Spec chains go first: their tasks
+/// and PR cards are settled (a PR card cut while creating its PR returns to review)
 /// and their specs released (`failed`, or `ready` with a PR card). Then every
 /// other spec run is reset; that reset leaves sent specs
-/// alone, so a chain is never processed twice. Neither step is fatal.
+/// alone, so a chain is never processed twice. Last, the standard tasks whose
+/// agent worked become `failed`. No step is fatal.
 async fn reset_interrupted_runs(db: &Database) {
     match db.call(services::spec_chain_service::reset_interrupted_chains).await {
         Ok(changed) if changed.is_empty() => {}
@@ -336,6 +319,11 @@ async fn reset_interrupted_runs(db: &Database) {
         Ok(0) => {}
         Ok(count) => warn!(count, "Reset specs interrupted by a server restart to draft/ready"),
         Err(e) => error!(error = %e, "Failed to reset specs interrupted by a server restart"),
+    }
+    match db.call(services::task_service::reset_interrupted_tasks).await {
+        Ok(reset) if reset.is_empty() => {}
+        Ok(reset) => warn!(count = reset.len(), "Reset tasks interrupted by a server restart to failed"),
+        Err(e) => error!(error = %e, "Failed to reset tasks interrupted by a server restart"),
     }
 }
 
@@ -417,21 +405,20 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
         state.clone(),
         run_finished_rx,
     ));
+    tokio::spawn(routes::spec_runs::sweep_plan_dirs(state.clone()));
 
     let public_dir = find_public_dir(config.is_binary_mode);
     let app = build_router(state, public_dir.as_deref());
 
-    // Find available port
-    let port = find_available_port(config.port, 10).await?;
+    let listener = serving::listen_from(config.port, 10)?;
+    let addr = listener.local_addr()?;
+    let port = addr.port();
     if port != config.port {
         info!(
             "Default port {} was in use, using port {} instead",
             config.port, port
         );
     }
-
-    let addr: SocketAddr = ([0, 0, 0, 0], port).into();
-    let listener = TcpListener::bind(addr).await?;
 
     let lan_ip = get_lan_ip();
     let token_param = auth_token
@@ -463,11 +450,7 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
         open_browser(&lan_url);
     }
 
-    let serve_result = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
+    let serve_result = serving::serve(listener, app, async {
         let _ = tokio::signal::ctrl_c().await;
         info!("Received shutdown signal, shutting down gracefully");
     })
@@ -486,11 +469,11 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
     run_listener.abort();
     let _ = run_listener.await;
 
-    // After serve completes, all AppState clones (including SSEEmitter Arcs) are dropped.
-    // The persist_tx channel closes, causing the background loop to flush and exit.
+    // After serve completes, all AppState clones (including SSEEmitter Arcs) are dropped,
+    // except those of the runs still in progress. The persist_tx channel closes, causing
+    // the background loop to flush and exit.
     info!("Waiting for SSE event persistence to flush...");
-    let _ = persist_handle.await;
-    info!("SSE event persistence flushed");
+    serving::flush_events(persist_handle).await;
 
     Ok(())
 }
@@ -499,8 +482,8 @@ pub async fn run(args: impl Into<RunArgs>) -> anyhow::Result<()> {
 mod router_tests {
     //! Router-level checks: the SPA fallback, the API 404, attachment uploads,
     //! the spec generate/validate routes, the run-finished listener, and Send
-    //! to Tasks with its chain driver, retry, cancel and the guards on sent
-    //! specs. Outside `chain`, every request is
+    //! to Tasks with its chain driver, retry, cancel, the guards on sent specs
+    //! and the conflicts of a spec's PR. Outside `chain`, every request is
     //! refused or answered before a handler reaches a repository, git or an
     //! agent; the `chain` tests run git only in throwaway repos under the OS
     //! temp dir and capture agent starts instead of running agents.
@@ -520,6 +503,7 @@ mod router_tests {
             repos_base_dir: data_dir.join("repos"),
             worktrees_dir: data_dir.join("worktrees"),
             spec_attachments_dir: data_dir.join("spec-attachments"),
+            spec_worktrees_dir: data_dir.join("spec-worktrees"),
             log_level: "error".to_string(),
             auth_enabled: false,
             is_binary_mode: false,
@@ -1293,7 +1277,7 @@ mod router_tests {
 
     /// A run that never starts (see [`unused_runner_options`]) carrying `warnings`.
     fn unused_run(id: &str, warnings: Vec<String>) -> routes::specs::SpecRun {
-        routes::specs::SpecRun { runner_options: unused_runner_options(id), warnings }
+        routes::specs::SpecRun { runner_options: unused_runner_options(id), reading: None, warnings, plan_dir: None }
     }
 
     #[tokio::test]
@@ -1401,9 +1385,16 @@ mod router_tests {
     /// `repo-1`'s local path. The agent service captures every start instead
     /// of running an agent, so no test here spawns one.
     mod chain {
+        mod cancel;
+        mod checks;
+        mod conflicts;
+        mod planning;
+        mod stop;
+        mod user_commits;
+
         use super::*;
         use crate::models::task::{Task, TaskKind, TaskStatus};
-        use crate::routes::tasks::create_claimed_pr;
+        use crate::routes::tasks::{create_claimed_pr, SpecPr};
         use crate::services::agent_service::CapturedStart;
         use crate::services::checkout_git::{self, test_support::TestRepo};
         use crate::services::spec_chain_service::{self, SendPlan};
@@ -1960,7 +1951,9 @@ mod router_tests {
             assert!(card.changes_data.as_deref().unwrap_or_default().contains("src/t1.rs"));
             assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Ready);
             assert_eq!(captured(&state).len(), 1);
-            assert_eq!(errors(&state, &card.id).await, vec![checks.notes.clone()]);
+            // The card goes on: only a warning on its log.
+            assert_eq!(errors(&state, &card.id).await, Vec::<String>::new());
+            assert!(logs(&state.sse_emitter.get_history(&card.id).await).contains(&checks.notes));
             assert_eq!(
                 statuses(&state, &card.id).await.last().map(String::as_str),
                 Some("awaiting_review")
@@ -1992,7 +1985,7 @@ mod router_tests {
             // No verification run started, and the hand commit stays.
             assert_eq!(captured(&state).len(), 1);
             assert_eq!(head(&repo), by_hand);
-            assert_eq!(errors(&state, &card.id).await, vec![checks.notes.clone()]);
+            assert!(logs(&state.sse_emitter.get_history(&card.id).await).contains(&checks.notes));
         }
 
         #[tokio::test]
@@ -2073,7 +2066,7 @@ mod router_tests {
             let chain = routes::spec_chain::load_chain(&state, &id).await.unwrap();
 
             // A late second step finds the PR card made.
-            routes::spec_chain::start_verification(&state, &chain).await;
+            routes::spec_chain::start_verification(&state, &chain, None).await;
 
             // The first verification still runs and owns the chain.
             assert_eq!(snapshot(&state, &repo, &id).await, before);
@@ -2536,15 +2529,14 @@ mod router_tests {
                         server_commit(&repo, &first, "T002 · Task 2").await;
                     }
                 }
-                let before = snapshot(&state, &repo, &id).await;
 
                 let (status, body) = post_resume(&state, &id, json!({})).await;
 
-                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
-                assert_eq!(body["code"], "HEAD_MOVED", "{case}");
-                assert_eq!(snapshot(&state, &repo, &id).await, before, "{case}");
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                // The commit is taken in as the user's: T002 runs again after it.
                 let t2 = load_task(&state, &tasks[1].id).await;
-                assert_eq!((t2.status, t2.commit_sha), (TaskStatus::Failed, None), "{case}");
+                assert_eq!((t2.status, t2.commit_sha), (TaskStatus::Coding, None), "{case}");
+                assert_eq!(t2.base_commit, Some(head(&repo)), "{case}");
             }
         }
 
@@ -2565,15 +2557,14 @@ mod router_tests {
                     server_commit(&repo, &sha1, "T002 · Task 2").await;
                     repo.git(&["commit", "-q", "--amend", "--no-edit"]);
                 }
-                let before = snapshot(&state, &repo, &id).await;
 
                 let (status, body) = post_resume(&state, &id, json!({})).await;
 
-                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
-                assert_eq!(body["code"], "HEAD_MOVED", "{case}");
-                assert_eq!(snapshot(&state, &repo, &id).await, before, "{case}");
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                // The commit is taken in as the user's: T002 runs again after it.
                 let t2 = load_task(&state, &tasks[1].id).await;
-                assert_eq!((t2.status, t2.commit_sha), (TaskStatus::Failed, None), "{case}");
+                assert_eq!((t2.status, t2.commit_sha), (TaskStatus::Coding, None), "{case}");
+                assert_eq!(t2.base_commit, Some(head(&repo)), "{case}");
             }
         }
 
@@ -2584,11 +2575,6 @@ mod router_tests {
             let (id, tasks, sha2) = stopped_after_t002s_commit(&state, &repo, 3).await;
             repo.write("mine.txt", "the user's work\n");
             repo.commit("Mine");
-
-            let (status, body) = post_resume(&state, &id, json!({})).await;
-            assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(body["code"], "HEAD_MOVED");
-            assert_eq!(load_task(&state, &tasks[1].id).await.status, TaskStatus::Failed);
 
             // The user moves the commit to a branch of their own.
             repo.git(&["branch", "mine"]);
@@ -2628,15 +2614,15 @@ mod router_tests {
             let state = chain_state(&repo).await;
             let (id, tasks, sha1) = stopped_at_t002(&state, &repo, 3, TaskStatus::Canceled).await;
             repo.write("src/t2.rs", "done\n");
-            server_commit(&repo, &sha1, "T002 · Task 2").await;
-            let before = snapshot(&state, &repo, &id).await;
+            let sha = server_commit(&repo, &sha1, "T002 · Task 2").await;
 
             let (status, body) = post_resume(&state, &id, json!({})).await;
 
-            assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(body["code"], "HEAD_MOVED");
-            assert_eq!(snapshot(&state, &repo, &id).await, before);
-            assert_eq!(load_task(&state, &tasks[1].id).await.commit_sha, None);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            // It runs again, after that commit.
+            let t2 = load_task(&state, &tasks[1].id).await;
+            assert_eq!((t2.status, t2.commit_sha), (TaskStatus::Coding, None));
+            assert_eq!(t2.base_commit, Some(sha));
         }
 
         #[tokio::test]
@@ -2721,7 +2707,7 @@ mod router_tests {
                         "UPDATE tasks SET status = 'done', commit_sha = 'abc1234' WHERE spec_id = ?1",
                         [&spec_id],
                     )?;
-                    spec_chain_service::create_pr_task(conn, &spec_id)?;
+                    spec_chain_service::create_pr_task(conn, &spec_id, None, None)?;
                     spec_chain_service::stop_chain(conn, &spec_id, SpecStatus::Failed)
                 })
                 .await
@@ -2793,7 +2779,7 @@ mod router_tests {
                         base_commit: "base000".into(),
                     };
                     let tasks = spec_chain_service::begin_send(conn, &spec_id, &plan("spec/a"))?;
-                    let card = spec_chain_service::create_pr_task(conn, &spec_id)?;
+                    let card = spec_chain_service::create_pr_task(conn, &spec_id, None, None)?;
                     spec_chain_service::stop_chain(conn, &spec_id, SpecStatus::Failed)?;
                     spec_chain_service::begin_send(conn, &other_id, &plan("spec/b"))?;
                     conn.execute(
@@ -2823,11 +2809,16 @@ mod router_tests {
         // ------------------------------------------------------- spec guards
 
         #[tokio::test]
-        async fn cancel_of_a_sent_or_closed_spec_is_refused() {
+        async fn cancel_of_a_sent_or_closed_spec_that_does_not_run_is_refused() {
             let state = migrated_test_state(&unique_data_dir()).await;
-            for (stage, status) in [
-                (SpecStage::Sent, SpecStatus::Generating),
-                (SpecStage::Closed, SpecStatus::Cancelled),
+            let nothing_runs = "No agent is running for this spec.";
+            let closed = "The spec is closed: no agent runs for it.";
+            for (stage, status, message) in [
+                (SpecStage::Sent, SpecStatus::Ready, nothing_runs),
+                (SpecStage::Sent, SpecStatus::Failed, nothing_runs),
+                (SpecStage::Sent, SpecStatus::Cancelled, nothing_runs),
+                (SpecStage::Closed, SpecStatus::Ready, closed),
+                (SpecStage::Closed, SpecStatus::Cancelled, closed),
             ] {
                 let id = seed_spec(
                     &state,
@@ -2837,8 +2828,8 @@ mod router_tests {
 
                 let (code, body) = call(&state, Method::POST, &format!("/api/specs/{id}/cancel"), None).await;
 
-                assert_eq!(code, StatusCode::CONFLICT, "{stage}: {body}");
-                assert_eq!(body["message"], "Stop the running task from its card.");
+                assert_eq!(code, StatusCode::CONFLICT, "{stage} {status}: {body}");
+                assert_eq!(body["message"], message, "{stage} {status}");
                 let spec = load_spec(&state, &id).await;
                 assert_eq!((spec.stage, spec.status), (stage, status));
             }
@@ -3015,7 +3006,7 @@ mod router_tests {
             let card_id = card.id.clone();
             state
                 .db
-                .call(move |conn| spec_chain_service::begin_pr_creation(conn, &card_id))
+                .call(move |conn| spec_chain_service::begin_pr_creation(conn, &card_id, None))
                 .await
                 .unwrap();
             let before = snapshot(&state, &repo, &id).await;
@@ -3091,7 +3082,7 @@ mod router_tests {
             let card = chain_tasks(state, &id).await.pop().unwrap();
             assert_eq!((card.kind, card.status.clone()), (TaskKind::SpecPr, TaskStatus::Coding));
             // The verification run ends as its completion handler records it.
-            let card_id = card.id.clone();
+            let (card_id, checked) = (card.id.clone(), tip.clone());
             state
                 .db
                 .call(move |conn| {
@@ -3100,6 +3091,7 @@ mod router_tests {
                         tests: "pass".into(),
                         notes: "All checks pass.".into(),
                         dirty_files: vec![],
+                        commit_sha: Some(checked),
                     };
                     spec_chain_service::record_verification(conn, &card_id, &checks, CARD_CHANGES)
                 })
@@ -3139,8 +3131,6 @@ mod router_tests {
                     (Method::POST, path("/start"), None, CHAIN_OWNED),
                     (Method::POST, path("/approve-plan"), None, CHAIN_OWNED),
                     (Method::POST, path("/extend"), None, CHAIN_OWNED),
-                    (Method::POST, path("/resolve-conflicts"), None, CHAIN_OWNED),
-                    (Method::POST, path("/open-editor"), None, CHAIN_OWNED),
                     (Method::DELETE, path(""), None, "Spec tasks are removed with their spec."),
                 ];
                 for (method, path, body, message) in refused {
@@ -3158,6 +3148,7 @@ mod router_tests {
                 (&t1, "approve", CHAIN_OWNED),
                 (&t1, "pr-merged", CHAIN_OWNED),
                 (&t1, "pr-closed", CHAIN_OWNED),
+                (&t1, "mark-done", CHAIN_OWNED),
             ] {
                 let (status, body) = post_task(&state, &task.id, action, feedback.clone()).await;
                 assert_eq!(status, StatusCode::CONFLICT, "{action}: {body}");
@@ -3329,8 +3320,8 @@ mod router_tests {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::Coding);
 
-            // That run ends without a commit; then a commit by hand moves the
-            // branch past the card's commit: refused.
+            // That run ends without a commit; then the user commits on top of
+            // the card's commit: the next one goes on from there.
             let card_id = card.id.clone();
             state
                 .db
@@ -3343,11 +3334,39 @@ mod router_tests {
 
             let (status, body) = post_task(&state, &card.id, "feedback", Some(json!({ "message": "Third" }))).await;
 
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let running = load_task(&state, &card.id).await;
+            assert_eq!((running.status, running.error), (TaskStatus::Coding, None));
+            assert_eq!(running.commit_sha.as_deref(), Some(by_hand.as_str()));
+            assert!(running.changes_data.unwrap().contains("hand.txt"));
+            let recorded = format!("Recorded your commits up to {}.", &by_hand[..7]);
+            assert!(logs(&state.sse_emitter.get_history(&card.id).await).contains(&recorded));
+
+            // A branch without the card's commit is refused: there is nothing to
+            // go on from.
+            let card_id = card.id.clone();
+            state
+                .db
+                .call(move |conn| spec_chain_service::record_pr_changes(conn, &card_id, Err("Stopped.".into())))
+                .await
+                .unwrap();
+            state.agent_service.untrack_for_test(&card.id).await;
+            let branch = current_branch(&repo);
+            repo.git(&["switch", "-q", "main"]);
+            repo.git(&["update-ref", &format!("refs/heads/{branch}"), &first]);
+            repo.git(&["switch", "-q", &branch]);
+
+            let (status, body) = post_task(&state, &card.id, "feedback", Some(json!({ "message": "Fourth" }))).await;
+
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(body["code"], "HEAD_MOVED");
-            let message = body["message"].as_str().unwrap();
-            assert!(message.contains(&first[..7]) && message.contains(&by_hand[..7]), "{message}");
-            assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::AwaitingReview);
+            let message = format!(
+                "The spec branch no longer has the card's last commit ({0}). Put the branch back at {0}, then try again.",
+                &by_hand[..7]
+            );
+            assert_eq!(body["message"], message);
+            let after = load_task(&state, &card.id).await;
+            assert_eq!((after.status, after.commit_sha), (TaskStatus::AwaitingReview, Some(by_hand)));
         }
 
         /// A reviewing card whose change request `request` was committed just
@@ -3370,7 +3389,7 @@ mod router_tests {
             reset_interrupted_runs(&state.db).await;
             let card = load_task(state, &card.id).await;
             assert_eq!(card.status, TaskStatus::AwaitingReview);
-            assert_eq!(card.error.as_deref(), Some(spec_chain_service::RESTART_NOTE));
+            assert_eq!(card.error.as_deref(), Some(spec_chain_service::CHANGES_RESTART_NOTE));
             assert_eq!(card.commit_sha, None);
             (id, card, sha)
         }
@@ -3425,7 +3444,7 @@ mod router_tests {
             assert_eq!(snapshot(&state, &repo, &id).await, before);
             let after = load_task(&state, &card.id).await;
             assert_eq!(after.commit_sha, None, "nothing is recorded");
-            assert_eq!(after.error.as_deref(), Some(spec_chain_service::RESTART_NOTE));
+            assert_eq!(after.error.as_deref(), Some(spec_chain_service::CHANGES_RESTART_NOTE));
             assert!(!logs(&state.sse_emitter.get_history(&card.id).await).contains(&recovered(&sha)));
 
             // So Create PR still stops to have it reviewed.
@@ -3468,7 +3487,7 @@ mod router_tests {
             // origin then has no provider to create the PR on.
             std::fs::remove_file(repo.path().join("mine.txt")).unwrap();
             let (status, body) = post_task(&state, &card.id, "approve", None).await;
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
             let error = load_task(&state, &card.id).await.error.unwrap_or_default();
             assert!(error.contains("Cannot parse GitHub owner/repo from URL"), "{error}");
             assert!(statuses(&state, &card.id).await.contains(&"approved".to_string()));
@@ -3511,13 +3530,21 @@ mod router_tests {
             // No origin at all.
             let (status, body) = post_task(&state, &card.id, "approve", None).await;
 
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            // The page shows the message of a 409 as it is: only the reason.
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            let error = "Failed to create PR: The checkout has no origin remote to push the spec branch to.";
+            assert_eq!(body, json!({ "error": "Conflict", "message": error }));
             let after = load_task(&state, &card.id).await;
-            assert_eq!(after.status, TaskStatus::AwaitingReview);
-            let error = after.error.clone().unwrap_or_default();
-            assert!(error.starts_with("Failed to create PR: ") && error.contains("origin"), "{error}");
-            assert_eq!(errors(&state, &card.id).await.last(), Some(&error));
+            assert_eq!((after.status, after.error.as_deref()), (TaskStatus::AwaitingReview, Some(error)));
+            // The card goes on: only a warning on its log.
+            assert_eq!(errors(&state, &card.id).await, Vec::<String>::new());
+            assert!(logs(&state.sse_emitter.get_history(&card.id).await).contains(&error.to_string()));
             assert_eq!(statuses(&state, &card.id).await.last().map(String::as_str), Some("awaiting_review"));
+
+            let args = json!({ "task_id": card.id });
+            let result = crate::mcp::tools::call_tool(&state, "approve_changes", args).await;
+            assert_eq!(result["isError"], true, "{result}");
+            assert_eq!(result["content"][0]["text"], format!("approve_changes: Conflict: {error}"));
 
             // An origin that is neither GitHub nor GitLab: a bare repo by path.
             let origin = TestRepo::new_bare();
@@ -3525,11 +3552,11 @@ mod router_tests {
 
             let (status, body) = post_task(&state, &card.id, "approve", None).await;
 
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
             let after = load_task(&state, &card.id).await;
             assert_eq!(after.status, TaskStatus::AwaitingReview);
             let error = after.error.unwrap_or_default();
-            assert!(error.contains("Cannot parse GitHub owner/repo from URL"), "{error}");
+            assert!(error.starts_with("Failed to create PR: Cannot parse GitHub owner/repo from URL: "), "{error}");
             assert_eq!(repo.git(&["ls-remote", "origin"]), "", "nothing was pushed");
             assert_eq!(after.pr_url, None);
             let spec = load_spec(&state, &id).await;
@@ -3582,11 +3609,11 @@ mod router_tests {
             let (path, branch) = (repo.path().to_path_buf(), current_branch(&repo));
             let opening = async move {
                 checkout_git::push_branch(&path, &branch).await?;
-                Ok(("https://example.invalid/pr/7".to_string(), 7))
+                Ok(SpecPr::Opened { url: "https://example.invalid/pr/7".to_string(), number: 7, warnings: vec![] })
             };
 
             tokio::select! {
-                _ = create_claimed_pr(&state, &card.id, &id, opening) => panic!("the push was not held"),
+                _ = create_claimed_pr(&state, &card.id, &id, None, opening) => panic!("the push was not held"),
                 _ = wait_until("the push to start", || async { repo.path().join(".git/held").exists() }) => {}
             }
             assert_eq!(load_task(&state, &card.id).await.status, TaskStatus::Approved);
@@ -3611,16 +3638,16 @@ mod router_tests {
             let state = chain_state(&repo).await;
             let (id, _, card, _) = reviewing_card(&state, &repo).await;
 
-            let created = create_claimed_pr(&state, &card.id, &id, async { panic!("on purpose") }).await;
+            let created = create_claimed_pr(&state, &card.id, &id, None, async { panic!("on purpose") }).await;
 
             let after = load_task(&state, &card.id).await;
             assert_eq!(after.status, TaskStatus::AwaitingReview);
             let error = after.error.unwrap_or_default();
             assert_eq!(
                 error,
-                "Failed to create PR: Internal error: It stopped unexpectedly. Check whether the PR was created before trying again."
+                "Failed to create PR: It stopped unexpectedly. Check whether the PR was created before trying again."
             );
-            assert_eq!(created.unwrap_err().to_string(), format!("Internal error: {error}"));
+            assert!(matches!(created, Err(crate::error::AppError::Conflict(message)) if message == error));
             assert_eq!(statuses(&state, &card.id).await.last().map(String::as_str), Some("awaiting_review"));
         }
 
@@ -3676,6 +3703,70 @@ mod router_tests {
         }
 
         #[tokio::test]
+        async fn marking_the_spec_pr_done_closes_the_spec_and_leaves_the_checkout_alone() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, _) = reviewing_card(&state, &repo).await;
+            repo.write("mine.txt", "the user's work\n");
+            let before = snapshot(&state, &repo, &id).await;
+            let mut changes = state.data_emitter.subscribe();
+
+            let (status, body) = post_task(&state, &card.id, "mark-done", None).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, json!({ "status": "done", "message": "Marked as done." }));
+            let done = load_task(&state, &card.id).await;
+            assert_eq!((done.status, done.error, done.pr_url), (TaskStatus::Done, None, None));
+            let after = snapshot(&state, &repo, &id).await;
+            assert_eq!((after.stage, after.status), (SpecStage::Closed, SpecStatus::Ready));
+            assert_eq!(
+                (after.branch, after.head, after.changes, after.starts),
+                (before.branch, before.head, before.changes, before.starts)
+            );
+            let expected: Vec<(String, String, String)> = vec![
+                ("task".into(), "updated".into(), card.id.clone()),
+                ("spec".into(), "updated".into(), id.clone()),
+            ];
+            assert_eq!(drain(&mut changes), expected);
+        }
+
+        #[tokio::test]
+        async fn mark_done_is_refused_while_a_run_has_the_card_and_for_a_standard_task() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, _, card, _) = reviewing_card(&state, &repo).await;
+            let card_id = card.id.clone();
+            state
+                .db
+                .call(move |conn| {
+                    spec_chain_service::begin_pr_changes(conn, &card_id, "Rename it", None)?;
+                    conn.execute(
+                        "INSERT INTO tasks (id, title, description, repo_url, repository_id, status) \
+                         VALUES ('standard-1', 't', 'd', 'u', 'repo-1', 'awaiting_review')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let before = snapshot(&state, &repo, &id).await;
+            let mut changes = state.data_emitter.subscribe();
+
+            let (status, body) = post_task(&state, &card.id, "mark-done", None).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["message"], "The PR card can't be marked as done now (status: coding).");
+            assert_eq!(snapshot(&state, &repo, &id).await, before);
+
+            let (status, body) = post_task(&state, "standard-1", "mark-done", None).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["message"], "Task standard-1 is not a spec_pr task.");
+            assert_eq!(load_task(&state, "standard-1").await.status, TaskStatus::AwaitingReview);
+            assert!(drain(&mut changes).is_empty());
+        }
+
+        #[tokio::test]
         async fn cancel_of_a_running_spec_task_only_stops_its_agent() {
             let repo = TestRepo::new();
             let state = chain_state(&repo).await;
@@ -3687,12 +3778,50 @@ mod router_tests {
             let (status, body) = post_task(&state, &t1, "cancel", None).await;
 
             assert_eq!(status, StatusCode::OK, "{body}");
-            assert!(state.agent_service.cancel_requested_for_test(&t1).await);
+            assert!(state.agent_service.cancel_requested(&t1).await);
             // The run's completion records the outcome, not the route.
             let task = load_task(&state, &t1).await;
             assert_eq!((task.status, task.error), (TaskStatus::Coding, None));
             assert!(!statuses(&state, &t1).await.contains(&"canceled".to_string()));
             assert_eq!(load_spec(&state, &id).await.status, SpecStatus::Generating);
+            // Until its run is over, a message starts nothing.
+            let (status, body) = post_task(&state, &t1, "feedback", Some(json!({ "message": "Go on" }))).await;
+            assert_eq!((status, body["message"].as_str()), (StatusCode::CONFLICT, Some(TASK_TAKES_NO_MESSAGE)), "{body}");
+        }
+
+        /// What a message to a running spec task gets: canceling the task would not
+        /// let the user send it.
+        const TASK_TAKES_NO_MESSAGE: &str = "The agent can't take messages while it works. Once the spec's tasks are done, ask for changes on its PR card.";
+
+        #[tokio::test]
+        async fn a_message_to_a_running_card_says_when_it_can_be_sent() {
+            let repo = TestRepo::new();
+            let state = chain_state(&repo).await;
+            let (id, tasks, _) = sent_chain(&state, &repo, 1).await;
+            let refuses = |card: String, expected: &'static str| {
+                let state = state.clone();
+                async move {
+                    let (status, body) = post_task(&state, &card, "feedback", Some(json!({ "message": "Go on" }))).await;
+                    assert_eq!((status, body["message"].as_str()), (StatusCode::CONFLICT, Some(expected)), "{body}");
+                    let args = json!({ "task_id": card, "message": "Go on" });
+                    let result = crate::mcp::tools::call_tool(&state, "send_feedback", args).await;
+                    assert_eq!(result["isError"], true, "{result}");
+                    let text = result["content"][0]["text"].as_str().unwrap();
+                    assert_eq!(text, format!("send_feedback: Conflict: {expected}"));
+                    assert!(chat_messages(&state.sse_emitter.get_history(&card).await).is_empty());
+                    assert_eq!(load_task(&state, &card).await.status, TaskStatus::Coding);
+                }
+            };
+
+            routes::spec_chain::advance_chain(&state, &id).await;
+            refuses(tasks[0].id.clone(), TASK_TAKES_NO_MESSAGE).await;
+
+            // The checks of its PR card, which goes back to review when they end or are canceled.
+            commit_task(&state, &repo, &tasks[0]).await;
+            run_finished(&state, &tasks[0].id).await;
+            let card = chain_tasks(&state, &id).await.pop().unwrap();
+            assert_eq!(card.kind, TaskKind::SpecPr);
+            refuses(card.id, "The agent can't take messages while it works. Wait for it to finish, or cancel it and then send your message.").await;
         }
 
         #[tokio::test]

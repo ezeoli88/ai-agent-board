@@ -1,6 +1,13 @@
+import { taskResultsToNotes } from '@/lib/strip-agent-blocks'
 import type { ChatMessageEvent } from '@dash-agent/shared'
 
-export function ChatMessageBubble({ message }: { message: ChatMessageEvent }) {
+interface ChatMessageBubbleProps {
+  message: ChatMessageEvent
+  /** The agent runs a card of a spec: only those runs end with a `TASK_RESULT` block for the server. */
+  isSpecRun?: boolean
+}
+
+export function ChatMessageBubble({ message, isSpecRun = false }: ChatMessageBubbleProps) {
   if (message.role === 'system') {
     return (
       <div className="flex justify-center py-1.5">
@@ -22,10 +29,12 @@ export function ChatMessageBubble({ message }: { message: ChatMessageEvent }) {
   }
 
   // assistant
+  const text = isSpecRun ? taskResultsToNotes(message.content) : message.content
+  if (!text) return null
   return (
     <div className="flex justify-start py-1.5">
       <div className="max-w-[85%] rounded-lg px-3 py-2 bg-zinc-800 dark:bg-zinc-200 text-zinc-100 dark:text-zinc-900">
-        <p className="text-sm whitespace-pre-wrap break-words">{message.content}</p>
+        <p className="text-sm whitespace-pre-wrap break-words">{text}</p>
       </div>
     </div>
   )

@@ -30,6 +30,8 @@ const Toaster = ({ ...props }: ToasterProps) => {
           "--normal-text": "var(--popover-foreground)",
           "--normal-border": "var(--border)",
           "--border-radius": "var(--radius)",
+          // A modal turns off the pointer events of the page, and the toasts would inherit it
+          pointerEvents: "auto",
         } as React.CSSProperties
       }
       {...props}

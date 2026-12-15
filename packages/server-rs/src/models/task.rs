@@ -154,6 +154,19 @@ pub struct SpecPrVerification {
     pub tests: String,
     pub notes: String,
     pub dirty_files: Vec<String>,
+    /// The commit the checks ran on, or were about to. `None` when it is not
+    /// known, as in checks stored before it was.
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+}
+
+impl SpecPrVerification {
+    /// Whether these checks did not see the last commits of their PR `card`:
+    /// it has a commit of its own (a change request's, a merge, the user's) and
+    /// they ran on another one. Same rule as the dashboard's.
+    pub fn is_stale(&self, card: &Task) -> bool {
+        card.commit_sha.is_some() && card.commit_sha != self.commit_sha
+    }
 }
 
 /// Complete Task entity with all fields from the two-agent workflow.

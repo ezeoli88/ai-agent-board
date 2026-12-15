@@ -40,6 +40,7 @@
    - Today's task flow merges the target branch first. In the user's checkout, a conflict would leave a half-done merge, and `resolve_conflicts` would have to `git add` in their repo.
    - Conflicts, if any, show on the PR and the user resolves them there or locally.
    - `resolve_conflicts` and `open_editor` refuse spec cards. This narrows design §7.4, which expected the merge plus conflict resolution.
+   - *Replaced on 2026-12-12 by `2026-12-12-spec-pr-conflicts-and-editor.md`: Create PR looks for conflicts first, and the user can resolve them in VS Code.*
 2. **Request changes on the spec PR card is the drawer chat while the card is In Review, before Create PR.**
    - The server runs an agent on the spec branch with the message and commits `Review changes: <first line>`.
    - After the PR exists, changes happen on the PR, outside agent-board. View PR, Mark as Merged and Mark as Closed stay.

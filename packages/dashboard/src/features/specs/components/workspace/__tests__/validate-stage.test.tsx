@@ -2,9 +2,11 @@ import { useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw'
 import { act } from '@testing-library/react'
+import { specsApi } from '@/lib/api-client'
 import { server } from '@/test/msw-server'
 import { createMockGeneratedTask, createMockSpec, createMockValidation } from '@/test/fixtures'
 import { renderWithProviders, screen, userEvent, waitFor, within } from '@/test/test-utils'
+import { useSpec } from '../../../hooks/use-spec'
 import type { Spec } from '../../../types'
 import { ValidateStage } from '../validate-stage'
 import type { StageTab } from '../stage-panes'
@@ -129,5 +131,191 @@ describe('ValidateStage', () => {
     expect(brief.compareDocumentPosition(within(document).getByRole('heading', { name: 'Generated spec' }))).toBe(
       Node.DOCUMENT_POSITION_FOLLOWING,
     )
+  })
+
+  describe('with an edit of the spec open', () => {
+    const REASON = 'Save or cancel your edit of the spec first.'
+    const ready = createMockSpec({ ...base, status: 'ready', validation: createMockValidation() })
+    const gap = { id: 'V001', kind: 'missing', artifact: 'tasks', description: 'No test' } as const
+
+    const chatBox = () => screen.getByRole('textbox', { name: 'Ask for changes' })
+    const send = () => screen.getByRole('button', { name: 'Send message' })
+
+    async function openEditor(user: ReturnType<typeof userEvent.setup>) {
+      await user.click(screen.getByRole('button', { name: 'Edit' }))
+      return screen.getByRole('textbox', { name: 'Spec text' })
+    }
+
+    it.each<[string, Spec]>([
+      ['Start coding', ready],
+      ['Check gaps', { ...ready, validation: null }],
+      ['Check gaps again', { ...ready, validation: createMockValidation({ stale: true }) }],
+      ['Retry', { ...ready, status: 'failed' }],
+      ['Edit brief', ready],
+    ])('blocks %s and says why, only while there are unsaved changes', async (name, spec) => {
+      const user = userEvent.setup()
+      renderWithProviders(<Stage spec={spec} />)
+      const action = () => screen.getByRole('button', { name })
+      const editor = await openEditor(user)
+      expect(action()).toBeEnabled()
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument()
+
+      await user.type(editor, ' edited')
+      expect(action()).toBeDisabled()
+      expect(action()).toHaveAccessibleDescription(REASON)
+
+      await user.click(screen.getByRole('button', { name: 'Cancel' }))
+      expect(action()).toBeEnabled()
+      expect(action()).not.toHaveAccessibleDescription()
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument()
+    })
+
+    // It changes neither the spec nor its stage.
+    it('does not block Accept gaps', async () => {
+      const user = userEvent.setup()
+      renderWithProviders(<Stage spec={{ ...ready, validation: createMockValidation({ gaps: [gap] }) }} />)
+      await user.type(await openEditor(user), ' edited')
+      expect(screen.getByRole('button', { name: 'Accept gaps' })).toBeEnabled()
+    })
+
+    it('holds the chat message back, and keeps it, until the edit is closed', async () => {
+      const sendFeedback = vi.spyOn(specsApi, 'sendFeedback').mockResolvedValue({ status: 'agent_resumed' })
+      const user = userEvent.setup()
+      renderWithProviders(<Stage spec={ready} />)
+      await user.type(chatBox(), 'Split T002')
+      const editor = await openEditor(user)
+      expect(send()).toBeEnabled()
+
+      await user.type(editor, ' edited')
+      expect(send()).toBeDisabled()
+      expect(send()).toHaveAccessibleDescription(REASON)
+      expect(chatBox()).toHaveAccessibleDescription(REASON)
+      await user.type(chatBox(), ' too{Enter}')
+      expect(sendFeedback).not.toHaveBeenCalled()
+      expect(chatBox()).toHaveValue('Split T002 too')
+
+      await user.click(screen.getByRole('button', { name: 'Cancel' }))
+      await user.type(chatBox(), '{Enter}')
+      await waitFor(() => expect(sendFeedback).toHaveBeenCalledWith('spec-1', 'Split T002 too'))
+    })
+
+    it('unblocks once the edit is saved', async () => {
+      server.use(http.patch('*/api/specs/spec-1', () => HttpResponse.json(ready)))
+      const user = userEvent.setup()
+      const { rerender } = renderWithProviders(<Stage spec={ready} />)
+      await user.type(await openEditor(user), ' edited')
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(screen.queryByRole('textbox', { name: 'Spec text' })).not.toBeInTheDocument())
+
+      rerender(
+        <Stage
+          spec={{
+            ...ready,
+            final_spec: `${base.draft_spec} edited`,
+            validation: createMockValidation({ stale: true }),
+          }}
+        />,
+      )
+      expect(screen.getByRole('heading', { name: 'Generated spec edited' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Check gaps again' })).toBeEnabled()
+    })
+
+    it('keeps it when the user goes to the chat tab and back', async () => {
+      const user = userEvent.setup()
+      renderWithProviders(<Stage spec={ready} />)
+      await user.type(await openEditor(user), ' edited')
+      await user.click(screen.getByRole('tab', { name: 'Chat' }))
+      await user.click(screen.getByRole('tab', { name: /^Spec/ }))
+      expect(screen.getByRole('textbox', { name: 'Spec text' })).toHaveValue(`${base.draft_spec} edited`)
+    })
+  })
+
+  // The editor goes away with the stage, so it takes no text that could not be saved.
+  describe('while a request that leaves the stage is on its way', () => {
+    const ready = createMockSpec({ ...base, status: 'ready', validation: createMockValidation() })
+    const editor = () => screen.getByRole('textbox', { name: 'Spec text' })
+    const edit = () => screen.getByRole('button', { name: 'Edit' })
+
+    type User = ReturnType<typeof userEvent.setup>
+    const startCoding = (user: User) => user.click(screen.getByRole('button', { name: 'Start coding' }))
+    const askForChanges = (user: User) =>
+      user.type(screen.getByRole('textbox', { name: 'Ask for changes' }), 'Split T002{Enter}')
+    const editBrief = async (user: User) => {
+      await user.click(screen.getByRole('button', { name: 'Edit brief' }))
+      const dialog = await screen.findByRole('alertdialog')
+      await user.click(within(dialog).getByRole('button', { name: 'Edit brief' }))
+    }
+
+    /** The stage with the spec from the server, until the spec is in another one. */
+    function LoadedStage() {
+      const { data } = useSpec('spec-1')
+      if (!data) return null
+      return data.stage === 'validate' ? <Stage spec={data} /> : <p>Next stage</p>
+    }
+
+    /** The request of `path` and the refetch after it each wait until the test ends them. */
+    function holdRequest(path: string, respond: () => Response) {
+      let endRequest = () => {}
+      let endRefetch = () => {}
+      const request = new Promise<void>((resolve) => (endRequest = resolve))
+      const refetch = new Promise<void>((resolve) => (endRefetch = resolve))
+      const held = { refetches: -1, endRequest: () => endRequest(), endRefetch: () => endRefetch() }
+      server.use(
+        http.get('*/api/specs/spec-1', async () => {
+          if (++held.refetches === 0) return HttpResponse.json(ready)
+          await refetch
+          return HttpResponse.json({ ...ready, stage: 'sent' })
+        }),
+        http.post(`*/api/specs/spec-1/${path}`, async () => {
+          await request
+          return respond()
+        }),
+      )
+      return held
+    }
+
+    it.each<[string, string, (user: User) => Promise<void>]>([
+      ['Start coding', 'send', startCoding],
+      ['a chat message', 'feedback', askForChanges],
+      ['Edit brief', 'reopen-brief', editBrief],
+    ])('%s locks an open editor until the next stage is on screen', async (_, path, act) => {
+      const held = holdRequest(path, () => HttpResponse.json({}))
+      const user = userEvent.setup()
+      renderWithProviders(<LoadedStage />)
+      await user.click(await screen.findByRole('button', { name: 'Edit' }))
+      expect(editor()).not.toHaveAttribute('readonly')
+
+      await act(user)
+      await waitFor(() => expect(editor()).toHaveAttribute('readonly'))
+      await user.type(editor(), ' lost?')
+      expect(editor()).toHaveValue(base.draft_spec)
+
+      held.endRequest()
+      await waitFor(() => expect(held.refetches).toBe(1))
+      expect(editor()).toHaveAttribute('readonly')
+
+      held.endRefetch()
+      expect(await screen.findByText('Next stage')).toBeInTheDocument()
+    })
+
+    it.each<[string, string, (user: User) => Promise<void>]>([
+      ['Start coding', 'send', startCoding],
+      ['a chat message', 'feedback', askForChanges],
+      ['Edit brief', 'reopen-brief', editBrief],
+    ])('%s keeps the editor closed, and gives it back when the server refuses', async (_, path, act) => {
+      const held = holdRequest(path, () => HttpResponse.json({ message: 'No' }, { status: 409 }))
+      const user = userEvent.setup()
+      renderWithProviders(<LoadedStage />)
+      await screen.findByRole('button', { name: 'Edit' })
+
+      await act(user)
+      await waitFor(() => expect(edit()).toBeDisabled())
+
+      held.endRequest()
+      await waitFor(() => expect(edit()).toBeEnabled())
+      await user.click(edit())
+      await user.type(editor(), ' edited')
+      expect(editor()).toHaveValue(`${base.draft_spec} edited`)
+    })
   })
 })

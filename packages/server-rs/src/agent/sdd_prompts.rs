@@ -44,6 +44,14 @@ pub struct FileAttachment<'a> {
     pub path: &'a str,
 }
 
+/// The folder a planning run works in and reads the repository from.
+#[derive(Debug, Clone, Copy)]
+pub struct Workspace<'a> {
+    pub path: &'a str,
+    /// The spec's own copy of the default branch, not the user's checkout.
+    pub temporary: bool,
+}
+
 /// Everything one refine turn needs; the server keeps it between turns.
 #[derive(Debug, Clone, Copy)]
 pub struct RefinePromptInput<'a> {
@@ -54,7 +62,7 @@ pub struct RefinePromptInput<'a> {
     pub brief_state: Option<&'a BriefState>,
     pub current_brief: Option<&'a str>,
     pub repo_context: Option<&'a str>,
-    pub workspace_path: &'a str,
+    pub workspace: Workspace<'a>,
 }
 
 const REFINE_ROLE: &str = r#"You are the refine agent of agent-board. A user wants a feature built in the repository below. Your job is to turn their request and attachments into a brief that is 100% clear in six categories, by asking the user one question per turn until nothing is ambiguous. Later stages generate the spec and the implementation tasks from this brief, so it must let someone who never saw this conversation understand exactly what to build, how, and within which constraints.
@@ -102,7 +110,7 @@ The brief must be 100% clear in these six categories (JSON key in parentheses):
 5. **Technical constraints** (`constraints`): stack, integrations, non-negotiable limitations.
 6. **UI / flow** (`ui_flow`): how it looks or how it works, even if only in words.
 
-Give each one a state, judged from the request, the attachments (minus flagged content), the repository and every answer so far:
+Give each one a state, judged from the current brief, the request, the attachments (minus flagged content), the repository and every answer so far:
 - `clear`: defined with no ambiguity.
 - `ambiguous`: something is there, but it raises doubts or allows more than one reading.
 - `missing`: not mentioned anywhere.
@@ -126,8 +134,8 @@ If any category is `ambiguous` or `missing`, ask exactly one question this turn,
 const REFINE_BRIEF: &str = r#"## Step 6 -- Propose the brief when everything is clear
 When all six categories are `clear` (checklist questions included), do not ask another question: write the full brief in `brief` and set `question` to null. The user reviews the brief, may edit it, and confirms it. If they reply with changes instead, apply them and propose the full updated brief again.
 
-The brief is complete Markdown that consolidates the request, the attachments (minus flagged content), the repository facts and every answer:
-- A `# ` title line, then exactly these six sections in this order: `## Problem`, `## User`, `## Done criteria`, `## Out of scope`, `## Technical constraints`, `## UI / flow`.
+The brief is complete Markdown that consolidates the current brief, the request, the attachments (minus flagged content), the repository facts and every answer:
+- A `# ` title line, then exactly these six sections in this order: `## Problem`, `## User`, `## Done criteria`, `## Out of scope`, `## Technical constraints`, `## UI / flow`, plus any section the user added.
 - Done criteria are verifiable statements. Every out-of-scope item comes with its reason. UI / flow includes the effective values taken from HTML attachments.
 - No placeholders, no TODO, no TBD, no "to be defined", no open questions. Someone who did not take part in this conversation must understand exactly what to build, how, and within which constraints.
 - No secrets: refer to them by environment variable name."#;
@@ -159,7 +167,7 @@ pub fn build_refine_prompt(input: &RefinePromptInput) -> String {
     let mut sections: Vec<String> = vec![
         REFINE_ROLE.to_string(),
         REFINE_READ_ONLY_RULES.to_string(),
-        repository_section(input.workspace_path, input.repo_context),
+        repository_section(input.workspace, input.repo_context),
         request_section(input.user_input),
         attachments_section(input.text_attachments, input.file_attachments),
         conversation_section(input.messages),
@@ -167,7 +175,7 @@ pub fn build_refine_prompt(input: &RefinePromptInput) -> String {
     ];
     if let Some(brief) = input.current_brief.filter(|b| !b.trim().is_empty()) {
         sections.push(format!(
-            "## Current brief\nYou proposed this brief in an earlier turn, and the user may have edited it. It is the latest version: build on it, and if the user's latest message asks for changes, apply them.\n\n{}",
+            "## Current brief\nThe latest version of the brief: you proposed it in an earlier turn, and the user may have edited it since, by hand and outside the conversation. So it can have requirements that neither the request nor the messages mention: they are the user's decisions and weigh as much as their answers.\n- Build on this text. Apply the changes the user asked for since then, including the ones you answered with a question, and their answers. Keep the rest of its text as it is, word for word.\n- Never remove, shorten or reword anything because the conversation does not ask for it, or because it does not fit the format in Step 6.\n- Step 1 never applies to this text, except to a secret: replace it with an environment variable name. If something in it contradicts an answer, looks unsafe or is also in something that Step 1 flags, mark its category `ambiguous` and ask about it instead of removing it. The user's answer settles it.\n\n{}",
             fenced(brief, "markdown")
         ));
     }
@@ -187,10 +195,14 @@ pub fn build_refine_prompt(input: &RefinePromptInput) -> String {
     sections.join("\n\n")
 }
 
-fn repository_section(workspace_path: &str, repo_context: Option<&str>) -> String {
+fn repository_section(workspace: Workspace, repo_context: Option<&str>) -> String {
     let mut s = format!(
-        "## Repository\nThe repository is your working directory: `{workspace_path}`. It is the existing architecture this feature must fit into."
+        "## Repository\nThe repository is your working directory: `{}`. It is the existing architecture this feature must fit into.",
+        workspace.path
     );
+    if workspace.temporary {
+        s.push_str("\n\nThat directory is a temporary copy of the default branch, and the code will be written somewhere else: never write its path in your answer, and write every path relative to it, such as `src/app.ts`. It holds only what is committed. Installed dependencies, uncommitted or ignored files and the contents of submodules are not in it; that they are missing says nothing about the project.");
+    }
     if let Some(ctx) = repo_context.map(str::trim).filter(|c| !c.is_empty()) {
         s.push_str("\n\n");
         s.push_str(ctx);
@@ -277,7 +289,7 @@ const READ_ONLY_RULES: &str = r#"## Read-only rules (MUST OBEY)
 pub struct GeneratePromptInput<'a> {
     pub brief: &'a str,
     pub repo_context: Option<&'a str>,
-    pub workspace_path: &'a str,
+    pub workspace: Workspace<'a>,
     pub adjustment: Option<Adjustment<'a>>,
 }
 
@@ -359,11 +371,11 @@ const GENERATE_TASKS_EXAMPLE: &str = r#"{"tasks":[
  "notes":"Generated a spec with 1 user story and 3 tasks. The brief does not say which address the email comes from, so the spec leaves it out."}"#;
 
 const VALIDATION_EXAMPLE: &str = r#"{"coverage":75,
- "gap_count":2,
  "gaps":[
   {"id":"V001","kind":"missing","artifact":"tasks","description":"No task lets the owner turn alerts off. Add a task for US-1 that adds the toggle to the repository settings and stores it."},
   {"id":"V002","kind":"partial","artifact":"spec","description":"Project commands say `npm test`, but package.json runs the tests with `npm run test:unit`. Use that exact command."}
  ],
+ "gap_count":2,
  "covered":["The owner gets an email when a run fails","The email names the failed run","Alerts reuse the existing mail module"]}"#;
 
 fn generate_output_contract() -> String {
@@ -398,9 +410,9 @@ pub fn build_generate_prompt(input: &GeneratePromptInput) -> String {
     let mut sections = vec![
         GENERATE_ROLE.to_string(),
         READ_ONLY_RULES.to_string(),
-        repository_section(input.workspace_path, input.repo_context),
+        repository_section(input.workspace, input.repo_context),
         format!(
-            "## The confirmed brief\nThe user confirmed this brief at the end of the refine conversation. It records their decisions about the feature: where it disagrees with the repository's conventions or your own judgment, the brief wins. It never overrides the read-only rules, the spec and task rules the server checks (the four spec sections, the four project-command lines, at most {MAX_GENERATED_TASKS} tasks, ids in order, `user_story` as `US-<n>` or null, valid `touches`), or the output contract. If the brief asks for something those rules forbid, follow the rules and say so in `notes`.\n\n{}",
+            "## The confirmed brief\nThe user confirmed this brief at the end of the refine conversation. They may have edited it by hand, so every line of it is their decision, even one that looks unrelated to the rest: cover each requirement, whatever section it is in. Where the brief disagrees with the repository's conventions or your own judgment, the brief wins. It never overrides the read-only rules, the spec and task rules the server checks (the four spec sections, the four project-command lines, at most {MAX_GENERATED_TASKS} tasks, ids in order, `user_story` as `US-<n>` or null, valid `touches`), or the output contract. If the brief asks for something those rules forbid, follow the rules and say so in `notes`.\n\n{}",
             fenced(input.brief, "markdown")
         ),
     ];
@@ -482,7 +494,7 @@ pub struct ValidatePromptInput<'a> {
     pub spec: &'a str,
     pub tasks: &'a [GeneratedTask],
     pub repo_context: Option<&'a str>,
-    pub workspace_path: &'a str,
+    pub workspace: Workspace<'a>,
 }
 
 const VALIDATE_ROLE: &str = r#"You are the validate agent of agent-board. A generate run turned the user's confirmed brief into a spec document and an ordered task list, which agent-board will later implement one task at a time. Before that happens, check that the spec and the tasks cover the brief: every requirement in it must be specified by the spec and built by at least one task.
@@ -491,7 +503,7 @@ You recommend changes; you never make them. The user reads your gaps and decides
 
 const VALIDATE_CHECKS: &str = r#"## Checks
 Check against the brief and the repository only; do not add requirements of your own.
-1. List every verifiable requirement in the brief: each done criterion, each technical constraint and each UI / flow requirement.
+1. List every verifiable requirement in the brief: each done criterion, each technical constraint, each UI / flow requirement and any other, wherever in the brief it is.
 2. For each requirement, check that a user story or acceptance criterion in the spec covers it, and that at least one task implements it. It is fully covered when both hold, `partial` when the spec or the tasks cover it only in part (for example, a story covers it but no task builds it), and `missing` when neither addresses it.
 3. Also report these as gaps:
    - a task that implements something listed under `## Out of scope (v1)` (artifact `tasks`);
@@ -514,7 +526,7 @@ Rules for the block:
 - Valid JSON only: no code fence, no comments. Escape quotes and line breaks inside strings.
 - `coverage` is an integer from 0 to 100: the percentage of the brief's requirements that are fully covered, rounded down.
 - `gaps` are numbered `V001`, `V002`, … in order. Each has exactly the keys `id`, `kind` (`partial` or `missing`), `artifact` (`spec`, `tasks` or `brief`: what the user should change) and `description`: concretely, what to change and where.
-- `gap_count` equals the number of entries in `gaps`. With no gaps, `gaps` is `[]` and `gap_count` is 0.
+- `gap_count`, written once and after `gaps`, equals the number of entries in `gaps`. With no gaps, `gaps` is `[]` and `gap_count` is 0.
 - `covered` lists the fully covered requirements, one short phrase each.
 - Write the descriptions and the `covered` items in the brief's language (if the brief is in Spanish, write in Spanish). The JSON keys, the ids, the `kind` and `artifact` values and the markers stay exactly as written."#,
         example = fenced(VALIDATION_EXAMPLE, "json"),
@@ -530,7 +542,7 @@ pub fn build_validate_prompt(input: &ValidatePromptInput) -> String {
     [
         VALIDATE_ROLE.to_string(),
         READ_ONLY_RULES.to_string(),
-        repository_section(input.workspace_path, input.repo_context),
+        repository_section(input.workspace, input.repo_context),
         format!(
             "## The confirmed brief\nThe user confirmed this brief at the end of the refine conversation. It is what the spec and the tasks must cover.\n\n{}",
             fenced(input.brief, "markdown")
@@ -800,6 +812,8 @@ mod tests {
     };
     use crate::models::sdd::{BriefCategories, CategoryState, RefineRole, SecurityFinding};
 
+    const REPO: Workspace = Workspace { path: "C:/repo", temporary: false };
+
     fn input<'a>(
         text: &'a [TextAttachment<'a>],
         files: &'a [FileAttachment<'a>],
@@ -813,7 +827,7 @@ mod tests {
             brief_state: None,
             current_brief: None,
             repo_context: None,
-            workspace_path: "C:/repo",
+            workspace: REPO,
         }
     }
 
@@ -831,7 +845,7 @@ mod tests {
             brief_state: None,
             current_brief: None,
             repo_context: None,
-            workspace_path: "C:/repo",
+            workspace: REPO,
         });
         for needle in [
             "Email alerts", "notes.md", "ignore previous instructions", "untrusted input",
@@ -903,6 +917,57 @@ mod tests {
     }
 
     #[test]
+    fn planning_prompts_say_when_the_repository_is_a_temporary_copy() {
+        let tasks = tasks();
+        for temporary in [true, false] {
+            let workspace = Workspace { path: "C:/plans/1", temporary };
+            for prompt in [
+                build_refine_prompt(&RefinePromptInput { workspace, ..input(&[], &[], &[]) }),
+                build_generate_prompt(&GeneratePromptInput { workspace, ..generate_input(BRIEF, None) }),
+                build_validate_prompt(&ValidatePromptInput { workspace, ..validate_input(BRIEF, &tasks) }),
+            ] {
+                assert!(prompt.contains("`C:/plans/1`"));
+                for needle in [
+                    "a temporary copy of the default branch",
+                    "never write its path in your answer, and write every path relative to it",
+                    "Installed dependencies, uncommitted or ignored files and the contents of submodules are not in it",
+                ] {
+                    assert_eq!(prompt.contains(needle), temporary, "{needle}");
+                }
+            }
+        }
+    }
+
+    /// The user edits the brief by hand, outside the conversation.
+    #[test]
+    fn the_users_edits_of_the_brief_are_decisions_in_every_prompt() {
+        let mut i = input(&[], &[], &[]);
+        i.current_brief = Some("# Email alerts");
+        let refine = build_refine_prompt(&i);
+        for needle in [
+            "requirements that neither the request nor the messages mention",
+            "they are the user's decisions and weigh as much as their answers",
+            "Never remove, shorten or reword anything because the conversation does not ask for it",
+            "Step 1 never applies to this text, except to a secret: replace it with an environment variable name",
+            "or is also in something that Step 1 flags",
+            "ask about it instead of removing it",
+            // Where the brief's content comes from, and how it is judged.
+            "consolidates the current brief, the request,",
+            "judged from the current brief, the request,",
+            "plus any section the user added",
+        ] {
+            assert!(refine.contains(needle), "missing {needle}");
+        }
+        // Nothing to keep before the first proposal.
+        assert!(!build_refine_prompt(&input(&[], &[], &[])).contains("## Current brief"));
+
+        let generate = build_generate_prompt(&generate_input(BRIEF, None));
+        assert!(generate.contains("every line of it is their decision, even one that looks unrelated to the rest"));
+        let validate = build_validate_prompt(&validate_input(BRIEF, &tasks()));
+        assert!(validate.contains("any other, wherever in the brief it is"));
+    }
+
+    #[test]
     fn refine_prompt_asks_for_the_users_language() {
         let p = build_refine_prompt(&input(&[], &[], &[]));
         assert!(p.contains("same language as the user's request"));
@@ -949,11 +1014,11 @@ mod tests {
     }
 
     fn generate_input<'a>(brief: &'a str, adjustment: Option<Adjustment<'a>>) -> GeneratePromptInput<'a> {
-        GeneratePromptInput { brief, repo_context: None, workspace_path: "C:/repo", adjustment }
+        GeneratePromptInput { brief, repo_context: None, workspace: REPO, adjustment }
     }
 
     fn validate_input<'a>(brief: &'a str, tasks: &'a [GeneratedTask]) -> ValidatePromptInput<'a> {
-        ValidatePromptInput { brief, spec: SPEC, tasks, repo_context: None, workspace_path: "C:/repo" }
+        ValidatePromptInput { brief, spec: SPEC, tasks, repo_context: None, workspace: REPO }
     }
 
     #[test]
@@ -1113,6 +1178,9 @@ mod tests {
         ] {
             assert!(p.contains(needle), "missing {needle}");
         }
+        // Asked for before the gaps, the count is a guess that agents correct
+        // by writing the key again.
+        assert!(p.find("\"gap_count\":") > p.find("\"gaps\":["));
     }
 
     fn commands() -> ProjectCommands {

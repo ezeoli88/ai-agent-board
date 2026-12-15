@@ -21,10 +21,9 @@ Browser (React SPA)
 
 ### 1. `main.tsx` — Arranque de la app
 
-No es un simple `ReactDOM.render`. Antes de montar React hace dos cosas:
+No es un simple `ReactDOM.render`. Antes de montar React llama a `/api/repos` y guarda el header `X-Server-ID` en `localStorage`, para que un restart ocurrido con la app cerrada no se detecte como uno con la pagina abierta.
 
-1. **Pre-fetch de repos**: Llama a `/api/repos` para saber si hay repos registrados. Si no hay, redirige a `/repos`.
-2. **Deteccion de restart del server**: Compara el header `X-Server-ID` contra `localStorage`. Si cambio, limpia todo y redirige a `/repos`.
+Nunca redirige: el guard del router y `MainLayout` deciden si la pagina tiene un repo, y cada pagina muestra sus errores.
 
 Despues monta `<RouterProvider>` con el router configurado.
 
@@ -393,8 +392,21 @@ Cuando no hay tasks activas, no hay polling. Se queda con el cache.
 | Store | Que guarda | Persiste? |
 |-------|-----------|-----------|
 | **task-ui-store** | Filtros, modal de creacion, logs por task, comentarios no leidos, ultimo agente/modelo | Si (parcial) |
-| **repo-store** | Repo seleccionado, estados de dialogs | No |
+| **repo-store** | Repo seleccionado, estados de dialogs | Solo el ID: `sessionStorage` (el repo de cada tab, sobrevive a F5) y `localStorage` (la ultima eleccion, donde empieza un tab nuevo) |
 | **setup-store** | Estados de conexion (AI, GitHub, GitLab, CLI) | Si |
+| **draft-store** | Lo que el usuario escribio y no envio (ver abajo) | `sessionStorage`: sobrevive a F5 y cada tab tiene lo suyo |
+
+**Borradores (`stores/draft-store.ts`)**: el texto sin enviar no vive en el componente donde se escribe, asi que sobrevive a cerrar el dialog o el drawer y a cambiar de pagina. La clave es para que sirve el texto mas el id de su dueño:
+
+| Clave | Texto | Cuando se borra |
+|-------|-------|-----------------|
+| `new-spec:{repoId}` | Idea y archivos del dialog New Spec | Al crearse la spec, o con Cancel (Escape, la X y el click afuera lo conservan) |
+| `spec-refine:{specId}` | Chat de la etapa `refine`: respuestas y pedidos sobre el brief | Al aceptarlo el server, o al borrar la spec |
+| `spec-adjust:{specId}` | Chat de cambios de la spec (etapas `generate` y `validate`) | Igual |
+| `task-chat:{taskId}` | Chat de una card | Al aceptarlo el server, o al borrar la task |
+
+- Un envio fallido conserva el texto. Uno aceptado saca solo lo que se envio (`removeSent`), aunque el componente ya no este montado: por eso los chats usan la promesa de `mutateAsync` y no los callbacks de `mutate`.
+- Los `File` quedan en memoria: despues de F5 solo se conservan sus nombres, y New Spec no deja enviar hasta volver a agregarlos o quitarlos.
 
 ---
 
@@ -416,12 +428,12 @@ EventSource → GET /api/tasks/{taskId}/logs?token={authToken}
      |
 2. Recibir eventos ─────┐
      |                    |
-3. Si error:             |
+3. Si se corta:          |
    - Esperar 3s          |
    - Reconnect ──────────┘
      |
-4. Si evento terminal (complete/error):
-   - Cerrar conexion
+4. Si se corta y el ultimo status es done/failed/canceled
+   (el server cierra el stream de una task terminada):
    - NO reconnect
 ```
 
@@ -435,15 +447,15 @@ EventSource → GET /api/tasks/{taskId}/logs?token={authToken}
 | **`tool_activity`** | Badge de tool usada (read_file, write_file, run_command). |
 | **`timeout_warning`** | Muestra warning de que el agente esta por expirar. |
 | **`awaiting_review`** | Notifica que el agente espera review del usuario. |
-| **`complete`** | Task terminada exitosamente. Cierra SSE. |
-| **`error`** | Task fallo. Muestra error. Cierra SSE. |
+| **`complete`** | Task terminada exitosamente. El SSE sigue abierto: la task puede volver a correr. |
+| **`error`** | Una ejecucion fallo. Muestra error. El SSE sigue abierto y trae la siguiente ejecucion. |
 | **`pr_comment`** | Nuevo comentario de review en el PR. |
 
 **Estado de conexion** (usa `useSyncExternalStore` para performance):
 
 ```
 disconnected → connecting → connected → error (→ reconnect)
-                                      → disconnected (terminal)
+                                      → disconnected (task terminada)
 ```
 
 ### `useTaskChat` — Agregador de chat
@@ -451,8 +463,9 @@ disconnected → connecting → connected → error (→ reconnect)
 Consume los eventos de `useTaskSSE` y los organiza:
 
 - Agrega `chat_message` a la lista de mensajes
-- Mergea eventos `tool_use` → `tool_result` inteligentemente
-- Limpia y reconecta cuando hay retry de status
+- Mergea eventos `tool_use` → `tool_result` inteligentemente (Codex repite los ids en cada ejecucion: cada una tiene sus badges)
+- Reconecta en un retry solo si el stream habia terminado
+- Cada conexion repite todo el historial: descarta lo que ya esta en pantalla, sin limpiar el chat
 
 ### Persistencia de logs
 
@@ -488,6 +501,9 @@ Los logs se guardan en Zustand (`taskLogs[taskId]`), asi que:
                                v
 +------------------------------------------------------------------+
 |  3. FEEDBACK (mientras el agente corre)                           |
+|  Solo Copilot y MiniMax reciben mensajes mientras corren          |
+|  (takesMessagesWhileRunning). Con los demas, el chat se           |
+|  cierra y explica por que.                                        |
 |  Usuario escribe en chat o feedback form                          |
 |  → sendFeedback.mutate(message)                                   |
 |  → POST /api/tasks/{id}/feedback                                  |
@@ -540,11 +556,11 @@ Los logs se guardan en Zustand (`taskLogs[taskId]`), asi que:
 2. api-client compara contra localStorage['agent-board-server-id']
 3. Si cambio → dispara evento 'server-restart'
 4. <ServerRestartDetector> escucha el evento
-5. Limpia QueryClient (cache) + Zustand stores
-6. Redirige a /repos (fuerza re-seleccion de repo)
+5. Invalida todas las queries: se recargan los datos, la pagina y lo que el usuario escribe se mantienen
+6. Solo si la lista nueva de repos ya no tiene el seleccionado, MainLayout va a /repos
 ```
 
-**Por que?** Cuando el server reinicia, el estado en memoria (agentes activos, logs) se pierde. El frontend necesita resincronizar.
+**Por que?** Cuando el server reinicia, el estado en memoria (agentes activos, logs) se pierde. El frontend necesita resincronizar, sin sacar al usuario de donde esta.
 
 ### Seleccion de Repositorio
 
@@ -718,15 +734,15 @@ Output en `packages/dashboard/dist/`. El server lo sirve como archivos estaticos
 
 | Situacion | Como se maneja |
 |-----------|---------------|
-| SSE se cae | Auto-reconnect cada 3s (salvo evento terminal) |
+| SSE se cae | Auto-reconnect cada 3s (salvo task terminada) |
 | API 5xx | Retry con exponential backoff |
 | API 401 | Toast de error, operaciones fallan |
-| Server reinicia | Detecta via `X-Server-ID`, limpia estado, redirige a `/repos` |
+| Server reinicia | Detecta via `X-Server-ID` y recarga los datos sin salir de la pagina; va a `/repos` solo si el repo ya no existe |
 
 ### Datos
 
 - TanStack Query es la **unica fuente de verdad** para datos del server
-- Zustand es para estado **efimero de UI** (filtros, modales, preferencias)
+- Zustand es para estado **efimero de UI** (filtros, modales, preferencias, texto sin enviar)
 - Server ID tracking previene datos stale despues de restart
 
 ### UX

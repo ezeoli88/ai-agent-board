@@ -1,6 +1,8 @@
 import { createRouter, createRoute, createRootRoute, Outlet, redirect } from '@tanstack/react-router'
 import { Providers } from '@/components/shared/providers'
 import { MainLayout } from '@/components/layout/main-layout'
+import { useRepoStore } from '@/features/repos/stores/repo-store'
+import { toReturnPath } from '@/features/repos/utils/return-path'
 import { getAuthToken } from '@/lib/auth'
 
 // Lazy imports for pages to enable code splitting
@@ -22,32 +24,41 @@ const rootRoute = createRootRoute({
   ),
 })
 
+/** Whether the server has any repository, or null when it does not say (request failed). */
+async function fetchHasRepos(): Promise<boolean | null> {
+  const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || window.location.origin
+  const authToken = getAuthToken()
+  const headers: HeadersInit = {
+    'Content-Type': 'application/json',
+    ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+  }
+
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/repos`, { headers, cache: 'no-store' })
+    if (!response.ok) return null
+    const repos: unknown = await response.json()
+    return Array.isArray(repos) && repos.length > 0
+  } catch {
+    return null
+  }
+}
+
 // Layout route for pages that use MainLayout (Header + content)
 const mainLayoutRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: 'main-layout',
-  beforeLoad: async () => {
-    // Check if repos are available before rendering any main page
-    const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || window.location.origin
-    const authToken = getAuthToken()
-    const headers: HeadersInit = {
-      'Content-Type': 'application/json',
-      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-    }
+  // Every page in here needs a repo. MainLayout checks which one; this only
+  // stops the pages when there is none to choose from.
+  beforeLoad: async ({ location }) => {
+    const hasRepos = await fetchHasRepos()
+    if (hasRepos) return
 
-    let repos: unknown[] = []
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/repos`, { headers, cache: 'no-store' })
-      if (response.ok) {
-        repos = await response.json()
-      }
-    } catch {
-      // Network error - redirect to repos
-    }
+    const { selectedRepoId, setSelectedRepo } = useRepoStore.getState()
+    // A failed request says nothing about the selected repo: the page shows the error
+    if (hasRepos === null && selectedRepoId) return
 
-    if (!repos || repos.length === 0) {
-      throw redirect({ to: '/repos' })
-    }
+    if (selectedRepoId) setSelectedRepo(null)
+    throw redirect({ to: '/repos', search: { from: toReturnPath(location.pathname) } })
   },
   component: () => (
     <MainLayout>
@@ -81,6 +92,10 @@ const diffRoute = createRoute({
 const reposRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/repos',
+  // The page to go back to after choosing a repo
+  validateSearch: (search: Record<string, unknown>): { from?: string } => ({
+    from: toReturnPath(search.from),
+  }),
   component: ReposPage,
 })
 

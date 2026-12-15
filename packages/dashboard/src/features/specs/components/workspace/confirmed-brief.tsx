@@ -20,9 +20,12 @@ import { Markdown } from '@/components/shared/markdown'
 import { cn } from '@/lib/utils'
 import { useReopenBrief } from '../../hooks/use-spec-actions'
 import type { Spec } from '../../types'
+import { UnsavedEditReason } from './unsaved-edit-reason'
 
 interface ConfirmedBriefProps {
   spec: Spec
+  /** Blocks the way back: an edit of the spec would be lost. */
+  hasUnsavedEdit?: boolean
 }
 
 /**
@@ -30,7 +33,7 @@ interface ConfirmedBriefProps {
  * stage. Going back asks first: it clears the adjust chat at once, and the
  * next confirm regenerates the spec and tasks from scratch.
  */
-export function ConfirmedBrief({ spec }: ConfirmedBriefProps) {
+export function ConfirmedBrief({ spec, hasUnsavedEdit = false }: ConfirmedBriefProps) {
   const [open, setOpen] = useState(false)
   const reopen = useReopenBrief()
   const isGenerating = spec.status === 'generating'
@@ -49,7 +52,13 @@ export function ConfirmedBrief({ spec }: ConfirmedBriefProps) {
         </CollapsibleTrigger>
         <AlertDialog>
           <AlertDialogTrigger asChild>
-            <Button type="button" variant="outline" size="sm" disabled={isGenerating || reopen.isPending}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isGenerating || reopen.isPending || hasUnsavedEdit}
+              aria-describedby={hasUnsavedEdit ? 'edit-brief-blocked-reason' : undefined}
+            >
               Edit brief
             </Button>
           </AlertDialogTrigger>
@@ -73,6 +82,9 @@ export function ConfirmedBrief({ spec }: ConfirmedBriefProps) {
           </AlertDialogContent>
         </AlertDialog>
       </div>
+      {hasUnsavedEdit && (
+        <UnsavedEditReason id="edit-brief-blocked-reason" document="spec" className="px-3 pb-2 text-right" />
+      )}
       <CollapsibleContent className="max-h-96 overflow-y-auto border-t px-4 py-3">
         <Markdown content={spec.brief ?? ''} />
       </CollapsibleContent>

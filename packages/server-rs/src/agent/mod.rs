@@ -1,3 +1,4 @@
+mod agent_job;
 pub mod agy;
 pub mod api_client;
 pub mod api_runner;

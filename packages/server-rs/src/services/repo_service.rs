@@ -95,7 +95,7 @@ pub fn get_repository_by_id(conn: &Connection, id: &str) -> Result<Option<Reposi
 pub fn parse_owner_repo(url: &str) -> Option<(String, String)> {
     // Try GitHub/GitLab HTTPS pattern
     let re =
-        regex_lite::Regex::new(r"(?:github|gitlab)\.com[/:]([^/]+)/([^/\s.]+)").unwrap();
+        regex_lite::Regex::new(r"(?:github|gitlab)\.com[/:]([^/]+)/([^/\s]+)").unwrap();
     if let Some(caps) = re.captures(url) {
         if let (Some(owner_m), Some(repo_m)) = (caps.get(1), caps.get(2)) {
             let owner = owner_m.as_str().to_string();

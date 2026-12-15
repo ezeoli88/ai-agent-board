@@ -18,6 +18,9 @@ import { StatusBadge } from '@/components/shared/status-badge'
 import { useTasks } from '@/features/tasks/hooks/use-tasks'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import type { Task } from '@/features/tasks/types'
+import { areChecksCanceled } from '@/features/tasks/utils/cancellation'
+import { areChecksRunning, isVerificationStale, staleChecksText } from '@/features/tasks/utils/spec-chain'
+import { cn } from '@/lib/utils'
 import { useCancelChain } from '../../hooks/use-spec-actions'
 import type { Spec } from '../../types'
 import { RetryChainDialog, chainTaskLabel } from './retry-chain-dialog'
@@ -95,12 +98,21 @@ export function ChainProgress({ spec }: ChainProgressProps) {
 
       {running && (
         <p role="status" className="text-sm text-muted-foreground">
-          Implementing in your checkout. Don't edit this repo until it finishes.
+          {prTask && areChecksRunning(prTask)
+            ? "Running the final checks in your checkout. Don't edit this repo until they finish."
+            : "Implementing in your checkout. Don't edit this repo until it finishes."}
         </p>
       )}
 
       {stopped && (
-        <div role="alert" className="space-y-3 rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">
+        // Red only for a failure: a cancelled spec is one the user stopped
+        <div
+          role={spec.status === 'failed' ? 'alert' : 'status'}
+          className={cn(
+            'space-y-3 rounded-lg border p-4 text-sm',
+            spec.status === 'failed' ? 'border-destructive/40 bg-destructive/5' : 'bg-muted/50',
+          )}
+        >
           <p className="font-medium">{stoppedHeading}</p>
           {stoppedTask.error && <p className="break-words text-muted-foreground">{stoppedTask.error}</p>}
           <div className="flex flex-wrap gap-2">
@@ -207,18 +219,39 @@ function ChainRow({ task, onOpen }: { task: Task; onOpen: (id: string) => void }
   )
 }
 
-/** Warns when the PR card's final checks did not come back clean. */
+/** Warns when the PR card's final checks did not come back clean, were canceled, or ran before its last commits. */
 function VerificationProblems({ task }: { task: Task }) {
   const v = task.verification
   if (!v) return null
   const dirty = v.dirty_files ?? []
-  if (v.result === 'done' && v.tests !== 'fail' && dirty.length === 0) return null
+  const isStale = isVerificationStale(task)
+  if (!isStale && v.result === 'done' && v.tests !== 'fail' && dirty.length === 0) return null
+  // Only a card in review can run its checks again; on any other, an old result is just information
+  if (isStale && task.status !== 'awaiting_review') {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {staleChecksText(v)} Earlier result: {v.result} · Tests: {v.tests}
+      </p>
+    )
+  }
   return (
     <div role="alert" className="space-y-2 rounded-lg border border-amber-500/40 p-4 text-sm">
       <p className="flex items-center gap-2 font-medium">
         <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-        Final checks reported problems
+        {isStale
+          ? 'Final checks are out of date'
+          : areChecksCanceled(v.notes)
+            ? 'Final checks were canceled'
+            : 'Final checks reported problems'}
       </p>
+      {isStale && (
+        <>
+          <p>{staleChecksText(v)} To run them again, open the Spec PR card.</p>
+          <p className="text-muted-foreground">
+            Earlier result: {v.result} · Tests: {v.tests}
+          </p>
+        </>
+      )}
       {v.notes && <p className="break-words text-muted-foreground">{v.notes}</p>}
       {dirty.length > 0 && (
         <ul aria-label="Files left uncommitted" className="space-y-0.5 font-mono text-xs">

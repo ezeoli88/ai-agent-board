@@ -3,19 +3,19 @@
 import { useEffect } from 'react'
 import { useRouter } from '@tanstack/react-router'
 import { useRepos } from '@/features/repos/hooks/use-repos'
+import { useRepoStore } from '@/features/repos/stores/repo-store'
 
 export default function HomePage() {
   const router = useRouter()
-  const { data: repos, isLoading } = useRepos()
+  const { data: repos, isPending } = useRepos()
+  const selectedRepoId = useRepoStore((s) => s.selectedRepoId)
 
   useEffect(() => {
-    if (isLoading) return
-    if (!repos || repos.length === 0) {
-      router.navigate({ to: '/repos' })
-    } else {
-      router.navigate({ to: '/board' })
-    }
-  }, [repos, isLoading, router])
+    if (isPending) return
+    // Without a list (the request failed) the selected repo still counts
+    const hasRepo = repos ? repos.length > 0 : selectedRepoId !== null
+    router.navigate({ to: hasRepo ? '/board' : '/repos' })
+  }, [repos, isPending, selectedRepoId, router])
 
   return (
     <div className="flex min-h-screen items-center justify-center">

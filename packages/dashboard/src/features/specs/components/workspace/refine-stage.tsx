@@ -5,8 +5,9 @@ import { Button } from '@/components/ui/button'
 import { useRefineSpec } from '../../hooks/use-spec-actions'
 import { useIsUploadingSpecAttachments } from '../../hooks/use-spec-attachments'
 import { useSpecSSE } from '../../hooks/use-spec-sse'
+import { useTextEdit } from '../../hooks/use-text-edit'
 import { lastErrorMessage } from '../../lib/run-log'
-import { documentMark, getListHint, isBriefReady, isNotStarted } from '../../lib/stage'
+import { documentMark, getListHint, isNotStarted } from '../../lib/stage'
 import { BriefChecklist } from './brief-checklist'
 import { BriefReview } from './brief-review'
 import { PreviousSpec } from './previous-spec'
@@ -20,7 +21,8 @@ interface RefineStageProps extends StageTabProps {
 
 /**
  * Panel of the `refine` stage: the conversation, next to what the agent still
- * needs to know or, once it is ready, the brief to confirm.
+ * needs to know or, once there is one, the brief. A brief stays there while the
+ * agent asks about it, and can be confirmed when nothing is open (`isBriefReady`).
  */
 export function RefineStage({ spec, tab, onTabChange }: RefineStageProps) {
   const refine = useRefineSpec()
@@ -28,6 +30,9 @@ export function RefineStage({ spec, tab, onTabChange }: RefineStageProps) {
   // The stream reports status/complete/error and invalidates the detail and
   // the lists, so the new question or brief shows up without a reload.
   const { logs } = useSpecSSE({ specId: spec.id, status: spec.status })
+  const edit = useTextEdit(spec.brief ?? '')
+  // While the agent runs, the same actions are blocked for that reason.
+  const hasUnsavedEdit = edit.hasUnsavedChanges && spec.status !== 'generating'
 
   const notStarted = isNotStarted(spec)
   const canRetry = spec.status === 'failed' || spec.status === 'cancelled'
@@ -45,7 +50,14 @@ export function RefineStage({ spec, tab, onTabChange }: RefineStageProps) {
           <p className="max-h-24 overflow-y-auto text-sm break-words text-destructive">{failureReason}</p>
         )}
       </div>
-      <Button type="button" size="sm" disabled={refine.isPending || isUploading} onClick={run}>
+      <Button
+        type="button"
+        size="sm"
+        disabled={refine.isPending || isUploading || hasUnsavedEdit}
+        // The reason is in the conversation, right below this notice.
+        aria-describedby={hasUnsavedEdit ? 'chat-blocked-reason' : undefined}
+        onClick={run}
+      >
         {notStarted ? 'Clarify idea' : 'Retry'}
       </Button>
     </div>
@@ -63,12 +75,13 @@ export function RefineStage({ spec, tab, onTabChange }: RefineStageProps) {
           logs={logs}
           notice={runNotice}
           isStarting={refine.isPending}
+          hasUnsavedEdit={hasUnsavedEdit}
           onOpenBrief={openDocument}
         />
       )}
       document={
-        isBriefReady(spec) ? (
-          <BriefReview spec={spec} />
+        spec.brief?.trim() || edit.isOpen ? (
+          <BriefReview spec={spec} edit={edit} />
         ) : (
           <PaneScroll aria-label="Brief details" className="space-y-6">
             <BriefChecklist state={spec.brief_state} />

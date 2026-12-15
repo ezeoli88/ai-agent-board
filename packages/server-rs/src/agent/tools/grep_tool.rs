@@ -3,6 +3,7 @@
 //! Uses `regex_lite` + `walkdir` instead of `grep-*` crates to save ~2MB binary size.
 
 use super::ToolResult;
+use crate::utils::truncate;
 use regex_lite::Regex;
 use serde_json::Value;
 use std::path::Path;
@@ -136,7 +137,7 @@ pub async fn execute(args: Value, cwd: &Path) -> ToolResult {
     let output = results.join("\n");
     let max_len = 10_000;
     if output.len() > max_len {
-        ToolResult::ok(format!("{}...(truncated)", &output[..max_len]))
+        ToolResult::ok(format!("{}...(truncated)", truncate(&output, max_len)))
     } else {
         ToolResult::ok(output)
     }
@@ -167,4 +168,22 @@ fn collect_files(dir: &Path, include: Option<&str>) -> Vec<String> {
         })
         .map(|e| e.path().to_string_lossy().to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn long_output_is_cut_between_letters() {
+        let dir = std::env::temp_dir().join(format!("agent-board-grep-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // After `a.txt:1: `, byte 10,000 is inside a `ñ`.
+        std::fs::write(dir.join("a.txt"), "ñ".repeat(6_000)).unwrap();
+
+        let result = execute(serde_json::json!({ "pattern": "ñ" }), &dir).await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result.content, format!("a.txt:1: {}...(truncated)", "ñ".repeat(4_995)));
+    }
 }

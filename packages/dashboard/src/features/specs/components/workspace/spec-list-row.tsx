@@ -44,7 +44,7 @@ export function SpecListRow({ spec, selected, onSelect }: SpecListRowProps) {
         selected && 'border-border bg-muted',
       )}
     >
-      <span className="line-clamp-2 text-sm font-medium leading-tight text-foreground">{title}</span>
+      <span className="line-clamp-2 wrap-anywhere text-sm font-medium leading-tight text-foreground">{title}</span>
       <span className="flex items-center justify-between gap-2 text-xs">
         <span className={TONE_CLASSES[hint.tone]}>{hint.text}</span>
         <span className="shrink-0 text-muted-foreground">{formatRelativeTime(spec.updated_at)}</span>

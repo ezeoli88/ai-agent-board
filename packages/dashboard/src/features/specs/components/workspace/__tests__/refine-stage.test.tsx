@@ -19,7 +19,9 @@ function latestEventSource() {
   return instances[instances.length - 1]
 }
 
-const answered = [{ role: 'agent' as const, content: 'Q?', at: '2026-12-11T09:00:00Z' }]
+const asked = [{ role: 'agent' as const, content: 'Q?', at: '2026-12-11T09:00:00Z' }]
+/** How a conversation ends that led to a brief. */
+const answered = [...asked, { role: 'user' as const, content: 'A', at: '2026-12-11T09:01:00Z' }]
 
 /** The stage with its tab state, which lives in the panel around it. */
 function Stage({ spec }: { spec: Spec }) {
@@ -109,24 +111,21 @@ describe('RefineStage', () => {
     }
   })
 
-  it('shows the checklist next to the chat until the brief is ready', () => {
-    // A brief with a category still open cannot be confirmed yet.
+  it('shows the checklist next to the chat until there is a brief', () => {
     const spec = createMockSpec({
       status: 'ready',
-      brief: '# Draft brief',
       brief_state: createBriefState({ constraints: 'ambiguous' }),
-      refine_messages: answered,
+      refine_messages: asked,
     })
     renderWithProviders(<Stage spec={spec} />)
     expect(within(briefPane()).getByRole('heading', { name: 'Brief checklist' })).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'Draft brief' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Confirm and write spec' })).not.toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Brief' })).toBeInTheDocument()
   })
 
   describe('when the brief is ready', () => {
-    const asking = createMockSpec({ status: 'ready', refine_messages: answered })
-    const briefReady: Spec = { ...asking, brief: '# Brief', brief_state: createBriefState() }
+    const asking = createMockSpec({ status: 'ready', refine_messages: asked })
+    const briefReady: Spec = { ...asking, refine_messages: answered, brief: '# Brief', brief_state: createBriefState() }
     const finding = { file: 'notes.md', kind: 'api_key', excerpt: 'sk-live-abc…', action: 'redact' }
 
     it('shows it in place of the checklist', () => {
@@ -163,6 +162,15 @@ describe('RefineStage', () => {
       renderWithProviders(<Stage spec={{ ...briefReady, brief_state }} />)
       expect(within(briefPane()).getByRole('heading', { name: 'Security warnings' })).toBeInTheDocument()
       expect(within(briefPane()).getByText('notes.md')).toBeInTheDocument()
+    })
+
+    it('stays there when the agent asks a question about it, and the chat is where to go on', () => {
+      renderWithProviders(<Stage spec={{ ...briefReady, refine_messages: [...answered, ...asked] }} />)
+      expect(within(briefPane()).getByRole('heading', { name: 'Brief' })).toBeInTheDocument()
+      expect(within(briefPane()).getByRole('button', { name: 'Confirm and write spec' })).toBeDisabled()
+      expect(screen.getByRole('tab', { name: 'Brief' })).toBeInTheDocument()
+      expect(screen.queryByText(/^The brief is ready\./)).not.toBeInTheDocument()
+      expect(within(chatPane()).getByPlaceholderText('Answer the agent…')).toBeEnabled()
     })
 
     it('stays on the right with its actions disabled while the agent reworks it', () => {
@@ -262,5 +270,112 @@ describe('RefineStage', () => {
   it('has no previous spec panel without earlier spec text', () => {
     renderWithProviders(<Stage spec={createMockSpec({ status: 'draft' })} />)
     expect(screen.queryByRole('button', { name: /previous spec/i })).not.toBeInTheDocument()
+  })
+
+  describe('with an edit of the brief open', () => {
+    const REASON = 'Save or cancel your edit of the brief first.'
+    const ready = createMockSpec({
+      status: 'ready',
+      refine_messages: answered,
+      brief: '# Brief',
+      brief_state: createBriefState(),
+    })
+
+    const chatBox = () => screen.getByRole('textbox', { name: 'Your answer' })
+    const send = () => screen.getByRole('button', { name: 'Send answer' })
+    const editor = () => screen.getByRole('textbox', { name: 'Brief' })
+
+    /** Opens the editor and adds to its text. */
+    async function editBrief(user: ReturnType<typeof userEvent.setup>) {
+      await user.click(screen.getByRole('button', { name: 'Edit' }))
+      await user.type(editor(), ' edited')
+    }
+
+    it('holds the chat message back, and keeps it, until the edit is closed', async () => {
+      const sendFeedback = vi.spyOn(specsApi, 'sendFeedback').mockResolvedValue({ status: 'agent_resumed' })
+      const user = userEvent.setup()
+      renderWithProviders(<Stage spec={ready} />)
+      await user.type(chatBox(), 'Use Stripe')
+      await user.click(screen.getByRole('button', { name: 'Edit' }))
+      // Open, but nothing to lose.
+      expect(send()).toBeEnabled()
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument()
+
+      await user.type(editor(), ' edited')
+      expect(send()).toBeDisabled()
+      expect(send()).toHaveAccessibleDescription(REASON)
+      expect(chatBox()).toHaveAccessibleDescription(REASON)
+      await user.type(chatBox(), ' please{Enter}')
+      expect(sendFeedback).not.toHaveBeenCalled()
+      expect(chatBox()).toHaveValue('Use Stripe please')
+
+      await user.click(screen.getByRole('button', { name: 'Cancel' }))
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument()
+      await user.type(chatBox(), '{Enter}')
+      await waitFor(() => expect(sendFeedback).toHaveBeenCalledWith('spec-1', 'Use Stripe please'))
+    })
+
+    it.each<Spec['status']>(['failed', 'cancelled'])('blocks Retry of a %s run and says why', async (status) => {
+      const user = userEvent.setup()
+      renderWithProviders(<Stage spec={{ ...ready, status }} />)
+      const retry = () => screen.getByRole('button', { name: 'Retry' })
+      expect(retry()).toBeEnabled()
+
+      await editBrief(user)
+      expect(retry()).toBeDisabled()
+      expect(retry()).toHaveAccessibleDescription(REASON)
+      // One line for Retry and the answer box, which are next to each other.
+      expect(screen.getAllByText(REASON)).toHaveLength(1)
+
+      await user.click(screen.getByRole('button', { name: 'Cancel' }))
+      expect(retry()).toBeEnabled()
+      expect(retry()).not.toHaveAccessibleDescription()
+    })
+
+    // The user opened the editor, sent a message, and wrote while the agent worked.
+    it('can be saved when the agent answers with a question, and then the chat can be used', async () => {
+      const saves: unknown[] = []
+      const sendFeedback = vi.spyOn(specsApi, 'sendFeedback').mockResolvedValue({ status: 'agent_resumed' })
+      server.use(
+        http.put('*/api/specs/spec-1/brief', async ({ request }) => {
+          saves.push(await request.json())
+          return HttpResponse.json(ready)
+        }),
+      )
+      const user = userEvent.setup()
+      const { rerender } = renderWithProviders(<Stage spec={ready} />)
+      await user.click(screen.getByRole('button', { name: 'Edit' }))
+      rerender(<Stage spec={{ ...ready, status: 'generating' }} />)
+      await user.type(editor(), ' edited')
+      // The edit cannot be saved or cancelled until the run ends.
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument()
+
+      const asking: Spec = {
+        ...ready,
+        refine_messages: [...ready.refine_messages, { role: 'agent', content: 'Q2?', at: '2026-12-11T09:02:00Z' }],
+      }
+      rerender(<Stage spec={asking} />)
+      expect(editor()).toHaveValue('# Brief edited')
+      expect(send()).toHaveAccessibleDescription(REASON)
+      expect(screen.getByRole('button', { name: 'Confirm and write spec' })).toBeDisabled()
+
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(saves).toEqual([{ brief: '# Brief edited' }]))
+      rerender(<Stage spec={{ ...asking, brief: '# Brief edited' }} />)
+      expect(await screen.findByRole('heading', { name: 'Brief edited' })).toBeInTheDocument()
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument()
+
+      await user.type(chatBox(), 'EUR{Enter}')
+      await waitFor(() => expect(sendFeedback).toHaveBeenCalledWith('spec-1', 'EUR'))
+    })
+
+    it('keeps it when the user goes to another tab and back', async () => {
+      const user = userEvent.setup()
+      renderWithProviders(<Stage spec={ready} />)
+      await editBrief(user)
+      await user.click(screen.getByRole('tab', { name: /^Brief/ }))
+      await user.click(screen.getByRole('tab', { name: 'Chat' }))
+      expect(editor()).toHaveValue('# Brief edited')
+    })
   })
 })

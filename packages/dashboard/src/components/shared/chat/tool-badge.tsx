@@ -21,16 +21,37 @@ function getToolIcon(name: string) {
   return Terminal
 }
 
+/**
+ * Tools whose summary is a path, in lower case. The names differ between agents.
+ * Any other summary shows whole: in a command, a search pattern or a URL, what
+ * follows the last slash says something else (`git status 2>/dev/null`).
+ */
+const PATH_TOOLS = new Set([
+  // Claude Code, and Copilot with `create` and `delete`
+  'read', 'edit', 'multiedit', 'write', 'ls', 'create', 'delete',
+  // Antigravity. Its `grep_search` reports the folder it searches.
+  'view_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'list_dir', 'grep_search',
+  // The server's own API runner
+  'read_file', 'write_file', 'edit_file', 'list_directory',
+])
+
+/** The summary without the folders that only take up space. */
+function shortenSummary({ name, summary, status }: ToolActivityEvent): string {
+  // The summary of a failed call can be its error message.
+  if (PATH_TOOLS.has(name.toLowerCase()) && status !== 'error') {
+    return summary
+      .replace(/^.*[/\\]worktrees[/\\][^/\\]+[/\\]/, '') // strip worktree prefix
+      .replace(/^.*[/\\](?=[^/\\]+$)/, '') // for single file, keep just filename
+  }
+  // On Windows, Codex runs each command with the full path of PowerShell, in quotes.
+  return summary.replace(/^"[a-z]:\\[^"]*\\([^"\\]+\.exe)"/i, '$1')
+}
+
 export function ToolBadge({ activity }: { activity: ToolActivityEvent }) {
   const Icon = getToolIcon(activity.name)
   const displayName = activity.name || 'Tool'
 
-  // Clean up summary: remove long absolute paths, keep just the meaningful part
-  const cleanSummary = activity.summary
-    ? activity.summary
-        .replace(/^.*[/\\]worktrees[/\\][^/\\]+[/\\]/, '') // strip worktree prefix
-        .replace(/^.*[/\\](?=[^/\\]+$)/, '') // for single file, keep just filename
-    : ''
+  const shortSummary = shortenSummary(activity)
 
   return (
     <div className="flex items-center py-0.5">
@@ -48,8 +69,10 @@ export function ToolBadge({ activity }: { activity: ToolActivityEvent }) {
           <Icon className="size-3 shrink-0" />
         )}
         <span className="font-medium text-zinc-200 dark:text-zinc-700">{displayName}</span>
-        {cleanSummary && (
-          <span className="truncate max-w-[300px] text-zinc-400 dark:text-zinc-500">{cleanSummary}</span>
+        {shortSummary && (
+          <span title={activity.summary} className="truncate max-w-[300px] text-zinc-400 dark:text-zinc-500">
+            {shortSummary}
+          </span>
         )}
       </Badge>
     </div>

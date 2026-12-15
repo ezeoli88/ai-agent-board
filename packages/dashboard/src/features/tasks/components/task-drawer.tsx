@@ -82,7 +82,7 @@ export function TaskDrawer() {
     <Sheet open={isOpen} onOpenChange={handleOpenChange}>
       <SheetContent
         side="right"
-        className="sm:!max-w-none w-full flex flex-col p-0 gap-0"
+        className="max-w-full sm:max-w-full flex flex-col p-0 gap-0"
         style={{ width: widthPx }}
       >
         {/* Resize handle on the left edge */}
@@ -118,9 +118,14 @@ export function TaskDrawer() {
               <TaskActions task={task} variant="compact" />
             </div>
 
-            {/* Spec chain details (commit, files, branch, verification) */}
+            {/* Spec chain details (commit, files, branch, conflicts, verification): they scroll, to leave room for the chat */}
             {task.kind !== 'standard' && (
-              <div className="px-4 py-3 border-b flex-shrink-0">
+              <div
+                role="region"
+                aria-label="Spec details"
+                tabIndex={0}
+                className="px-4 py-3 border-b flex-shrink-0 max-h-[50vh] overflow-y-auto"
+              >
                 <SpecTaskInfo task={task} />
               </div>
             )}

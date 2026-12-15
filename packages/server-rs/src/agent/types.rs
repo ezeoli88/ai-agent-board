@@ -51,6 +51,17 @@ impl AgentType {
     pub fn is_api_based(&self) -> bool {
         matches!(self, Self::MiniMax)
     }
+
+    /// Whether an agent of this type takes the user's messages while it works. A
+    /// CLI does when its stdin stays open after the prompt
+    /// ([`CLICommand::close_stdin_after_prompt`]); the API runner reads them
+    /// between turns.
+    pub fn takes_messages(&self) -> bool {
+        match self {
+            Self::Copilot | Self::MiniMax => true,
+            Self::ClaudeCode | Self::Codex | Self::Gemini => false,
+        }
+    }
 }
 
 impl fmt::Display for AgentType {

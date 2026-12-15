@@ -1,22 +1,23 @@
 'use client'
 
-import { useState } from 'react'
 import { Loader2, Send } from 'lucide-react'
-import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Markdown } from '@/components/shared/markdown'
 import { cn } from '@/lib/utils'
-import { useSpecFeedback } from '../../hooks/use-spec-actions'
-import { specKeys } from '../../hooks/query-keys'
+import { useDraftText } from '@/stores/draft-store'
+import { useIsSendingSpecFeedback, useSpecFeedback } from '../../hooks/use-spec-actions'
 import { useChatScroll } from '../../hooks/use-chat-scroll'
 import { getListHint } from '../../lib/stage'
 import type { Spec } from '../../types'
 import { PaneScroll } from './stage-panes'
+import { UnsavedEditReason } from './unsaved-edit-reason'
 
 interface AdjustConversationProps {
   spec: Spec
+  /** Holds the message back: the agent rewrites the spec, and an edit of it would be lost. */
+  hasUnsavedEdit?: boolean
   /** Brings the spec to the front where only one pane fits. */
   onOpenSpec: () => void
 }
@@ -25,29 +26,24 @@ interface AdjustConversationProps {
  * Chat to ask for changes after generation. Each message makes the agent
  * regenerate the spec and tasks; its turns are short notes in `generate_messages`.
  */
-export function AdjustConversation({ spec, onOpenSpec }: AdjustConversationProps) {
-  const [message, setMessage] = useState('')
-  const queryClient = useQueryClient()
+export function AdjustConversation({ spec, hasUnsavedEdit = false, onOpenSpec }: AdjustConversationProps) {
+  const message = useDraftText(`spec-adjust:${spec.id}`)
   const feedback = useSpecFeedback()
+  const isSending = useIsSendingSpecFeedback(spec.id)
 
   const isWorking = spec.status === 'generating'
-  const canSend = message.trim().length > 0 && !isWorking && !feedback.isPending
+  const canSend = message.text.trim().length > 0 && !isWorking && !hasUnsavedEdit && !isSending
+  const blockedReasonId = hasUnsavedEdit ? 'chat-blocked-reason' : undefined
 
   const listRef = useChatScroll(spec.generate_messages.length, isWorking)
 
   const submit = () => {
     if (!canSend) return
-    feedback.mutate(
-      { id: spec.id, message: message.trim() },
-      {
-        onSuccess: () => {
-          setMessage('')
-          // useSpecFeedback does not invalidate on its own
-          queryClient.invalidateQueries({ queryKey: specKeys.detail(spec.id) })
-          queryClient.invalidateQueries({ queryKey: specKeys.lists() })
-        },
-        onError: (err) => toast.error(err.message),
-      },
+    // The promise, because the message takes the spec to another stage, and TanStack
+    // Query skips the callbacks of `mutate` once this is unmounted.
+    feedback.mutateAsync({ id: spec.id, message: message.text.trim() }).then(
+      () => message.removeSent(message.text),
+      (err: Error) => toast.error(err.message),
     )
   }
 
@@ -71,7 +67,7 @@ export function AdjustConversation({ spec, onOpenSpec }: AdjustConversationProps
                   {m.role === 'user' ? (
                     <p className="whitespace-pre-wrap break-words">{m.content}</p>
                   ) : (
-                    <Markdown content={m.content} />
+                    <Markdown content={m.content} lineBreaks />
                   )}
                 </div>
               </li>
@@ -98,10 +94,11 @@ export function AdjustConversation({ spec, onOpenSpec }: AdjustConversationProps
             Agent is working…
           </p>
         )}
+        {hasUnsavedEdit && <UnsavedEditReason id="chat-blocked-reason" document="spec" />}
         <div className="flex gap-2">
           <Textarea
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
+            value={message.text}
+            onChange={(e) => message.change(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
@@ -110,7 +107,10 @@ export function AdjustConversation({ spec, onOpenSpec }: AdjustConversationProps
             }}
             placeholder="Ask for changes…"
             aria-label="Ask for changes"
+            aria-describedby={blockedReasonId}
             disabled={isWorking}
+            // What is on its way stays here, and cannot change, until the server has it.
+            readOnly={isSending}
             rows={1}
             className="max-h-32 min-h-10 resize-none text-sm"
           />
@@ -118,11 +118,12 @@ export function AdjustConversation({ spec, onOpenSpec }: AdjustConversationProps
             type="button"
             size="icon"
             aria-label="Send message"
+            aria-describedby={blockedReasonId}
             className="shrink-0 self-end"
             disabled={!canSend}
             onClick={submit}
           >
-            {feedback.isPending ? (
+            {isSending ? (
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             ) : (
               <Send className="h-4 w-4" aria-hidden="true" />

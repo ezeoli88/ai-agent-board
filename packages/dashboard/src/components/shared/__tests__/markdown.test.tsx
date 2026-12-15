@@ -56,4 +56,40 @@ describe('Markdown', () => {
     expect(container.querySelector('img')).toBeNull()
     expect(screen.getByText('hello')).toBeInTheDocument()
   })
+
+  it('joins the lines of a paragraph by default, since a document may be hard-wrapped', () => {
+    const { container } = render(<Markdown content={'A long sentence that\ngoes on.'} />)
+
+    expect(container.querySelector('br')).toBeNull()
+  })
+
+  describe('with lineBreaks', () => {
+    /** The HTML inside the wrapper, without the newlines between tags, which do not show. */
+    function html(content: string): string {
+      const { container } = render(<Markdown content={content} lineBreaks />)
+      return container.firstElementChild!.innerHTML.replace(/>\n/g, '>')
+    }
+
+    it('shows each single newline as a line break', () => {
+      expect(html('Which one?\nA) **Email**\r\nB) In-app\n\nPick one.')).toBe(
+        '<p>Which one?<br>A) <strong>Email</strong><br>B) In-app</p><p>Pick one.</p>',
+      )
+    })
+
+    it('does not double a hard break', () => {
+      expect(html('One  \nTwo\\\nThree')).toBe('<p>One<br>Two<br>Three</p>')
+    })
+
+    it('breaks the lines inside a list item, and not between items', () => {
+      expect(html('- One\n  more\n- Two')).toBe('<ul><li>One<br>more</li><li>Two</li></ul>')
+    })
+
+    it('leaves tables and code as they are', () => {
+      expect(html('| a |\n|---|\n| 1 |')).not.toContain('<br>')
+      expect(html('Run `npm\ntest`')).toBe('<p>Run <code>npm test</code></p>')
+      const { container } = render(<Markdown content={'```\na\n\nb\n```'} lineBreaks />)
+      expect(container.querySelector('pre')!.textContent).toBe('a\n\nb\n')
+      expect(container.querySelector('br')).toBeNull()
+    })
+  })
 })

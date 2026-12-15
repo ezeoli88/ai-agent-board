@@ -167,7 +167,7 @@ describe('TaskDiff', () => {
     })
 
     expect(
-      screen.getByText('This task has not made any code changes yet.'),
+      screen.getByText('No code changes are recorded for this task.'),
     ).toBeInTheDocument()
   })
 

@@ -5,23 +5,11 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { useOpenEditor } from '../hooks/use-open-editor'
 import { useResolveConflicts } from '../hooks/use-resolve-conflicts'
+import { parseConflictFiles } from '../utils/conflict-files'
 import type { Task } from '../types'
 
 interface MergeConflictsProps {
   task: Task
-}
-
-function parseConflictFiles(raw: string | null | undefined): string[] {
-  if (!raw) return []
-  try {
-    const parsed = JSON.parse(raw)
-    if (Array.isArray(parsed)) {
-      return parsed.filter((f): f is string => typeof f === 'string')
-    }
-    return []
-  } catch {
-    return []
-  }
 }
 
 export function MergeConflicts({ task }: MergeConflictsProps) {

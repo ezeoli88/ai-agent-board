@@ -1,17 +1,20 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::RwLock;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::agent::sdd_output::{
     parse_generate_result, parse_refine_result, parse_task_verdict, parse_validate_result, verdict_failure_message,
     GenerateResult, RefineResult, TaskVerdict, ValidateResult, VerdictResult, VerdictTests,
 };
-use crate::agent::{AgentEntityContext, APIAgentRunner, APIRunnerOptions, CLIAgentRunner, CLIRunnerOptions};
+use crate::agent::{
+    AgentEntityContext, AgentType, APIAgentRunner, APIRunnerOptions, CLIAgentRunner, CLIRunnerOptions,
+};
 use crate::db::Database;
 use crate::error::AppError;
 use crate::models::sdd::SpecStage;
@@ -54,6 +57,7 @@ pub struct AgentLogEntry {
 #[allow(dead_code)]
 struct AgentTracking {
     task_id: String,
+    agent_type: AgentType,
     started_at: Instant,
     timeout_at: Instant,
     warning_sent: bool,
@@ -61,6 +65,14 @@ struct AgentTracking {
     cancel_token: tokio_util::sync::CancellationToken,
     /// Feedback sender shared with the runner.
     feedback_tx: tokio::sync::mpsc::Sender<String>,
+    /// Fired when the agent is no longer tracked: its run is over.
+    ended: CancellationToken,
+}
+
+impl Drop for AgentTracking {
+    fn drop(&mut self) {
+        self.ended.cancel();
+    }
 }
 
 /// Internal enum for the spawned task to own the runner.
@@ -73,6 +85,49 @@ enum RunnerKind {
 pub enum RunnerOptions {
     CLI(CLIRunnerOptions),
     API(APIRunnerOptions),
+}
+
+impl RunnerOptions {
+    fn agent_type(&self) -> &AgentType {
+        match self {
+            Self::CLI(options) => &options.agent_type,
+            Self::API(options) => &options.agent_type,
+        }
+    }
+}
+
+/// What the chat says when the agent got running just before the message's own
+/// start, which had been accepted (see [`AgentService::hand_to_running_agent`]).
+const MESSAGE_NOT_DELIVERED: &str = "Your last message did not reach the agent: it had just started, and it can't take messages while it works. Wait for it to finish, or cancel it, and then send the message again.";
+
+/// The start of a standard task's agent, from the moment its task is marked
+/// `planning` ([`AgentService::begin_start`]) until its agent runs. Preparing it
+/// takes a while, and there is no agent to cancel yet.
+#[derive(Clone, Default)]
+pub(crate) struct PendingStart {
+    /// Fired when the user cancels or deletes the task, or starts it again.
+    canceled: CancellationToken,
+    /// Shared by the starts of one task, which work in the same worktree: held
+    /// by the one that prepares it.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// Whether the agent is to do the task itself, and not only what the
+    /// messages ask.
+    pub(crate) first_run: bool,
+    /// The user's messages for the agent, oldest first.
+    pub(crate) messages: Vec<String>,
+}
+
+impl PendingStart {
+    pub(crate) fn is_canceled(&self) -> bool {
+        self.canceled.is_cancelled()
+    }
+
+    fn ensure_wanted(&self) -> Result<(), AppError> {
+        if self.is_canceled() {
+            return Err(AppError::Conflict("The start of the agent was canceled.".to_string()));
+        }
+        Ok(())
+    }
 }
 
 /// Test-only record of one agent start the service captured instead of
@@ -134,6 +189,15 @@ pub struct AgentService {
     db: Option<Database>,
     /// Told about every run that ended, once it is no longer active.
     run_finished: Option<tokio::sync::mpsc::UnboundedSender<AgentEntityContext>>,
+    /// The specs whose running chain the user asked to stop
+    /// (`spec_chain::request_stop`). A request stays until the chain runs again.
+    stop_requests: std::sync::Mutex<HashSet<String>>,
+    /// The last start of each standard task's agent, by task ID, until its agent
+    /// runs.
+    starts: std::sync::Mutex<HashMap<String, PendingStart>>,
+    /// The messages that the last run of each standard task's agent started with,
+    /// by task ID, for the retry of a run that fails.
+    run_messages: std::sync::Mutex<HashMap<String, Vec<String>>>,
     /// Test-only: `Some` once [`Self::capture_starts_for_test`] was called;
     /// every start is then recorded here instead of run.
     #[cfg(test)]
@@ -150,6 +214,9 @@ impl AgentService {
             data_emitter,
             db: None,
             run_finished: None,
+            stop_requests: std::sync::Mutex::new(HashSet::new()),
+            starts: std::sync::Mutex::new(HashMap::new()),
+            run_messages: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             captured_starts: std::sync::Mutex::new(None),
         }
@@ -176,7 +243,24 @@ impl AgentService {
         entity_context: AgentEntityContext,
         options: RunnerOptions,
     ) -> Result<(), AppError> {
+        self.start_pending(&PendingStart::default(), entity_context, options).await
+    }
+
+    /// [`Self::start_agent`] for a start the user can cancel: an error, with no
+    /// agent started, once `start` was canceled.
+    ///
+    /// `start` is checked under the lock that registers the agent. Whoever cancels
+    /// fires it first ([`Self::cancel_start`]) and looks for an agent next
+    /// ([`Self::cancel_agent`]), so a cancel that this check misses finds the agent.
+    pub(crate) async fn start_pending(
+        &self,
+        start: &PendingStart,
+        entity_context: AgentEntityContext,
+        options: RunnerOptions,
+    ) -> Result<(), AppError> {
         let entity_id = entity_context.entity_id().to_string();
+        let agent_type = options.agent_type().clone();
+        start.ensure_wanted()?;
 
         // Check if agent is already running
         {
@@ -192,8 +276,10 @@ impl AgentService {
 
         #[cfg(test)]
         {
-            if self.capture_start(&entity_context, &options) {
-                self.track_for_test(&entity_id).await;
+            if self.captured_starts.lock().expect("captured starts lock").is_some() {
+                self.begin_run(&entity_id, start)?;
+                self.capture_start(&entity_context, &options);
+                self.track_agent_for_test(&entity_id, agent_type).await;
                 return Ok(());
             }
         }
@@ -242,15 +328,18 @@ impl AgentService {
         // Store tracking metadata
         {
             let mut agents = self.active_agents.write().await;
+            self.begin_run(&entity_id, start)?;
             agents.insert(
                 entity_id.clone(),
                 AgentTracking {
                     task_id: entity_id.clone(),
+                    agent_type,
                     started_at: now,
                     timeout_at,
                     warning_sent: false,
                     cancel_token: cancel_token.clone(),
                     feedback_tx,
+                    ended: CancellationToken::new(),
                 },
             );
         }
@@ -270,14 +359,14 @@ impl AgentService {
                 RunnerKind::CLI(mut runner) => runner.run(&sse).await,
                 RunnerKind::API(mut runner) => runner.run(&sse).await,
             };
-            // Only `cancel_agent` fires the token: the user canceled the run.
-            let canceled = cancel_token.is_cancelled();
 
             match &entity_context_bg {
                 AgentEntityContext::Task { task_id } => {
-                    handle_task_completion(&result, task_id, canceled, &workspace_path, &sse, &data_emitter, &db).await;
+                    handle_task_completion(&result, task_id, &cancel_token, &workspace_path, &sse, &data_emitter, &db)
+                        .await;
                 }
                 AgentEntityContext::Spec { spec_id } => {
+                    let result = result.map(|run| without_plan_dir(run, &workspace_path, spec_id));
                     handle_spec_completion(&result, spec_id, &sse, &db).await;
                 }
             }
@@ -309,35 +398,32 @@ impl AgentService {
         Ok(())
     }
 
-    /// Test-only: tracks an agent for `entity_id` without running anything, as
-    /// if an earlier run were still going, so `is_running` is true and
+    /// Test-only: tracks an agent (Claude Code) for `entity_id` without running
+    /// anything, as if an earlier run were still going, so `is_running` is true and
     /// `start_agent` refuses a second run.
     #[cfg(test)]
     pub(crate) async fn track_for_test(&self, entity_id: &str) {
+        self.track_agent_for_test(entity_id, AgentType::ClaudeCode).await;
+    }
+
+    /// Test-only: [`Self::track_for_test`] for an agent of another type.
+    #[cfg(test)]
+    async fn track_agent_for_test(&self, entity_id: &str, agent_type: AgentType) {
         let (feedback_tx, _) = tokio::sync::mpsc::channel(1);
         let now = Instant::now();
         self.active_agents.write().await.insert(
             entity_id.to_string(),
             AgentTracking {
                 task_id: entity_id.to_string(),
+                agent_type,
                 started_at: now,
                 timeout_at: now + DEFAULT_TIMEOUT,
                 warning_sent: false,
                 cancel_token: tokio_util::sync::CancellationToken::new(),
                 feedback_tx,
+                ended: CancellationToken::new(),
             },
         );
-    }
-
-    /// Test-only: whether a cancel was requested for the agent tracked for
-    /// `entity_id` (its cancel token fired).
-    #[cfg(test)]
-    pub(crate) async fn cancel_requested_for_test(&self, entity_id: &str) -> bool {
-        self.active_agents
-            .read()
-            .await
-            .get(entity_id)
-            .is_some_and(|agent| agent.cancel_token.is_cancelled())
     }
 
     /// Test-only: forgets the agent tracked for `entity_id`, as a run's end
@@ -345,6 +431,25 @@ impl AgentService {
     #[cfg(test)]
     pub(crate) async fn untrack_for_test(&self, entity_id: &str) {
         self.active_agents.write().await.remove(entity_id);
+    }
+
+    /// Test-only: ends the captured run of the standard task `task_id`, well or
+    /// not, as its runner would, and stops tracking it.
+    #[cfg(test)]
+    pub(crate) async fn end_run_for_test(&self, db: &Database, task_id: &str, success: bool) {
+        let cancel_token = self.active_agents.read().await[task_id].cancel_token.clone();
+        let cwd = self.captured_starts().pop().expect("a captured start").cwd;
+        let result = Ok(crate::agent::AgentRunResult {
+            success,
+            pr_url: None,
+            error: (!success).then(|| "Usage limit reached".to_string()),
+            summary: None,
+            changes_data: None,
+            final_text: None,
+        });
+        let db = Some(db.clone());
+        handle_task_completion(&result, task_id, &cancel_token, &cwd, &self.sse_emitter, &self.data_emitter, &db).await;
+        self.untrack_for_test(task_id).await;
     }
 
     /// Test-only: from now on `start_agent` spawns nothing. After its usual
@@ -366,16 +471,12 @@ impl AgentService {
         captured.clone().unwrap_or_default()
     }
 
-    /// Test-only: records the start when capturing; `false` otherwise.
+    /// Test-only: records the start when capturing.
     #[cfg(test)]
-    fn capture_start(&self, entity_context: &AgentEntityContext, options: &RunnerOptions) -> bool {
+    fn capture_start(&self, entity_context: &AgentEntityContext, options: &RunnerOptions) {
         let mut captured = self.captured_starts.lock().expect("captured starts lock");
-        match captured.as_mut() {
-            Some(starts) => {
-                starts.push(CapturedStart::new(entity_context, options));
-                true
-            }
-            None => false,
+        if let Some(starts) = captured.as_mut() {
+            starts.push(CapturedStart::new(entity_context, options));
         }
     }
 
@@ -425,6 +526,13 @@ impl AgentService {
         }
     }
 
+    /// Whether the agent that runs for `task_id` can't take messages while it works
+    /// ([`AgentType::takes_messages`]).
+    pub(crate) async fn refuses_messages(&self, task_id: &str) -> bool {
+        let agents = self.active_agents.read().await;
+        agents.get(task_id).is_some_and(|agent| !agent.agent_type.takes_messages())
+    }
+
     /// Cancels a running agent.
     pub async fn cancel_agent(&self, task_id: &str) -> Result<(), AppError> {
         let agents = self.active_agents.read().await;
@@ -437,6 +545,134 @@ impl AgentService {
                 "No active agent for task {task_id}"
             )))
         }
+    }
+
+    /// Whether the agent of `task_id` was canceled and its run is not over yet.
+    pub(crate) async fn cancel_requested(&self, task_id: &str) -> bool {
+        let agents = self.active_agents.read().await;
+        agents.get(task_id).is_some_and(|agent| agent.cancel_token.is_cancelled())
+    }
+
+    /// Begins a start of `task_id`'s agent, on the user's `message` or, without
+    /// one, on the task itself. Call it in the database call that marks the task
+    /// `planning`, and [`Self::cancel_start`] in the one that cancels or deletes it:
+    /// those calls go one at a time, so a cancel reaches the start it was made for,
+    /// and never a later one.
+    ///
+    /// It replaces an earlier start that has no agent yet (it is being prepared, or
+    /// it failed), and takes over what that one was asked, unless the user canceled
+    /// it. Without such a start, a task that is `failed` had a run that failed: this
+    /// one takes over what that run was asked.
+    pub(crate) fn begin_start(&self, task_id: &str, message: Option<String>, failed: bool) -> PendingStart {
+        let mut starts = self.starts.lock().expect("starts lock");
+        let mut start = PendingStart { first_run: message.is_none(), ..Default::default() };
+        if let Some(earlier) = starts.remove(task_id) {
+            if !earlier.is_canceled() {
+                start.first_run |= earlier.first_run;
+                start.messages = earlier.messages;
+                earlier.canceled.cancel();
+            }
+            start.turn = earlier.turn;
+        } else if failed {
+            let asked = self.run_messages.lock().expect("run messages lock");
+            start.messages = asked.get(task_id).cloned().unwrap_or_default();
+        }
+        start.messages.extend(message);
+        starts.insert(task_id.to_string(), start.clone());
+        start
+    }
+
+    /// [`Self::finish_start`] for a `start` whose own agent runs from now on. Keeps
+    /// its messages, in case the run fails.
+    fn begin_run(&self, task_id: &str, start: &PendingStart) -> Result<(), AppError> {
+        self.finish_start(task_id, start)?;
+        let mut asked = self.run_messages.lock().expect("run messages lock");
+        asked.insert(task_id.to_string(), start.messages.clone());
+        Ok(())
+    }
+
+    /// Forgets `start`, whose messages an agent has from now on: no later start
+    /// replaces it. An error once it was canceled or replaced.
+    fn finish_start(&self, task_id: &str, start: &PendingStart) -> Result<(), AppError> {
+        let mut starts = self.starts.lock().expect("starts lock");
+        start.ensure_wanted()?;
+        starts.remove(task_id);
+        Ok(())
+    }
+
+    /// Waits until no earlier start of the task is at work and the agent that the
+    /// user canceled is gone, or until `start` is canceled too. Hold the guard until
+    /// the agent runs or could not start.
+    pub(crate) async fn wait_for_turn(&self, task_id: &str, start: &PendingStart) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = match Arc::clone(&start.turn).try_lock_owned() {
+            Ok(turn) => turn,
+            Err(_) => {
+                self.log(task_id, "info", "Waiting for an earlier start of this task to end...", None).await;
+                Arc::clone(&start.turn).lock_owned().await
+            }
+        };
+        if start.is_canceled() {
+            return turn;
+        }
+        let canceled_agent = {
+            let agents = self.active_agents.read().await;
+            agents.get(task_id).filter(|agent| agent.cancel_token.is_cancelled()).map(|agent| agent.ended.clone())
+        };
+        if let Some(ended) = canceled_agent {
+            self.log(task_id, "info", "Waiting for the canceled agent to end...", None).await;
+            tokio::select! {
+                _ = ended.cancelled() => {}
+                _ = start.canceled.cancelled() => {}
+            }
+        }
+        turn
+    }
+
+    /// Sends the messages of `start` to the agent of `task_id`, if one runs: an
+    /// earlier start got it running just before this one began. When that agent
+    /// can't take them, the chat tells the user to send them again. Returns whether
+    /// one runs.
+    pub(crate) async fn hand_to_running_agent(&self, task_id: &str, start: &PendingStart) -> bool {
+        if !self.is_running(task_id).await {
+            return false;
+        }
+        if self.finish_start(task_id, start).is_err() || start.messages.is_empty() {
+            return true;
+        }
+        if self.refuses_messages(task_id).await {
+            warn!(task_id, "The agent had just started and can't take the user's message");
+            self.sse_emitter.emit_chat_message(task_id, "system", MESSAGE_NOT_DELIVERED).await;
+            return true;
+        }
+        for message in &start.messages {
+            let _ = self.send_feedback(task_id, message).await;
+        }
+        true
+    }
+
+    /// Cancels the start of `task_id`'s agent, if one is being prepared. Call
+    /// [`Self::cancel_agent`] next, for the agent that already started.
+    pub(crate) fn cancel_start(&self, task_id: &str) {
+        if let Some(start) = self.starts.lock().expect("starts lock").get(task_id) {
+            start.canceled.cancel();
+        }
+    }
+
+    /// Keeps the request to stop the chain of `spec_id`, for the chain driver to
+    /// see before its next step and once an agent of it started.
+    pub(crate) fn request_stop(&self, spec_id: &str) {
+        self.stop_requests.lock().expect("stop requests lock").insert(spec_id.to_string());
+    }
+
+    /// Whether the user asked to stop the chain of `spec_id` since it last began
+    /// to run.
+    pub(crate) fn stop_requested(&self, spec_id: &str) -> bool {
+        self.stop_requests.lock().expect("stop requests lock").contains(spec_id)
+    }
+
+    /// Forgets the request to stop the chain of `spec_id`, which runs again.
+    pub(crate) fn clear_stop_request(&self, spec_id: &str) {
+        self.stop_requests.lock().expect("stop requests lock").remove(spec_id);
     }
 
     /// Returns whether an agent is running for the given task.
@@ -475,23 +711,25 @@ impl AgentService {
     }
 }
 
-/// Handles completion of a task agent run. `canceled`: the user canceled the
-/// run (`cancel_agent` fired its cancel token before it ended).
+/// Handles completion of a task agent run. `cancel_token`: the run's, which
+/// only `cancel_agent` fires: the user canceled the run.
 ///
 /// Runs of a spec's implement chain (`spec_task` and `spec_pr` rows) finish in
 /// the repository's checkout: see [`handle_chain_completion`]. A standard
-/// task (or a deleted one) takes [`handle_standard_completion`], unchanged
-/// (its cancel route writes `canceled` itself). A task that can't be read
-/// takes neither: nothing is recorded (see [`load_chain_run`]).
+/// task (or a deleted one) takes [`handle_standard_completion`] (its cancel
+/// route writes `canceled` itself). A task that can't be read takes neither:
+/// nothing is recorded (see [`load_chain_run`]).
 async fn handle_task_completion(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     task_id: &str,
-    canceled: bool,
+    cancel_token: &CancellationToken,
     workspace_path: &Path,
     sse: &Arc<SSEEmitter>,
     data_emitter: &DataEventEmitter,
     db: &Option<Database>,
 ) {
+    // Whether the user canceled a chain run before it ended.
+    let canceled = cancel_token.is_cancelled();
     if let Some(db) = db {
         match load_chain_run(db, task_id).await {
             FinishedRun::Chain(run) => {
@@ -504,21 +742,28 @@ async fn handle_task_completion(
             FinishedRun::Standard => {}
         }
     }
-    handle_standard_completion(result, task_id, workspace_path, sse, db).await;
+    handle_standard_completion(result, task_id, cancel_token, workspace_path, sse, db).await;
 }
 
 /// Handles completion of a standard task's agent run.
 ///
 /// The final status is written with a guarded UPDATE that never overwrites a
 /// `canceled` task. When the user canceled (or deleted) the task first, the
-/// run's outcome is dropped: no DB write, no SSE events, no failure log.
+/// run's outcome is dropped: no DB write, no SSE events, no failure log. A
+/// canceled run is known by its `cancel_token`: the task may already be
+/// `planning` again, for the start that waits for this run to be over.
 async fn handle_standard_completion(
     result: &Result<crate::agent::AgentRunResult, AppError>,
     task_id: &str,
+    cancel_token: &CancellationToken,
     workspace_path: &std::path::Path,
     sse: &Arc<SSEEmitter>,
     db: &Option<Database>,
 ) {
+    if cancel_token.is_cancelled() {
+        info!(task_id = %task_id, "Run was canceled, ignoring agent completion");
+        return;
+    }
     match result {
         Ok(res) if res.success => {
             info!(task_id = %task_id, "Agent completed successfully");
@@ -556,7 +801,7 @@ async fn handle_standard_completion(
                 changes_data,
                 pr_url: res.pr_url.clone(),
             };
-            if !record_task_outcome(db, task_id, outcome).await {
+            if !record_task_outcome(db, task_id, cancel_token, outcome).await {
                 return;
             }
 
@@ -572,7 +817,7 @@ async fn handle_standard_completion(
                 changes_data: res.changes_data.clone(),
                 pr_url: None,
             };
-            if !record_task_outcome(db, task_id, outcome).await {
+            if !record_task_outcome(db, task_id, cancel_token, outcome).await {
                 return;
             }
             // Logged after the write so a user cancel (which ends the run
@@ -589,7 +834,7 @@ async fn handle_standard_completion(
                 changes_data: None,
                 pr_url: None,
             };
-            if !record_task_outcome(db, task_id, outcome).await {
+            if !record_task_outcome(db, task_id, cancel_token, outcome).await {
                 return;
             }
             error!(task_id = %task_id, error = %e, "Agent error");
@@ -631,8 +876,8 @@ struct ChainContext {
     /// The spec's base commit: the PR card's diffs start there.
     spec_base: String,
     /// PR card runs only: the commit the spec branch was at when the run began
-    /// (`spec_chain_service::pr_tip`: the last task's commit for the
-    /// verification, the card's last review-changes commit after one).
+    /// (`spec_chain_service::pr_tip`: the card's last commit, else the last
+    /// task's).
     card_tip: Option<String>,
 }
 
@@ -705,7 +950,8 @@ fn chain_context(conn: &rusqlite::Connection, task: &Task) -> Result<ChainContex
 
 /// Finishes a chain run:
 /// - a spec task is committed on success, else marked `failed`;
-/// - the PR card's first run (`verification` NULL) stores the checks' result;
+/// - the PR card's checks, its first run or asked for again (`verification`
+///   NULL), store their result;
 /// - a later PR card run (a change request) is committed on success, and the
 ///   card returns to review either way.
 ///
@@ -918,16 +1164,18 @@ async fn checks_result(
 ) -> (SpecPrVerification, String) {
     let ctx = match &run.context {
         Ok(ctx) => ctx,
-        Err(reason) => return (blocked_checks(reason.clone()), NO_CHANGES.to_string()),
+        Err(reason) => return (blocked_checks(reason.clone(), None), NO_CHANGES.to_string()),
     };
+    let checked = ctx.card_tip.clone();
     let mut verification = match verdict {
         Ok(v) => SpecPrVerification {
             result: verdict_result_name(v.result).to_string(),
             tests: verdict_tests_name(v.tests).to_string(),
             notes: v.notes,
             dirty_files: vec![],
+            commit_sha: checked,
         },
-        Err(reason) => blocked_checks(reason),
+        Err(reason) => blocked_checks(reason, checked),
     };
 
     match checkout_git::dirty_files(&ctx.repo).await {
@@ -1044,8 +1292,11 @@ fn run_verdict(result: &Result<crate::agent::AgentRunResult, AppError>) -> Resul
     match result {
         Err(e) => Err(e.to_string()),
         Ok(res) if !res.success => Err(res.error.clone().unwrap_or_else(|| "Unknown error".to_string())),
-        Ok(res) => parse_task_verdict(final_output(res).unwrap_or_default())
-            .map_err(|e| format!("The agent's report was missing or invalid: {e}")),
+        Ok(res) => parse_task_verdict(final_output(res).unwrap_or_default()).map_err(|e| {
+            format!(
+                "The agent finished, but the app could not read its report, so nothing was committed. Run it again. Details: {e}"
+            )
+        }),
     }
 }
 
@@ -1074,13 +1325,15 @@ fn verdict_tests_name(tests: VerdictTests) -> &'static str {
     }
 }
 
-/// Checks that could not run or report: `{blocked, n/a, <reason>}`.
-fn blocked_checks(reason: String) -> SpecPrVerification {
+/// Checks of `commit_sha` that could not run or report: `{blocked, n/a,
+/// <reason>}`.
+pub(crate) fn blocked_checks(reason: String, commit_sha: Option<String>) -> SpecPrVerification {
     SpecPrVerification {
         result: "blocked".to_string(),
         tests: "n/a".to_string(),
         notes: reason,
         dirty_files: vec![],
+        commit_sha,
     }
 }
 
@@ -1147,12 +1400,17 @@ fn log_dropped_pr_outcome(task_id: &str, e: &AppError) {
 ///
 /// With no database, or if the write fails, returns `true` so the events
 /// are still emitted, as before.
-async fn record_task_outcome(db: &Option<Database>, task_id: &str, outcome: AgentOutcome) -> bool {
+async fn record_task_outcome(
+    db: &Option<Database>,
+    task_id: &str,
+    cancel_token: &CancellationToken,
+    outcome: AgentOutcome,
+) -> bool {
     let Some(db) = db else { return true };
     let status_name = outcome.status.as_str();
-    let tid = task_id.to_string();
+    let (tid, cancel_token) = (task_id.to_string(), cancel_token.clone());
     match db
-        .call(move |conn| task_service::record_agent_outcome(conn, &tid, &outcome))
+        .call(move |conn| Ok(!cancel_token.is_cancelled() && task_service::record_agent_outcome(conn, &tid, &outcome)?))
         .await
     {
         Ok(true) => true,
@@ -1165,6 +1423,26 @@ async fn record_task_outcome(db: &Option<Database>, task_id: &str, outcome: Agen
             true
         }
     }
+}
+
+/// `run` with the paths into the spec's planning directory relative to `cwd`,
+/// the folder of it the run worked in. The prompt says not to write them, but
+/// what does get into the spec reaches the implement runs, where that directory
+/// no longer exists. Nothing changes for a run that read the checkout.
+fn without_plan_dir(mut run: crate::agent::AgentRunResult, cwd: &Path, spec_id: &str) -> crate::agent::AgentRunResult {
+    let Some(plan_dir) = cwd.ancestors().find(|dir| dir.ends_with(spec_id)) else { return run };
+    for text in [&mut run.final_text, &mut run.summary].into_iter().flatten() {
+        // A path in JSON, one of Windows, and any with `/`.
+        for separator in ["\\\\", "\\", "/"] {
+            let written = |dir: &Path| dir.to_string_lossy().replace('\\', "/").replace('/', separator);
+            let (cwd, plan_dir) = (written(cwd), written(plan_dir));
+            *text = text
+                .replace(&format!("{cwd}{separator}"), "")
+                .replace(&format!("{plan_dir}{separator}"), "")
+                .replace(&plan_dir, ".");
+        }
+    }
+    run
 }
 
 /// Handles completion of a spec agent run.
@@ -1260,7 +1538,11 @@ enum StageResult {
 /// Parses a successful run's output for the stage the spec is in. The error
 /// is the text of the error event.
 fn parse_stage_output(stage: Option<SpecStage>, output: Option<&str>) -> Result<StageResult, String> {
-    let invalid = |reason: String| format!("The agent's output was invalid: {reason}");
+    let invalid = |reason: String| {
+        format!(
+            "The agent finished, but the app could not use its answer, so nothing was saved. Retry to run it again. Details: {reason}"
+        )
+    };
     match stage {
         Some(SpecStage::Refine) => refine_outcome(output)
             .map(StageResult::Refine)
@@ -1820,6 +2102,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_planning_directory_does_not_get_into_what_a_run_stores() {
+        let (db, spec_id) = db_with_generating_spec(SpecStage::Generate).await;
+        let dir = Path::new("data").join("agent-board.db.spec-worktrees").join(&spec_id);
+        let slashes = dir.to_string_lossy().replace('\\', "/");
+        let (windows, in_json) = (slashes.replace('/', "\\"), slashes.replace('/', "\\\\"));
+        let spec_doc = SPEC_DOC.trim().to_string() + &format!("\nSee `{windows}\\src\\a.rs`, {slashes}/src/b.rs and {slashes}.");
+        // Followed by an escaped line break and quote, which are not its separator.
+        let output = generate_output("NOTES")
+            .replace(SPEC_DOC, &spec_doc)
+            .replace("NOTES", &format!("In {in_json}\\n\\\"{slashes}\\\": {in_json}\\\\src\\\\c.rs"));
+        let run = |cwd: &Path| without_plan_dir(success(&output).unwrap(), cwd, &spec_id);
+
+        // The user's checkout is not a planning directory.
+        assert_eq!(run(Path::new("C:/repo")).summary.as_deref(), Some(output.as_str()));
+        handle_spec_completion(&Ok(run(&dir)), &spec_id, &Arc::new(SSEEmitter::new()), &Some(db.clone())).await;
+
+        let spec = load(&db, &spec_id).await;
+        assert_eq!(spec.status, SpecStatus::Ready);
+        assert!(spec.draft_spec.unwrap().ends_with("\nSee `src\\a.rs`, src/b.rs and .."));
+        assert_eq!(spec.generate_messages.last().unwrap().content, "In .\n\".\": src\\c.rs");
+
+        // A repository registered by a folder: relative to that folder.
+        let inside = success(&format!("{slashes}/apps/web/d.rs, {slashes}/README.md")).unwrap();
+        let inside = without_plan_dir(inside, &dir.join("apps").join("web"), &spec_id);
+        assert_eq!(inside.summary.as_deref(), Some("d.rs, README.md"));
+    }
+
+    #[tokio::test]
     async fn refine_completion_parses_the_final_text_when_the_summary_lost_the_block() {
         let (db, spec_id) = db_with_generating_spec(SpecStage::Refine).await;
         let sse = Arc::new(SSEEmitter::new());
@@ -1903,7 +2213,7 @@ mod tests {
         let history = sse.get_history(&spec_id).await;
         assert_eq!(
             events_of(&history, SSEEventType::Error),
-            vec![&serde_json::json!({ "message": "The agent's output was invalid: missing REFINE_STATE block" })]
+            vec![&serde_json::json!({ "message": "The agent finished, but the app could not use its answer, so nothing was saved. Retry to run it again. Details: missing REFINE_STATE block" })]
         );
         assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
         assert!(events_of(&history, SSEEventType::Complete).is_empty());
@@ -1967,7 +2277,7 @@ mod tests {
         let history = sse.get_history(&spec_id).await;
         assert_eq!(
             events_of(&history, SSEEventType::Error),
-            vec![&serde_json::json!({ "message": "The agent's output was invalid: missing GENERATED_SPEC block" })]
+            vec![&serde_json::json!({ "message": "The agent finished, but the app could not use its answer, so nothing was saved. Retry to run it again. Details: missing GENERATED_SPEC block" })]
         );
         assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
         assert!(events_of(&history, SSEEventType::Complete).is_empty());
@@ -2018,7 +2328,7 @@ mod tests {
         let history = sse.get_history(&spec_id).await;
         assert_eq!(
             events_of(&history, SSEEventType::Error),
-            vec![&serde_json::json!({ "message": "The agent's output was invalid: gap_count is 2 but 1 gaps are listed" })]
+            vec![&serde_json::json!({ "message": "The agent finished, but the app could not use its answer, so nothing was saved. Retry to run it again. Details: gap_count is 2 but 1 gaps are listed" })]
         );
         assert_eq!(events_of(&history, SSEEventType::Status), vec![&serde_json::json!({ "status": "failed" })]);
     }
@@ -2167,6 +2477,70 @@ mod tests {
         assert!(service.captured_starts().is_empty());
     }
 
+    /// The moment when the checks before the start have passed and there is no
+    /// agent to cancel yet.
+    #[tokio::test]
+    async fn a_start_canceled_right_before_its_agent_is_registered_starts_nothing() {
+        let service = AgentService::new(Arc::new(SSEEmitter::new()), Arc::new(DataEventEmitter::new()));
+        let start = service.begin_start("task-1", None, false);
+        let options = RunnerOptions::CLI(CLIRunnerOptions {
+            entity_id: "task-1".into(),
+            agent_type: crate::agent::AgentType::ClaudeCode,
+            prompt: String::new(),
+            model: None,
+            effort: None,
+            // Does not exist: even a real spawn could not run here.
+            cwd: std::env::temp_dir().join("agent-board-cancel-test-missing"),
+            env: HashMap::new(),
+            plan_only: false,
+            read_dirs: vec![],
+        });
+        // Holds the start there.
+        let logs = service.agent_logs.write().await;
+        let context = AgentEntityContext::Task { task_id: "task-1".into() };
+        let mut starting = Box::pin(service.start_pending(&start, context, options));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(starting.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        service.cancel_start("task-1");
+        assert!(service.cancel_agent("task-1").await.is_err());
+        drop(logs);
+
+        let refused = starting.await;
+        assert!(matches!(refused, Err(AppError::Conflict(_))), "{refused:?}");
+        assert!(!service.is_running("task-1").await);
+    }
+
+    #[test]
+    fn a_later_start_replaces_the_one_being_prepared() {
+        let service = AgentService::new(Arc::new(SSEEmitter::new()), Arc::new(DataEventEmitter::new()));
+        let (first, other) = (service.begin_start("task-1", None, false), service.begin_start("task-2", None, false));
+        let second = service.begin_start("task-1", None, false);
+        assert!(first.is_canceled() && !second.is_canceled());
+
+        service.cancel_start("task-1");
+        assert!(second.is_canceled() && !other.is_canceled());
+    }
+
+    #[tokio::test]
+    async fn the_messages_of_a_start_go_once_to_an_agent_that_already_runs() {
+        let service = AgentService::new(Arc::new(SSEEmitter::new()), Arc::new(DataEventEmitter::new()));
+        let start = service.begin_start("task-1", Some("Sort it".into()), false);
+        assert!(!service.hand_to_running_agent("task-1", &start).await);
+
+        service.track_agent_for_test("task-1", AgentType::Copilot).await;
+        let (tx, mut received) = tokio::sync::mpsc::channel(8);
+        service.active_agents.write().await.get_mut("task-1").unwrap().feedback_tx = tx;
+        assert!(service.hand_to_running_agent("task-1", &start).await);
+        assert_eq!(received.try_recv().unwrap(), "Sort it");
+
+        let next = service.begin_start("task-1", Some("Add a filter".into()), false);
+        assert_eq!((next.first_run, next.messages), (false, vec!["Add a filter".to_string()]));
+    }
+
     /// Completion of implement-chain runs (spec tasks and the spec PR card).
     /// Each test works in a throwaway `TestRepo` on a spec branch, registered
     /// as the repository's checkout in an in-memory database. No agent runs:
@@ -2290,7 +2664,7 @@ mod tests {
                 let spec_id = self.spec_id.clone();
                 let card = self
                     .db
-                    .call(move |conn| spec_chain_service::create_pr_task(conn, &spec_id))
+                    .call(move |conn| spec_chain_service::create_pr_task(conn, &spec_id, None, None))
                     .await
                     .unwrap();
                 (card.id, head)
@@ -2358,10 +2732,14 @@ mod tests {
                 let sse = Arc::new(SSEEmitter::new());
                 let data = DataEventEmitter::new();
                 let mut rx = data.subscribe();
+                let cancel_token = CancellationToken::new();
+                if canceled {
+                    cancel_token.cancel();
+                }
                 handle_task_completion(
                     &result,
                     task_id,
-                    canceled,
+                    &cancel_token,
                     self.repo.path(),
                     &sse,
                     &data,
@@ -2392,6 +2770,7 @@ mod tests {
                 tests: "pass".into(),
                 notes: "ok".into(),
                 dirty_files: vec![],
+                commit_sha: None,
             }
         }
 
@@ -2532,7 +2911,7 @@ mod tests {
                 (
                     "missing block",
                     success("All done, no report."),
-                    "The agent's report was missing or invalid: missing TASK_RESULT block",
+                    "The agent finished, but the app could not read its report, so nothing was committed. Run it again. Details: missing TASK_RESULT block",
                 ),
                 ("runner failure", runner_failed("CLI exited with code 1"), "CLI exited with code 1"),
                 (
@@ -2748,6 +3127,7 @@ mod tests {
                     tests: "pass".into(),
                     notes: "All checks pass.".into(),
                     dirty_files: vec!["build/out.txt".into()],
+                    commit_sha: Some(tip),
                 })
             );
             assert_eq!(card.error, None);
@@ -2767,7 +3147,7 @@ mod tests {
             let cases: Vec<(Result<AgentRunResult, AppError>, &str)> = vec![
                 (
                     success("Checks done."),
-                    "The agent's report was missing or invalid: missing TASK_RESULT block",
+                    "The agent finished, but the app could not read its report, so nothing was committed. Run it again. Details: missing TASK_RESULT block",
                 ),
                 (runner_failed("Agent was cancelled"), "Agent was cancelled"),
             ];
@@ -2787,6 +3167,7 @@ mod tests {
                         tests: "n/a".into(),
                         notes: reason.into(),
                         dirty_files: vec![],
+                        commit_sha: Some(tip),
                     })
                 );
                 assert_eq!(changed_paths(card.changes_data.as_deref()), vec!["src/t1.rs"]);
@@ -2797,7 +3178,7 @@ mod tests {
         #[tokio::test]
         async fn a_verification_run_notes_a_branch_that_moved() {
             let chain = Chain::new(1).await;
-            let (card_id, _) = chain.verifying_card().await;
+            let (card_id, tip) = chain.verifying_card().await;
             chain.repo.write("fix.txt", "the user's fix\n");
             let moved = chain.repo.commit("User commit during the checks");
 
@@ -2809,8 +3190,56 @@ mod tests {
             let verification = card.verification.unwrap();
             assert_eq!(verification.result, "done");
             assert_eq!(verification.notes, "All good. The branch moved during the checks.");
+            assert_eq!(verification.commit_sha, Some(tip), "what they ran on, not where the branch is");
             // The diff is the branch as it is now.
             assert_eq!(changed_paths(card.changes_data.as_deref()), vec!["fix.txt", "src/t1.rs"]);
+        }
+
+        /// The checks run again on the card after a change request and commits
+        /// of the user's: they and the card name the same commit, the branch's.
+        #[tokio::test]
+        async fn checks_run_again_name_the_commit_the_card_is_at() {
+            for canceled in [false, true] {
+                let chain = Chain::new(1).await;
+                let (card_id, _) = chain.reviewing_card("First change").await;
+                chain.repo.write("src/t1.rs", "first\n");
+                chain.finish(&card_id, verdict("done", "pass", "First.")).await;
+                let card = chain.task(&card_id).await;
+                assert_eq!(card.commit_sha, Some(chain.head()));
+                assert!(card.verification.clone().unwrap().is_stale(&card));
+                chain.repo.write("mine.txt", "the user's\n");
+                let mine = chain.repo.commit("Mine");
+                let tip = spec_chain_service::PrTip {
+                    commit_sha: mine.clone(),
+                    changes_data: "{}".into(),
+                    base_commit: None,
+                };
+                let id = card_id.clone();
+                chain
+                    .db
+                    .call(move |conn| spec_chain_service::begin_pr_checks(conn, &id, Some(&tip)))
+                    .await
+                    .unwrap();
+
+                let result = verdict("done", "fail", "One fails.");
+                if canceled {
+                    chain.finish_canceled(&card_id, result).await;
+                } else {
+                    chain.finish(&card_id, result).await;
+                }
+
+                assert_eq!(chain.head(), mine, "nothing is committed");
+                let card = chain.task(&card_id).await;
+                assert_eq!((card.status.clone(), card.error.clone()), (TaskStatus::AwaitingReview, None));
+                assert_eq!(card.commit_sha.as_deref(), Some(mine.as_str()));
+                assert_eq!(changed_paths(card.changes_data.as_deref()), vec!["mine.txt", "src/t1.rs"]);
+                let checks = card.verification.clone().unwrap();
+                assert_eq!(checks.commit_sha.as_deref(), Some(mine.as_str()));
+                assert!(!checks.is_stale(&card));
+                let expected = if canceled { ("blocked", "n/a") } else { ("done", "fail") };
+                assert_eq!((checks.result.as_str(), checks.tests.as_str()), expected);
+                assert_eq!(chain.spec().await.status, SpecStatus::Ready);
+            }
         }
 
         // ------------------------------------------- PR card: changes run
@@ -2995,6 +3424,7 @@ mod tests {
                     tests: "n/a".into(),
                     notes: spec_chain_service::RUN_CANCELED.into(),
                     dirty_files: vec!["build/out.txt".into()],
+                    commit_sha: Some(tip),
                 })
             );
             assert_eq!(changed_paths(card.changes_data.as_deref()), vec!["src/t1.rs"]);
@@ -3065,6 +3495,44 @@ mod tests {
             assert_eq!(events_of(&events, SSEEventType::Status), vec![&json!({ "status": "failed" })]);
             assert!(changes.is_empty(), "no spec to tell: {changes:?}");
             assert_eq!(chain.head(), chain.base);
+        }
+
+        /// The user canceled the run and sent a message: the task is `planning`
+        /// again, for the start that waits for this run to be over.
+        #[tokio::test]
+        async fn a_canceled_run_leaves_a_standard_task_that_starts_again_alone() {
+            let chain = Chain::new(1).await;
+            chain
+                .db
+                .call(|conn| {
+                    conn.execute(
+                        "INSERT INTO tasks (id, title, description, repo_url, repository_id, status)
+                         VALUES ('task-std', 't', 'd', 'u', 'repo-1', 'planning')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            let results = [
+                runner_failed("Agent was cancelled"),
+                verdict("done", "pass", "It ended just before."),
+                Err(AppError::Internal(anyhow::anyhow!("boom"))),
+            ];
+            for result in results {
+                let (events, _) = chain.finish_canceled("task-std", result).await;
+                assert_eq!(raw_row(&chain, "task-std").await, ("planning".to_string(), None, None));
+                assert!(events.is_empty(), "{events:?}");
+            }
+
+            // Canceled after its completion began.
+            let cancel_token = CancellationToken::new();
+            cancel_token.cancel();
+            let outcome =
+                AgentOutcome { status: TaskStatus::AwaitingReview, error: None, changes_data: None, pr_url: None };
+            assert!(!record_task_outcome(&Some(chain.db.clone()), "task-std", &cancel_token, outcome).await);
+            assert_eq!(raw_row(&chain, "task-std").await, ("planning".to_string(), None, None));
         }
 
         /// The raw `status`, `changes_data` and `error` columns of a task.

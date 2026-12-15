@@ -19,8 +19,10 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::error::AppError;
-use crate::models::task::{Task, TaskKind, TaskStatus};
-use crate::routes::tasks::{guard_spec_task, TaskAction};
+use crate::models::task::{Task, TaskKind, TaskStatus, UpdateTaskInput};
+use crate::routes::tasks::{
+    agent_takes_feedback, guard_spec_task, launch_agent, task_branch_name, user_chat_event, TaskAction,
+};
 use crate::services::task_service::{self, CreateTaskServiceInput};
 use crate::utils::agent_validation;
 use crate::AppState;
@@ -249,7 +251,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "send_feedback",
-                "description": "Send feedback or a message to the agent working on a task. If the agent is running, the message is delivered directly. If the task is in 'plan_review', this approves the plan.",
+                "description": "Send feedback or a message to the agent working on a task. If the agent is running, the message is delivered directly, or refused, with what to do instead, if that agent can't take messages while it works. If the task is in 'plan_review', this approves the plan. It is also the only way to run a 'canceled' task again.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -281,7 +283,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "cancel_task",
-                "description": "Cancel the agent execution for a task. If the agent is running, kills the process. If the agent already exited but the task is stuck in an active status, resets to 'canceled'.",
+                "description": "Cancel the agent execution for a task. If the agent is running, kills the process. If the agent already exited but the task is stuck in an active status, resets to 'canceled'. The task is then 'canceled': start_task and execute_task refuse it, and only send_feedback runs it again.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -309,7 +311,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "approve_changes",
-                "description": "Approve the agent's code changes and create a Pull Request. Only valid when the task is in 'awaiting_review' or 'review' status.",
+                "description": "Approve the agent's code changes and create a Pull Request. Only valid when the task is in 'awaiting_review' or 'review' status. When a spec's PR conflicts with its base branch, nothing is pushed and the result has status 'merge_conflicts', the files and what to do next.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -844,57 +846,14 @@ async fn handle_start_task(state: &AppState, args: Value) -> Value {
         ));
     }
 
-    // Generate branch name
-    let title_slug: String = task.title.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    let title_slug = &title_slug[..title_slug.len().min(40)];
-    let task_suffix = &task_id[..task_id.len().min(8)];
-    let branch_name = format!("feature/{title_slug}-{task_suffix}");
-
-    let is_retry = task.status == TaskStatus::Failed;
-
-    // Update task
-    let tid = task_id.clone();
-    let branch_clone = branch_name.clone();
-    if let Err(e) = state.db.call(move |conn| {
-        task_service::update_task(conn, &tid, &crate::models::task::UpdateTaskInput {
-            branch_name: Some(Some(branch_clone)),
-            status: Some(TaskStatus::Planning),
-            error: if is_retry { Some(None) } else { None },
-            ..Default::default()
-        })
-    }).await {
+    // Update task and start agent in background
+    let update = UpdateTaskInput {
+        branch_name: Some(Some(task_branch_name(&task))),
+        ..Default::default()
+    };
+    if let Err(e) = launch_agent(state, &task, update, None).await {
         return tool_app_error("start_task", e);
     }
-
-    state.sse_emitter.emit_status(&task_id, "planning").await;
-
-    // Start agent in background
-    let state_clone = state.clone();
-    let id_clone = task_id.clone();
-    let task_clone = task.clone();
-    tokio::spawn(async move {
-        if let Err(e) = crate::routes::tasks::start_agent_for_task(&state_clone, &id_clone, &task_clone).await {
-            warn!(task_id = %id_clone, error = %e, "Failed to start agent (MCP)");
-            let tid = id_clone.clone();
-            let err_msg = e.to_string();
-            let _ = state_clone.db.call(move |conn| {
-                task_service::update_task(conn, &tid, &crate::models::task::UpdateTaskInput {
-                    status: Some(TaskStatus::Failed),
-                    error: Some(Some(err_msg)),
-                    ..Default::default()
-                })
-            }).await;
-            state_clone.sse_emitter.emit_status(&id_clone, "failed").await;
-            state_clone.sse_emitter.emit_error(&id_clone, &e.to_string()).await;
-        }
-    });
 
     state.data_emitter.emit_change("task", "updated", Some(&task_id));
     info!(id = %task_id, "start_task (MCP)");
@@ -930,69 +889,12 @@ async fn handle_execute_task(state: &AppState, args: Value) -> Value {
         ));
     }
 
-    let is_retry = task.status == TaskStatus::Failed;
     let is_resume = task.status == TaskStatus::ChangesRequested;
 
-    // Update status to planning synchronously + clear error on retry
-    let tid = task_id.clone();
-    if let Err(e) = state
-        .db
-        .call(move |conn| {
-            task_service::update_task(
-                conn,
-                &tid,
-                &crate::models::task::UpdateTaskInput {
-                    status: Some(TaskStatus::Planning),
-                    error: if is_retry { Some(None) } else { None },
-                    ..Default::default()
-                },
-            )
-        })
-        .await
-    {
+    // Update status to planning synchronously, and start agent in background
+    if let Err(e) = launch_agent(state, &task, UpdateTaskInput::default(), None).await {
         return tool_app_error("execute_task", e);
     }
-
-    state.sse_emitter.emit_status(&task_id, "planning").await;
-
-    // Start agent in background
-    let state_clone = state.clone();
-    let id_clone = task_id.clone();
-    let task_clone = task.clone();
-    tokio::spawn(async move {
-        if let Err(e) =
-            crate::routes::tasks::start_agent_for_task(&state_clone, &id_clone, &task_clone).await
-        {
-            warn!(task_id = %id_clone, error = %e, "Failed to start agent (MCP execute_task)");
-            let tid = id_clone.clone();
-            let err_msg = e.to_string();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    task_service::update_task(
-                        conn,
-                        &tid,
-                        &crate::models::task::UpdateTaskInput {
-                            status: Some(TaskStatus::Failed),
-                            error: Some(Some(err_msg)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_status(&id_clone, "failed")
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_error(&id_clone, &e.to_string())
-                .await;
-            state_clone
-                .data_emitter
-                .emit_change("task", "updated", Some(&id_clone));
-        }
-    });
 
     state
         .data_emitter
@@ -1069,7 +971,11 @@ async fn handle_send_feedback(state: &AppState, args: Value) -> Value {
     };
 
     // If agent is running, send feedback directly
-    if state.agent_service.is_running(&task_id).await {
+    let running = match agent_takes_feedback(state, &task_id).await {
+        Ok(running) => running,
+        Err(e) => return tool_app_error("send_feedback", e),
+    };
+    if running {
         let _ = state.agent_service.send_feedback(&task_id, &message).await;
         state
             .data_emitter
@@ -1105,82 +1011,12 @@ async fn handle_send_feedback(state: &AppState, args: Value) -> Value {
     // plan_review: approve the plan
     if task.status == TaskStatus::PlanReview {
         // Store user message in SSE history
-        state
-            .sse_emitter
-            .store_event(
-                &task_id,
-                crate::utils::SSEEvent {
-                    event_type: crate::utils::SSEEventType::ChatMessage,
-                    data: json!({
-                        "id": uuid::Uuid::new_v4().to_string(),
-                        "role": "user",
-                        "message": message,
-                        "timestamp": chrono::Utc::now().to_rfc3339(),
-                    }),
-                },
-            )
-            .await;
+        state.sse_emitter.store_event(&task_id, user_chat_event(&message)).await;
 
         // Approve plan = resume agent
-        let tid = task_id.clone();
-        if let Err(e) = state
-            .db
-            .call(move |conn| {
-                task_service::update_task(
-                    conn,
-                    &tid,
-                    &crate::models::task::UpdateTaskInput {
-                        status: Some(TaskStatus::Planning),
-                        ..Default::default()
-                    },
-                )
-            })
-            .await
-        {
+        if let Err(e) = launch_agent(state, &task, UpdateTaskInput::default(), Some(message)).await {
             return tool_app_error("send_feedback (plan_approve)", e);
         }
-        state
-            .sse_emitter
-            .emit_status(&task_id, "planning")
-            .await;
-
-        // Resume agent in background
-        let state_clone = state.clone();
-        let id_clone = task_id.clone();
-        let task_clone = task.clone();
-        let msg = message.clone();
-        tokio::spawn(async move {
-            if let Err(e) =
-                crate::routes::tasks::resume_agent_for_task(&state_clone, &id_clone, &task_clone, &msg)
-                    .await
-            {
-                warn!(task_id = %id_clone, error = %e, "Failed to resume agent (MCP send_feedback plan)");
-                let tid = id_clone.clone();
-                let err_msg = e.to_string();
-                let _ = state_clone
-                    .db
-                    .call(move |conn| {
-                        task_service::update_task(
-                            conn,
-                            &tid,
-                            &crate::models::task::UpdateTaskInput {
-                                status: Some(TaskStatus::Failed),
-                                error: Some(Some(err_msg)),
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .await;
-                state_clone
-                    .sse_emitter
-                    .emit_status(&id_clone, "failed")
-                    .await;
-                state_clone
-                    .sse_emitter
-                    .emit_error(&id_clone, &e.to_string())
-                    .await;
-            }
-        });
 
         state
             .data_emitter
@@ -1193,78 +1029,11 @@ async fn handle_send_feedback(state: &AppState, args: Value) -> Value {
     }
 
     // Otherwise: store message and resume agent
-    state
-        .sse_emitter
-        .store_event(
-            &task_id,
-            crate::utils::SSEEvent {
-                event_type: crate::utils::SSEEventType::ChatMessage,
-                data: json!({
-                    "id": uuid::Uuid::new_v4().to_string(),
-                    "role": "user",
-                    "message": message,
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
-                }),
-            },
-        )
-        .await;
+    state.sse_emitter.store_event(&task_id, user_chat_event(&message)).await;
 
-    let tid = task_id.clone();
-    let _ = state
-        .db
-        .call(move |conn| {
-            task_service::update_task(
-                conn,
-                &tid,
-                &crate::models::task::UpdateTaskInput {
-                    status: Some(TaskStatus::Planning),
-                    ..Default::default()
-                },
-            )
-        })
-        .await;
-    state
-        .sse_emitter
-        .emit_status(&task_id, "planning")
-        .await;
-
-    // Resume agent in background
-    let state_clone = state.clone();
-    let id_clone = task_id.clone();
-    let task_clone = task.clone();
-    let msg = message.clone();
-    tokio::spawn(async move {
-        if let Err(e) =
-            crate::routes::tasks::resume_agent_for_task(&state_clone, &id_clone, &task_clone, &msg)
-                .await
-        {
-            warn!(task_id = %id_clone, error = %e, "Failed to resume agent (MCP send_feedback)");
-            let tid = id_clone.clone();
-            let err_msg = e.to_string();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    task_service::update_task(
-                        conn,
-                        &tid,
-                        &crate::models::task::UpdateTaskInput {
-                            status: Some(TaskStatus::Failed),
-                            error: Some(Some(err_msg)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_status(&id_clone, "failed")
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_error(&id_clone, &e.to_string())
-                .await;
-        }
-    });
+    if let Err(e) = launch_agent(state, &task, UpdateTaskInput::default(), Some(message)).await {
+        return tool_app_error("send_feedback", e);
+    }
 
     state
         .data_emitter
@@ -1337,17 +1106,7 @@ async fn handle_cancel_task(state: &AppState, args: Value) -> Value {
         };
     }
 
-    // If agent is running, cancel it
-    if state.agent_service.is_running(&task_id).await {
-        let _ = state.agent_service.cancel_agent(&task_id).await;
-        state
-            .data_emitter
-            .emit_change("task", "updated", Some(&task_id));
-        info!(id = %task_id, "cancel_task (MCP)");
-        return tool_result(&json!({ "status": "canceled" }));
-    }
-
-    // Agent not running but task is stuck in an active status
+    // Nothing to cancel unless its agent runs or the task is in an active status
     let active_statuses = [
         "planning",
         "in_progress",
@@ -1357,33 +1116,14 @@ async fn handle_cancel_task(state: &AppState, args: Value) -> Value {
         "awaiting_review",
         "merge_conflicts",
     ];
-    if active_statuses.contains(&task.status.as_str()) {
-        let tid = task_id.clone();
-        let _ = state
-            .db
-            .call(move |conn| {
-                task_service::update_task(
-                    conn,
-                    &tid,
-                    &crate::models::task::UpdateTaskInput {
-                        status: Some(TaskStatus::Canceled),
-                        error: Some(Some(
-                            "Task canceled by user (agent not running)".to_string(),
-                        )),
-                        ..Default::default()
-                    },
-                )
-            })
-            .await;
-        state
-            .sse_emitter
-            .emit_status(&task_id, "canceled")
-            .await;
-        state
-            .data_emitter
-            .emit_change("task", "updated", Some(&task_id));
-        info!(id = %task_id, "cancel_task stuck (MCP)");
-        return tool_result(&json!({ "status": "canceled" }));
+    if state.agent_service.is_running(&task_id).await || active_statuses.contains(&task.status.as_str()) {
+        return match crate::routes::tasks::cancel_standard_task(state, &task_id).await {
+            Ok(body) => {
+                info!(id = %task_id, "cancel_task (MCP)");
+                tool_result(&body)
+            }
+            Err(e) => tool_app_error("cancel_task", e),
+        };
     }
 
     tool_error("No agent is currently running for this task. Use get_task to check current task status.")
@@ -1500,6 +1240,7 @@ async fn handle_request_changes(state: &AppState, args: Value) -> Value {
         return refused;
     }
 
+    let error = feedback.clone();
     let result = state
         .db
         .call(move |conn| {
@@ -1517,7 +1258,7 @@ async fn handle_request_changes(state: &AppState, args: Value) -> Value {
 
             let update = crate::models::task::UpdateTaskInput {
                 status: Some(TaskStatus::ChangesRequested),
-                error: Some(Some(feedback)),
+                error: Some(Some(error)),
                 ..Default::default()
             };
 
@@ -1531,6 +1272,7 @@ async fn handle_request_changes(state: &AppState, args: Value) -> Value {
     match result {
         Ok(data) => {
             if let Some(id) = data["id"].as_str() {
+                state.sse_emitter.emit_chat_message(id, "user", &feedback).await;
                 state
                     .data_emitter
                     .emit_change("task", "updated", Some(id));
@@ -1578,12 +1320,7 @@ async fn handle_delete_task(state: &AppState, args: Value) -> Value {
     }
 
     // Delete task
-    let tid = task_id.clone();
-    let delete_result = state.db.call(move |conn| {
-        crate::services::task_service::delete_task(conn, &tid)
-    }).await;
-
-    match delete_result {
+    match crate::routes::tasks::delete_task_row(state, &task_id).await {
         Ok(unlinked_specs) => {
             for spec_id in &unlinked_specs {
                 state.data_emitter.emit_change("spec", "updated", Some(spec_id));

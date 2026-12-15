@@ -66,6 +66,8 @@ export const SpecPrVerificationSchema = z.object({
   tests: z.string(),
   notes: z.string(),
   dirty_files: z.array(z.string()),
+  /** Commit the checks ran on; missing on verifications recorded before it was stored. */
+  commit_sha: z.string().nullable().optional(),
 });
 export type SpecPrVerification = z.infer<typeof SpecPrVerificationSchema>;
 

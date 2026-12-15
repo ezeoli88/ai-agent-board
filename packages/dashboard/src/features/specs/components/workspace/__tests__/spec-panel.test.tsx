@@ -31,6 +31,17 @@ describe('SpecPanel', () => {
     expect(screen.getByRole('list', { name: 'Spec progress' })).toBeInTheDocument()
   })
 
+  // In a narrow panel the title used to run under the badge: it keeps some width,
+  // breaks long words, and sends the badge and the buttons to the next line.
+  it('keeps the title apart from the badge and the buttons', async () => {
+    renderPanel(createMockSpec({ title: 'packages/server-rs/src/services/checkout_merge.rs', status: 'draft' }))
+
+    const title = (await screen.findByText(/checkout_merge/)).closest('.basis-60')
+    expect(title).toHaveClass('min-w-0', 'grow', 'wrap-anywhere')
+    expect(title?.parentElement).toHaveClass('flex-wrap')
+    expect(title?.nextElementSibling).toContainElement(screen.getByText('Draft'))
+  })
+
   it('shows the refine stage for a spec in refine', async () => {
     renderPanel(createMockSpec({ status: 'draft' }))
 
@@ -71,7 +82,12 @@ describe('SpecPanel', () => {
       status: 'ready',
       refine_messages: [{ role: 'agent', content: 'Q?', at: '2026-12-11T09:00:00Z' }],
     })
-    const briefReady: Spec = { ...asking, brief: '# Brief', brief_state: createBriefState() }
+    const briefReady: Spec = {
+      ...asking,
+      refine_messages: [...asking.refine_messages, { role: 'user', content: 'A', at: '2026-12-11T09:01:00Z' }],
+      brief: '# Brief',
+      brief_state: createBriefState(),
+    }
     const generated: Spec = {
       ...briefReady,
       stage: 'validate',

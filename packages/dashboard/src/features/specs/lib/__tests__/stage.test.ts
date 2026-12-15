@@ -6,6 +6,7 @@ import {
   documentMark,
   getSteps,
   getListHint,
+  hasPendingQuestion,
   isActiveStage,
   isBriefReady,
   isNotStarted,
@@ -66,6 +67,18 @@ const cases: Case[] = [
       status: 'ready',
       brief: '# Stale brief',
       brief_state: createBriefState({ ui_flow: 'ambiguous' }),
+      refine_messages: [{ role: 'agent', content: 'q?', at: 't' }],
+    },
+    steps: ['current', 'pending', 'pending', 'pending'],
+    hint: { text: 'Asking you something', tone: 'warning' },
+  },
+  {
+    name: 'refine + ready + clear brief + a question that waits for an answer',
+    spec: {
+      stage: 'refine',
+      status: 'ready',
+      brief: '# Brief',
+      brief_state: createBriefState(),
       refine_messages: [{ role: 'agent', content: 'q?', at: 't' }],
     },
     steps: ['current', 'pending', 'pending', 'pending'],
@@ -255,6 +268,27 @@ describe('stage helpers', () => {
     expect(isBriefReady(createMockSpec({ ...ready, brief_state: null }))).toBe(false)
     expect(isBriefReady(createMockSpec({ ...ready, brief_state: createBriefState({ done_criteria: 'missing' }) }))).toBe(false)
     expect(isBriefReady(createMockSpec({ ...ready, stage: 'generate' }))).toBe(false)
+  })
+
+  // The server keeps the brief when a turn ends in a question, and refuses to confirm it.
+  it('a question that waits for an answer takes the brief out of the way', () => {
+    const question = { role: 'agent' as const, content: 'Which currency?', at: 't' }
+    const answer = { role: 'user' as const, content: 'EUR', at: 't' }
+    const spec = (refine_messages: Spec['refine_messages']) =>
+      createMockSpec({ status: 'ready', brief: '# Brief', brief_state: createBriefState(), refine_messages })
+
+    const asking = spec([answer, question])
+    expect(hasPendingQuestion(asking)).toBe(true)
+    expect(isBriefReady(asking)).toBe(false)
+    expect(needsBriefConfirm(asking)).toBe(false)
+    // The next step is in the chat.
+    expect(opensOnDocument(asking)).toBe(false)
+    expect(documentMark(asking)).toBeUndefined()
+
+    for (const messages of [[], [question, answer]]) {
+      expect(hasPendingQuestion(spec(messages))).toBe(false)
+      expect(isBriefReady(spec(messages))).toBe(true)
+    }
   })
 
   it.each<[Spec['status'], boolean]>([

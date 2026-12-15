@@ -1,12 +1,13 @@
 'use client'
 
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useRef, useCallback } from 'react'
 import {
   MessageSquare,
   Loader2,
   Send,
   Keyboard,
   AlertCircle,
+  Ban,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
@@ -17,6 +18,9 @@ import { taskKeys } from '../hooks/query-keys'
 import { useTaskChat } from '../hooks/use-task-chat'
 import type { ChatEntry } from '../hooks/use-task-chat'
 import { useTaskActions } from '../hooks/use-task-actions'
+import { useIsSendingFeedback } from '../hooks/use-running-actions'
+import { takesMessagesWhileRunning } from '../utils/agent-messages'
+import { useDraftText } from '@/stores/draft-store'
 import { toast } from 'sonner'
 import type { Task } from '../types'
 import type { ChatMessageEvent, ToolActivityEvent } from '@dash-agent/shared'
@@ -31,25 +35,29 @@ interface TaskChatProps {
 // ChatInput
 // ============================================================================
 
-function ChatInput({ taskId, disabled, disabledReason, onMessageSent, placeholder }: { taskId: string; disabled: boolean; disabledReason?: string; onMessageSent?: (content: string) => void; placeholder?: string }) {
-  const [message, setMessage] = useState('')
+function ChatInput({ taskId, disabled, disabledReason, onMessageSent, placeholder }: { taskId: string; disabled: boolean; disabledReason?: string; onMessageSent?: (content: string) => () => void; placeholder?: string }) {
+  const { text: message, change: setMessage, removeSent } = useDraftText(`task-chat:${taskId}`)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const { sendFeedback } = useTaskActions(taskId)
+  const isSending = useIsSendingFeedback(taskId)
 
-  const canSubmit = message.trim().length > 0 && !sendFeedback.isPending && !disabled
+  const canSubmit = message.trim().length > 0 && !isSending && !disabled
 
   const handleSubmit = useCallback(() => {
     if (!canSubmit) return
     const trimmed = message.trim()
     // Show the message in chat immediately (optimistic)
-    onMessageSent?.(trimmed)
-    setMessage('')
-    sendFeedback.mutate(trimmed, {
-      onSuccess: () => {
+    const takeBack = onMessageSent?.(trimmed)
+    // The promise, because the drawer can close before the server answers, and
+    // TanStack Query skips the callbacks of `mutate` once this is unmounted.
+    sendFeedback.mutateAsync(trimmed).then(
+      () => {
+        removeSent(message)
         textareaRef.current?.focus()
       },
-    })
-  }, [canSubmit, message, sendFeedback, onMessageSent])
+      () => takeBack?.(), // The text stays in the box, and `useTaskActions` says why it failed
+    )
+  }, [canSubmit, message, removeSent, sendFeedback, onMessageSent])
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -78,7 +86,7 @@ function ChatInput({ taskId, disabled, disabledReason, onMessageSent, placeholde
           onChange={(e) => setMessage(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={placeholder || "Send a message to the agent..."}
-          disabled={sendFeedback.isPending}
+          disabled={isSending}
           className="min-h-[40px] max-h-[120px] resize-none text-sm"
           rows={1}
         />
@@ -88,7 +96,7 @@ function ChatInput({ taskId, disabled, disabledReason, onMessageSent, placeholde
           disabled={!canSubmit}
           className="shrink-0 self-end"
         >
-          {sendFeedback.isPending ? (
+          {isSending ? (
             <Loader2 className="size-4 animate-spin" />
           ) : (
             <Send className="size-4" />
@@ -108,6 +116,17 @@ function ChatInput({ taskId, disabled, disabledReason, onMessageSent, placeholde
 // ============================================================================
 
 const TERMINAL_STATUSES = ['done', 'failed']
+const RUNNING_STATUSES = ['planning', 'coding', 'in_progress']
+
+/** Why the box is closed while an agent that takes no messages works, and what to do instead. */
+const BUSY_REASONS: Record<Task['kind'], string> = {
+  standard:
+    "The agent can't take messages while it works: wait for it to finish, or cancel the task and then send your message.",
+  // A spec task takes none after its run either
+  spec_task:
+    "The agent can't take messages while it works: once the Spec PR card is in review, ask for changes there.",
+  spec_pr: "The agent can't take messages while it works: ask for changes when this card is in review.",
+}
 
 export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -116,24 +135,28 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
 
   const isFailed = task.status === 'failed'
   const isDone = task.status === 'done'
+  const isCanceled = task.status === 'canceled'
   const isTerminal = TERMINAL_STATUSES.includes(task.status)
   const isDraft = task.status === 'draft'
   const hasHistory = !isDraft
   const isSpecTask = task.kind === 'spec_task'
   const isSpecPr = task.kind === 'spec_pr'
-  // Spec tasks only take messages while the agent runs; the spec PR card also takes the
+  // Spec tasks only take messages while the agent runs (if it can: `isBusy`); the spec PR card also takes the
   // changes request (feedback) while it awaits review. Other statuses are read-only.
   const specCanChat = task.status === 'coding' || (isSpecPr && task.status === 'awaiting_review')
   const canChat = isSpecTask || isSpecPr ? specCanChat : !isDraft && !isTerminal
+  const isBusy = RUNNING_STATUSES.includes(task.status) && !takesMessagesWhileRunning(task.agent_type)
+  // A spec PR explains its conflicts next to the steps that resolve them (SpecTaskInfo)
+  const showsError = isFailed || isCanceled || (task.status === 'merge_conflicts' && !isSpecPr)
 
   // Compute a reason to show when the chat input is disabled
   const disabledReason = isFailed
     ? 'The agent stopped due to an error. You can retry the task from the actions panel.'
     : isDone
       ? 'This task has been completed.'
-      : isDraft
-        ? undefined // input is hidden entirely for drafts
-        : undefined
+      : isBusy
+        ? BUSY_REASONS[task.kind]
+        : undefined // input is hidden entirely for drafts
 
   // Custom placeholder for plan_review status
   const chatPlaceholder = isSpecPr && task.status === 'awaiting_review'
@@ -154,12 +177,15 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
     taskStatus: task.status,
     onStatusChange: handleStatusChange,
     onComplete: (prUrl) => {
+      // A spec PR completes when its PR is created, and the button that created it says so
+      if (isSpecPr) return
       toast.success('Task completed!', {
         description: prUrl ? `PR: ${prUrl}` : 'Task finished successfully',
       })
     },
     onError: (message) => {
-      toast.error('Task failed', { description: message, duration: 8000 })
+      // One toast per task: the server can send two errors for one failure (a PR not created after its conflicts)
+      toast.error('Task failed', { id: `task-failed-${task.id}`, description: message, duration: 8000 })
     },
   })
 
@@ -176,6 +202,7 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
         <ChatMessageBubble
           key={(entry.data as ChatMessageEvent).id + '-' + index}
           message={entry.data as ChatMessageEvent}
+          isSpecRun={isSpecTask || isSpecPr}
         />
       )
     }
@@ -192,19 +219,37 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
     ? 'The agent encountered an error before producing any output.'
     : canChat
       ? 'Waiting for agent output...'
-      : 'Click Start to begin chatting with the agent'
+      : isSpecTask || isSpecPr
+        ? 'No agent output to show.' // Spec cards have no Start button
+        : 'Click Start to begin chatting with the agent'
 
   return (
     <div className={cn('flex flex-col h-full', className)}>
-      {/* Error banner when task has failed, merge conflicts, or canceled */}
-      {(task.status === 'failed' || task.status === 'merge_conflicts' || task.status === 'canceled') && task.error && (
-        <div className="flex items-start gap-2.5 border-b border-red-500/30 bg-red-950/60 dark:bg-red-50 px-4 py-3 text-sm text-red-300 dark:text-red-700">
-          <AlertCircle className="size-4 shrink-0 mt-0.5" />
+      {/* Error banner when task has failed or has merge conflicts; without the red when the user canceled it */}
+      {showsError && task.error && (
+        <div
+          className={cn(
+            'flex items-start gap-2.5 border-b px-4 py-3 text-sm',
+            isCanceled
+              ? 'border-zinc-500/30 bg-zinc-800 dark:bg-zinc-200 text-zinc-300 dark:text-zinc-700'
+              : 'border-red-500/30 bg-red-950/60 dark:bg-red-50 text-red-300 dark:text-red-700',
+          )}
+        >
+          {isCanceled ? (
+            <Ban className="size-4 shrink-0 mt-0.5" />
+          ) : (
+            <AlertCircle className="size-4 shrink-0 mt-0.5" />
+          )}
           <div className="min-w-0 space-y-1">
-            <p className="font-medium text-red-200 dark:text-red-800">
+            <p
+              className={cn(
+                'font-medium',
+                isCanceled ? 'text-zinc-200 dark:text-zinc-800' : 'text-red-200 dark:text-red-800',
+              )}
+            >
               {task.status === 'merge_conflicts'
                 ? 'Merge Conflicts'
-                : task.status === 'canceled'
+                : isCanceled
                   ? 'Task canceled'
                   : 'Task failed'}
             </p>
@@ -238,8 +283,9 @@ export function TaskChat({ task, readOnly = false, className }: TaskChatProps) {
       {/* Chat input or disabled reason */}
       {!readOnly && (
         <ChatInput
+          key={task.id}
           taskId={task.id}
-          disabled={!canChat}
+          disabled={!canChat || isBusy}
           disabledReason={disabledReason}
           onMessageSent={addUserMessage}
           placeholder={chatPlaceholder}

@@ -13,6 +13,8 @@ use tracing::{debug, info, warn};
 
 use crate::error::AppError;
 use crate::models::task::{Task, TaskKind, TaskStatus, UpdateTaskInput};
+use crate::services::task_event_service::{self, PersistEvent};
+use crate::utils::{truncate, SSEEvent, SSEEventType};
 
 // ============================================================================
 // Service-specific input type
@@ -223,7 +225,7 @@ fn extract_title_from_spec(spec: &str) -> Option<String> {
             // Remove leading markdown headers (e.g., "# ", "## ")
             let title = trimmed.trim_start_matches('#').trim_start();
             return if title.len() > 100 {
-                Some(format!("{}...", &title[..97]))
+                Some(format!("{}...", truncate(title, 97)))
             } else {
                 Some(title.to_string())
             };
@@ -263,7 +265,7 @@ pub fn create_task(
         } else if is_two_agent {
             let user_input = input.user_input.as_deref().unwrap_or("");
             if user_input.len() > 50 {
-                format!("{}...", &user_input[..47])
+                format!("{}...", truncate(user_input, 47))
             } else {
                 user_input.to_string()
             }
@@ -273,7 +275,7 @@ pub fn create_task(
     } else if is_two_agent {
         let user_input = input.user_input.as_deref().unwrap_or("");
         if user_input.len() > 50 {
-            format!("{}...", &user_input[..47])
+            format!("{}...", truncate(user_input, 47))
         } else {
             user_input.to_string()
         }
@@ -694,6 +696,54 @@ pub fn record_agent_outcome(
         )
         .map_err(AppError::Database)?;
     Ok(changes > 0)
+}
+
+/// The error of a standard task whose agent was working when the server stopped.
+const INTERRUPTED_RUN_MESSAGE: &str = "The server stopped while the agent was working. Retry to run it again.";
+
+/// After a restart nothing is running: every standard task left in a running
+/// status becomes `failed`, which the user can retry. This server only writes
+/// `planning`; a database that the old server used may have `coding` and
+/// `in_progress` too. A spec's cards belong to
+/// `spec_chain_service::reset_interrupted_chains`.
+///
+/// Each changed task's log gets an `error` event saying why it stopped, persisted
+/// with the changes as the SSE emitter would store it. Returns the ids changed.
+pub fn reset_interrupted_tasks(conn: &Connection) -> Result<Vec<String>, AppError> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+
+    let reset: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "UPDATE tasks SET status = 'failed', error = ?1, updated_at = ?2 \
+                 WHERE kind = 'standard' AND status IN ('planning', 'coding', 'in_progress') \
+                 RETURNING id",
+            )
+            .map_err(AppError::Database)?;
+        let rows = stmt
+            .query_map([INTERRUPTED_RUN_MESSAGE, now.as_str()], |row| row.get(0))
+            .map_err(AppError::Database)?;
+        rows.collect::<Result<_, _>>().map_err(AppError::Database)?
+    };
+
+    let events: Vec<PersistEvent> = reset
+        .iter()
+        .map(|id| PersistEvent {
+            entity_id: id.clone(),
+            entity_type: "task".to_string(),
+            // Same shape as `SSEEmitter::emit_error`.
+            event: SSEEvent {
+                event_type: SSEEventType::Error,
+                data: serde_json::json!({ "message": INTERRUPTED_RUN_MESSAGE }),
+            },
+            timestamp: now.clone(),
+        })
+        .collect();
+    task_event_service::insert_events(&tx, &events)?;
+
+    tx.commit().map_err(AppError::Database)?;
+    Ok(reset)
 }
 
 /// Deletes a task by its ID.
@@ -1237,6 +1287,28 @@ mod tests {
         assert_eq!(extract_title_from_spec("\n\n\n"), None);
     }
 
+    /// Byte 47 of the input, and 97 of the spec's title, is inside a `ñ`.
+    #[test]
+    fn a_long_title_is_cut_between_letters() {
+        let conn = setup_db();
+        let title_of = |user_input: String, title: Option<&str>| {
+            let input = CreateTaskServiceInput {
+                repository_id: Some("repo-1".to_string()),
+                user_input: Some(user_input),
+                title: title.map(String::from),
+                ..Default::default()
+            };
+            create_task(&conn, &input).unwrap().title
+        };
+        for title in [None, Some("")] {
+            assert_eq!(title_of("ñ".repeat(40), title), format!("{}...", "ñ".repeat(23)));
+            assert_eq!(title_of("a".repeat(60), title), format!("{}...", "a".repeat(47)));
+        }
+
+        assert_eq!(extract_title_from_spec(&"ñ".repeat(60)), Some(format!("{}...", "ñ".repeat(48))));
+        assert_eq!(extract_title_from_spec(&"a".repeat(120)), Some(format!("{}...", "a".repeat(97))));
+    }
+
     #[test]
     fn test_context_files_round_trip() {
         let conn = setup_db();
@@ -1374,6 +1446,7 @@ mod tests {
             tests: "pass".into(),
             notes: "all green".into(),
             dirty_files: vec!["x.txt".into()],
+            commit_sha: Some("deadbeef".into()),
         };
         let update = UpdateTaskInput {
             commit_sha: Some(Some("deadbeef".into())),

@@ -7,10 +7,14 @@ import { server } from '@/test/msw-server'
 import { createMockSpec } from '@/test/fixtures'
 import {
   useCancelChain,
+  useCancelSpec,
   useGenerateSpec,
+  useIsLeavingValidate,
   useOverrideValidation,
+  useReopenBrief,
   useResumeChain,
   useSendToTasks,
+  useSpecFeedback,
   useValidateSpec,
 } from '../use-spec-actions'
 import { specKeys } from '../query-keys'
@@ -119,8 +123,95 @@ describe('chain hooks', () => {
     expectInvalidated(keys)
   })
 
+  it.each([
+    ['cancel_requested', true],
+    ['cancelled', false],
+  ])('useCancelSpec answered %s refreshes the task lists: %s', async (status, refreshesTasks) => {
+    server.use(http.post('*/api/specs/s1/cancel', () => HttpResponse.json({ status })))
+    const client = new QueryClient()
+    const spy = vi.spyOn(client, 'invalidateQueries')
+    const { result } = renderHook(() => useCancelSpec(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    })
+    await act(() => result.current.mutateAsync('s1'))
+    const keys = spy.mock.calls.map(([filters]) => filters?.queryKey)
+    expect(keys).toContainEqual(specKeys.all)
+    expect(keys.some((key) => JSON.stringify(key) === JSON.stringify(taskKeys.lists()))).toBe(refreshesTasks)
+  })
+
+  it('useCancelSpec refreshes the spec and the task lists after a refusal', async () => {
+    server.use(
+      http.post('*/api/specs/s1/cancel', () =>
+        HttpResponse.json({ error: 'Conflict', message: 'No agent is running for this spec.' }, { status: 409 }),
+      ),
+    )
+    const client = new QueryClient()
+    const spy = vi.spyOn(client, 'invalidateQueries')
+    const { result } = renderHook(() => useCancelSpec(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    })
+    await act(() => expect(result.current.mutateAsync('s1')).rejects.toThrow('No agent is running for this spec.'))
+    expectInvalidated(spy.mock.calls.map(([filters]) => JSON.stringify(filters?.queryKey)))
+  })
+
   it('useCancelChain POSTs /cancel-chain', async () => {
     const { keys } = await run(() => useCancelChain(), '*/api/specs/s1/cancel-chain', (r) => r.mutateAsync('s1'))
     expectInvalidated(keys)
+  })
+})
+
+describe('useIsLeavingValidate', () => {
+  it.each([
+    ['useSendToTasks', 'send'],
+    ['useSpecFeedback', 'feedback'],
+    ['useReopenBrief', 'reopen-brief'],
+  ])('is true for the spec of %s until the refetch ends', async (hook, path) => {
+    let gets = 0
+    let endRequest = () => {}
+    let endRefetch = () => {}
+    const request = new Promise<void>((resolve) => (endRequest = resolve))
+    const refetch = new Promise<void>((resolve) => (endRefetch = resolve))
+    server.use(
+      http.get('*/api/specs/s1', async () => {
+        if (++gets > 1) await refetch
+        return HttpResponse.json(createMockSpec({ id: 's1' }))
+      }),
+      http.post(`*/api/specs/s1/${path}`, async () => {
+        await request
+        return HttpResponse.json({})
+      }),
+    )
+    const { result } = renderHook(
+      () => ({
+        detail: useSpec('s1'),
+        useSendToTasks: useSendToTasks(),
+        useSpecFeedback: useSpecFeedback(),
+        useReopenBrief: useReopenBrief(),
+        isLeaving: useIsLeavingValidate('s1'),
+        isOtherLeaving: useIsLeavingValidate('s2'),
+      }),
+      { wrapper: wrapper() },
+    )
+    await waitFor(() => expect(result.current.detail.data).toBeDefined())
+    expect(result.current.isLeaving).toBe(false)
+
+    act(() => {
+      if (hook === 'useSpecFeedback') result.current.useSpecFeedback.mutate({ id: 's1', message: 'Split T002' })
+      else if (hook === 'useSendToTasks') result.current.useSendToTasks.mutate('s1')
+      else result.current.useReopenBrief.mutate('s1')
+    })
+    await waitFor(() => expect(result.current.isLeaving).toBe(true))
+    expect(result.current.isOtherLeaving).toBe(false)
+
+    endRequest()
+    await waitFor(() => expect(gets).toBe(2))
+    expect(result.current.isLeaving).toBe(true)
+
+    endRefetch()
+    await waitFor(() => expect(result.current.isLeaving).toBe(false))
   })
 })

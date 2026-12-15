@@ -1,19 +1,21 @@
 'use client'
 
-import { useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Markdown } from '@/components/shared/markdown'
-import { useConfirmBrief } from '../../hooks/use-spec-actions'
+import { useConfirmBrief, useSaveBrief } from '../../hooks/use-spec-actions'
+import type { TextEdit } from '../../hooks/use-text-edit'
+import { isBriefReady } from '../../lib/stage'
 import type { Spec } from '../../types'
 import { PreviousSpec } from './previous-spec'
 import { SecurityWarnings } from './security-warnings'
 import { PaneScroll } from './stage-panes'
 
 interface BriefReviewProps {
-  /** A spec whose brief can be confirmed (see `isBriefReady`). */
   spec: Spec
+  /** The user's edit of the brief. */
+  edit: TextEdit
 }
 
 /**
@@ -30,31 +32,37 @@ const FAILED_CHANGE: Partial<Record<Spec['status'], string>> = {
  * preview, optional edit, and confirmation. The title, the actions and the
  * security warnings stay in place while the brief scrolls.
  */
-export function BriefReview({ spec }: BriefReviewProps) {
-  // Keyed on the brief: a new proposal starts at its top and discards an open edit.
-  return <BriefEditor key={spec.brief ?? ''} spec={spec} />
-}
-
-function BriefEditor({ spec }: BriefReviewProps) {
-  const [isEditing, setIsEditing] = useState(false)
-  const [draft, setDraft] = useState('')
+export function BriefReview({ spec, edit }: BriefReviewProps) {
+  const save = useSaveBrief()
   const confirm = useConfirmBrief()
 
-  const isBusy = spec.status === 'generating' || confirm.isPending
+  const isSending = save.isPending || confirm.isPending
+  const isBusy = spec.status === 'generating' || isSending
+  const canSave = edit.hasUnsavedChanges && edit.draft.trim().length > 0 && !isBusy
   const failedChange = FAILED_CHANGE[spec.status]
+  const isReady = isBriefReady(spec)
+  // While the agent runs, the brief waits for that and not for the user.
+  const hasOpenQuestions = !isReady && spec.status !== 'generating'
 
-  const startEditing = () => {
-    setDraft(spec.brief ?? '')
-    setIsEditing(true)
+  const handleSave = () => {
+    save.mutate(
+      { id: spec.id, brief: edit.draft },
+      {
+        onSuccess: () => {
+          toast.success('Brief saved.')
+          edit.close()
+        },
+        onError: (err) => toast.error(err.message),
+      },
+    )
   }
 
   const handleConfirm = () => {
-    // null keeps the agent's brief as it is
-    const edited = isEditing && draft !== spec.brief ? draft : null
     confirm.mutate(
-      { id: spec.id, brief: edited },
+      // null keeps the stored brief as it is
+      { id: spec.id, brief: edit.hasUnsavedChanges ? edit.draft : null },
       {
-        onSuccess: () => setIsEditing(false),
+        onSuccess: edit.close,
         onError: (err) => toast.error(err.message),
       },
     )
@@ -67,10 +75,19 @@ function BriefEditor({ spec }: BriefReviewProps) {
           <h3 id="brief-review-heading" className="text-sm font-medium">
             Proposed brief
           </h3>
-          <p className="text-xs text-muted-foreground">
-            This is the brief, not the spec yet. Confirm it to write the spec.
+          <p id="brief-review-next-step" className="text-xs text-muted-foreground">
+            {hasOpenQuestions
+              ? 'The brief still has open questions. Answer them in the chat before you confirm it.'
+              : 'This is the brief, not the spec yet. Confirm it to write the spec.'}
           </p>
           {failedChange && <p className="text-xs text-amber-700 dark:text-amber-400">{failedChange}</p>}
+          {edit.isOpen && (
+            // Mounted with the editor: a screen reader announces a change of text, not a new element.
+            <p role="status" className="text-xs text-amber-700 empty:sr-only dark:text-amber-400">
+              {edit.isOutdated &&
+                'The brief changed since you started editing. Saving or confirming your edit replaces the new version.'}
+            </p>
+          )}
         </div>
         <div className="flex flex-wrap gap-2">
           <Button
@@ -78,23 +95,36 @@ function BriefEditor({ spec }: BriefReviewProps) {
             size="sm"
             variant="outline"
             disabled={isBusy}
-            onClick={() => (isEditing ? setIsEditing(false) : startEditing())}
+            onClick={edit.isOpen ? edit.close : edit.open}
           >
-            {isEditing ? 'Cancel edit' : 'Edit'}
+            {edit.isOpen ? 'Cancel' : 'Edit'}
           </Button>
-          <Button type="button" size="sm" disabled={isBusy} onClick={handleConfirm}>
+          {edit.isOpen && (
+            <Button type="button" size="sm" variant="outline" disabled={!canSave} onClick={handleSave}>
+              Save
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            disabled={isBusy || !isReady}
+            aria-describedby={hasOpenQuestions ? 'brief-review-next-step' : undefined}
+            onClick={handleConfirm}
+          >
             Confirm and write spec
           </Button>
         </div>
       </div>
       {/* Many warnings scroll in their own box instead of leaving no room for the brief. */}
       <SecurityWarnings state={spec.brief_state} className="mx-4 my-2 max-h-20 shrink-0 overflow-y-auto" />
-      <PaneScroll aria-labelledby="brief-review-heading" className="space-y-6">
-        {isEditing ? (
+      {/* Keyed on the brief: a new one starts at its top. */}
+      <PaneScroll key={edit.baseText} aria-labelledby="brief-review-heading" className="space-y-6">
+        {edit.isOpen ? (
           <Textarea
             aria-label="Brief"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            value={edit.draft}
+            onChange={(e) => edit.change(e.target.value)}
+            readOnly={isSending}
             className="min-h-48 font-mono text-sm"
           />
         ) : (

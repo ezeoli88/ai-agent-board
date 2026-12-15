@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -8,9 +8,21 @@ pub struct Config {
     pub repos_base_dir: PathBuf,
     pub worktrees_dir: PathBuf,
     pub spec_attachments_dir: PathBuf,
+    /// Where each spec is planned (see `services::spec_worktree` and
+    /// [`spec_worktrees_dir`]).
+    pub spec_worktrees_dir: PathBuf,
     pub log_level: String,
     pub auth_enabled: bool,
     pub is_binary_mode: bool,
+}
+
+/// Where the specs of the database at `database_path` are planned: next to it
+/// and with its whole name. What no spec of the database needs is deleted there,
+/// so another database in the same folder must have its own.
+fn spec_worktrees_dir(database_path: &Path) -> PathBuf {
+    let mut name = database_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".spec-worktrees");
+    database_path.with_file_name(name)
 }
 
 /// Returns the OS-specific data directory for the application.
@@ -171,6 +183,7 @@ impl Config {
                 .unwrap_or_default()
                 .join("spec-attachments"),
         };
+        let spec_worktrees_dir = spec_worktrees_dir(&database_path);
         let port_env: u16 = env_or("PORT", "51767").parse().unwrap_or(51767);
         let port = port_override.unwrap_or(port_env);
 
@@ -186,6 +199,7 @@ impl Config {
             repos_base_dir,
             worktrees_dir,
             spec_attachments_dir,
+            spec_worktrees_dir,
             log_level,
             auth_enabled,
             is_binary_mode,
@@ -200,5 +214,18 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_database_has_its_own_planning_directories() {
+        let dir = |database: &str| spec_worktrees_dir(&Path::new("data").join(database));
+        assert_eq!(dir("agent-board.db"), Path::new("data").join("agent-board.db.spec-worktrees"));
+        assert_ne!(dir("agent-board.db"), dir("other.db"));
+        assert_ne!(dir("agent-board.db"), dir("agent-board.sqlite"));
     }
 }

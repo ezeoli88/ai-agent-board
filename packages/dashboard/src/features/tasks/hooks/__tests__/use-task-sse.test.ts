@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -46,9 +47,27 @@ function getLatestEventSource() {
     simulateOpen: () => void
     simulateMessage: (type: string, data: string) => void
     simulateError: () => void
+    onerror: ((event: Event) => void) | null
     close: () => void
   }> }).instances
   return instances[instances.length - 1]
+}
+
+const countStreams = () => (EventSource as unknown as { instances: unknown[] }).instances.length
+
+type ServerEvent = [type: string, data: object]
+
+/** Sends events on the latest stream as a browser does: one named `error` also fires `onerror`, and a closed stream delivers nothing. */
+function serverSends(...events: ServerEvent[]) {
+  const es = getLatestEventSource()
+  act(() => {
+    if (es.readyState === 0) es.simulateOpen()
+    for (const [type, data] of events) {
+      if (es.readyState === 2) return
+      es.simulateMessage(type, JSON.stringify(data))
+      if (type === 'error') es.onerror?.(new MessageEvent('error', { data: JSON.stringify(data) }))
+    }
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -240,10 +259,10 @@ describe('useTaskSSE', () => {
   })
 
   // ========================================================================
-  // Event handling: complete (terminal)
+  // Event handling: complete
   // ========================================================================
 
-  it('calls onComplete, closes EventSource, and does NOT reconnect on complete event', () => {
+  it('calls onComplete, and does NOT reconnect when the server ends the stream of a done task', () => {
     const onComplete = vi.fn()
     const wrapper = createWrapper(queryClient)
     const { result } = renderHook(
@@ -254,21 +273,18 @@ describe('useTaskSSE', () => {
     const es = getLatestEventSource()
     act(() => {
       es.simulateOpen()
+      es.simulateMessage('status', JSON.stringify({ status: 'done' }))
       es.simulateMessage('complete', JSON.stringify({ pr_url: 'https://github.com/pull/1' }))
     })
 
     expect(onComplete).toHaveBeenCalledWith('https://github.com/pull/1')
-    expect(result.current.connectionStatus).toBe('disconnected')
-    expect(es.readyState).toBe(2)
 
-    // Simulate connection error after terminal event - should NOT reconnect
-    const instancesBefore = (EventSource as unknown as { instances: unknown[] }).instances.length
     act(() => {
       es.simulateError()
       vi.advanceTimersByTime(5000)
     })
-    const instancesAfter = (EventSource as unknown as { instances: unknown[] }).instances.length
-    expect(instancesAfter).toBe(instancesBefore)
+    expect(result.current.connectionStatus).toBe('disconnected')
+    expect(countStreams()).toBe(1)
   })
 
   // ========================================================================
@@ -313,6 +329,46 @@ describe('useTaskSSE', () => {
     })
 
     expect(onError).not.toHaveBeenCalled()
+  })
+
+  describe('a task the user canceled', () => {
+    /** Sends the events to a connected hook and returns what `onError` was told. */
+    function errorsOf(...events: [type: string, data: object][]) {
+      const onError = vi.fn()
+      renderHook(() => useTaskSSE({ taskId: 'task-1', enabled: true, onError }), { wrapper: createWrapper(queryClient) })
+      const es = getLatestEventSource()
+      act(() => {
+        es.simulateOpen()
+        for (const [type, data] of events) es.simulateMessage(type, JSON.stringify(data))
+      })
+      return onError.mock.calls.flat()
+    }
+
+    // Live, the server sends the error first
+    it.each(['Task canceled by user', 'Agent run canceled by user'])('is not an error while connected: %s', (message) => {
+      expect(errorsOf(['status', { status: 'coding' }], ['error', { message }])).toEqual([])
+    })
+
+    // On opening a canceled task, its status comes first. The message is why it last failed, or a default.
+    it.each(['Task canceled by user', 'Task canceled by user (agent not running)', 'Task failed', 'tests broke'])(
+      'is not an error when its history is replayed: %s',
+      (message) => {
+        expect(errorsOf(['status', { status: 'canceled' }], ['error', { message }])).toEqual([])
+      },
+    )
+
+    it('still reports a failure, live, replayed, or of a run started after the cancellation', () => {
+      const error: [string, object] = ['error', { message: 'tests broke' }]
+      expect(errorsOf(['status', { status: 'coding' }], error)).toEqual(['tests broke'])
+      expect(errorsOf(['status', { status: 'failed' }], error)).toEqual(['tests broke'])
+      expect(errorsOf(['status', { status: 'canceled' }], ['status', { status: 'planning' }], error)).toEqual(['tests broke'])
+    })
+
+    it('is told apart by texts the server still has', () => {
+      const source = (file: string) => readFileSync(`../server-rs/src/${file}`, 'utf8')
+      expect(source('routes/tasks.rs')).toContain('emit_error(&id, "Task canceled by user")')
+      expect(source('services/spec_chain_service.rs')).toContain('RUN_CANCELED: &str = "Agent run canceled by user"')
+    })
   })
 
   // ========================================================================
@@ -410,29 +466,67 @@ describe('useTaskSSE', () => {
     expect(instancesAfter).toBeGreaterThan(instancesBefore)
   })
 
-  it('does NOT reconnect after connection error when terminal event was received', () => {
-    const wrapper = createWrapper(queryClient)
-    renderHook(
-      () => useTaskSSE({ taskId: 'task-1', enabled: true, onComplete: vi.fn() }),
-      { wrapper },
-    )
+  describe('after a run ends', () => {
+    const status = (name: string): ServerEvent => ['status', { status: name }]
+    const error: ServerEvent = ['error', { message: 'tests broke' }]
 
-    const es = getLatestEventSource()
-    act(() => {
-      es.simulateOpen()
-      // Receive terminal event first
-      es.simulateMessage('complete', JSON.stringify({ pr_url: '' }))
+    function connect() {
+      const onError = vi.fn()
+      const onChatMessage = vi.fn()
+      const { result } = renderHook(() => useTaskSSE({ taskId: 'task-1', enabled: true, onError, onChatMessage }), {
+        wrapper: createWrapper(queryClient),
+      })
+      return { onError, onChatMessage, connection: () => result.current.connectionStatus }
+    }
+
+    /** The server ends the stream, or the connection drops. */
+    const endStream = () => act(() => getLatestEventSource().simulateError())
+    const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms))
+
+    // In the order the server sends them
+    it.each<[string, ServerEvent[]]>([
+      ['a change request, or a PR, failed', [error, status('awaiting_review')]],
+      ['the user canceled a change request', [['error', { message: 'Agent run canceled by user' }], status('awaiting_review')]],
+      ['the PR has conflicts', [status('merge_conflicts'), error]],
+      ['the PR was created', [['complete', { pr_url: 'https://github.com/pull/1' }], status('pr_created')]],
+      ['the task failed', [error, status('failed')]],
+    ])('brings the next run on the same stream: %s', (_, ending) => {
+      const { onChatMessage, connection } = connect()
+      serverSends(status('coding'), ...ending)
+      serverSends(status('coding'), ['chat_message', { id: 'm1', role: 'assistant', content: 'On it' }])
+
+      expect(onChatMessage).toHaveBeenCalledTimes(1)
+      expect(connection()).toBe('connected')
+      wait(60_000)
+      expect(countStreams()).toBe(1)
     })
 
-    const instancesBefore = (EventSource as unknown as { instances: unknown[] }).instances.length
+    it('reconnects when the stream drops and the task can go on, without reporting the old error again', () => {
+      const { onError, connection } = connect()
+      serverSends(status('coding'), error, status('awaiting_review'))
+      endStream()
+      wait(3000)
+      expect(countStreams()).toBe(2)
+      serverSends(status('awaiting_review'))
+      expect(connection()).toBe('connected')
+      expect(onError.mock.calls).toEqual([['tests broke']])
 
-    act(() => {
-      es.simulateError()
-      vi.advanceTimersByTime(5000)
+      // But a run that failed while it was disconnected is reported
+      endStream()
+      wait(3000)
+      serverSends(status('failed'), ['error', { message: 'no disk space' }])
+      expect(onError.mock.calls).toEqual([['tests broke'], ['no disk space']])
     })
 
-    const instancesAfter = (EventSource as unknown as { instances: unknown[] }).instances.length
-    expect(instancesAfter).toBe(instancesBefore)
+    it.each(['failed', 'canceled'])('does NOT reconnect when the server ends the stream of a %s task', (name) => {
+      const { onError, connection } = connect()
+      serverSends(status(name), error)
+      endStream()
+      wait(60_000)
+      expect(countStreams()).toBe(1)
+      expect(connection()).toBe('disconnected')
+      expect(onError).toHaveBeenCalledTimes(name === 'failed' ? 1 : 0)
+    })
   })
 
   // ========================================================================

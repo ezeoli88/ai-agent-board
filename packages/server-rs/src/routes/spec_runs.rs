@@ -8,17 +8,19 @@
 //! read-only agent ([`start_spec_agent`]).
 
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::agent::sdd_prompts::{
     build_generate_prompt, build_validate_prompt, Adjustment, GeneratePromptInput,
-    ValidatePromptInput,
+    ValidatePromptInput, Workspace,
 };
 use crate::agent::AgentEntityContext;
 use crate::error::AppError;
 use crate::models::spec::Spec;
 use crate::routes::spec_chain;
 use crate::routes::specs::{prepare_spec_run, spec_runner_options, start_spec_agent, SpecRunSetup};
+use crate::services::spec_worktree::{self, PlanDir};
 use crate::services::spec_service;
 use crate::AppState;
 
@@ -51,7 +53,7 @@ pub(crate) async fn launch_generate(
         .db
         .call(move |conn| spec_service::begin_generate_run(conn, &id, adjustment.as_deref()))
         .await?;
-    let prompt = generate_prompt(&started.spec, setup.repo_context.as_deref(), &setup.cwd_str());
+    let prompt = generate_prompt(&started.spec, setup.repo_context.as_deref(), setup.workspace());
     let run = spec_runner_options(spec_id, setup, prompt, vec![]);
     start_spec_agent(state, spec_id, started.previous_status, run).await?;
     Ok(started.spec)
@@ -71,7 +73,7 @@ pub(crate) async fn start_validate(state: &AppState, spec_id: &str) -> Result<Sp
         .db
         .call(move |conn| spec_service::begin_validate_run(conn, &id))
         .await?;
-    let prompt = validate_prompt(&started.spec, setup.repo_context.as_deref(), &setup.cwd_str());
+    let prompt = validate_prompt(&started.spec, setup.repo_context.as_deref(), setup.workspace());
     let run = spec_runner_options(spec_id, setup, prompt, vec![]);
     start_spec_agent(state, spec_id, started.previous_status, run).await?;
     Ok(started.spec)
@@ -83,16 +85,31 @@ pub(crate) async fn start_validate(state: &AppState, spec_id: &str) -> Result<Sp
 /// was stored, so the stored state decides:
 /// - a spec run: a validation starts after a generate run left a spec that
 ///   needs one (see `spec_service::needs_auto_validate`); a failed or
-///   cancelled generate, or a finished validate, needs nothing;
+///   cancelled generate, or a finished validate, needs nothing. If the spec was
+///   deleted or sent meanwhile, its planning directory can go now;
 /// - a task run: a spec task's chain moves on or stops (see
 ///   [`spec_chain::chain_run_finished`]); other tasks need nothing.
+///
+/// A spec run is dealt with on its own, so that preparing its directory holds up
+/// no other spec: whatever else starts a run of the spec meanwhile, only one
+/// claims it (`spec_service::begin_validate_run`). When the listener is stopped,
+/// so are these.
 pub async fn handle_finished_runs(state: AppState, mut rx: UnboundedReceiver<AgentEntityContext>) {
+    let mut spec_runs = JoinSet::new();
     while let Some(ctx) = rx.recv().await {
+        while spec_runs.try_join_next().is_some() {}
         match ctx {
-            AgentEntityContext::Spec { spec_id } => auto_validate(&state, &spec_id).await,
+            AgentEntityContext::Spec { spec_id } => {
+                let state = state.clone();
+                spec_runs.spawn(async move {
+                    auto_validate(&state, &spec_id).await;
+                    discard_plan_dir(&state, &spec_id);
+                });
+            }
             AgentEntityContext::Task { task_id } => spec_chain::chain_run_finished(&state, &task_id).await,
         }
     }
+    while spec_runs.join_next().await.is_some() {}
 }
 
 /// Starts a validation if the spec needs one. Never fails: a refusal is
@@ -131,6 +148,38 @@ async fn auto_validate(state: &AppState, spec_id: &str) {
     }
 }
 
+/// Removes, in the background, the directory the spec was planned in, if it is
+/// no longer planned: deleted, or sent to code. Call it after that is stored.
+///
+/// Never while an agent of the spec is tracked: its end calls this again (see
+/// [`handle_finished_runs`]). What can't be removed is left for the next
+/// startup ([`sweep_plan_dirs`]).
+pub(crate) fn discard_plan_dir(state: &AppState, spec_id: &str) {
+    let (state, spec_id) = (state.clone(), spec_id.to_string());
+    tokio::spawn(async move { remove_unless_planned(&state, &spec_id).await });
+}
+
+/// Removes the planning directories of the specs that are no longer planned,
+/// which a server that was stopped, or a directory in use, left behind.
+pub(crate) async fn sweep_plan_dirs(state: AppState) {
+    for spec_id in spec_worktree::spec_ids(&state.config.spec_worktrees_dir) {
+        remove_unless_planned(&state, &spec_id).await;
+    }
+}
+
+async fn remove_unless_planned(state: &AppState, spec_id: &str) {
+    // Not a spec's: not ours to delete.
+    let Ok(dir) = PlanDir::lock(&state.config.spec_worktrees_dir, spec_id).await else { return };
+    if state.agent_service.is_running(spec_id).await {
+        return;
+    }
+    match load_spec(state, spec_id).await {
+        Ok(spec) if spec_service::is_planned(&spec.stage) => {}
+        Ok(_) | Err(AppError::NotFound(_)) => dir.remove().await,
+        Err(e) => warn!(spec_id, error = %e, "Could not read the spec of a planning directory"),
+    }
+}
+
 async fn load_spec(state: &AppState, spec_id: &str) -> Result<Spec, AppError> {
     let id = spec_id.to_string();
     state
@@ -152,7 +201,7 @@ pub(crate) async fn ensure_no_tracked_agent(state: &AppState, spec_id: &str) -> 
 /// The prompt for a generate run of `spec` as claimed. It reworks the
 /// previous version only when the user's adjustment is pending (the last
 /// generate message is theirs); otherwise it generates from the brief.
-fn generate_prompt(spec: &Spec, repo_context: Option<&str>, cwd: &str) -> String {
+fn generate_prompt(spec: &Spec, repo_context: Option<&str>, workspace: Workspace) -> String {
     let adjustment = spec_service::has_pending_adjustment(spec).then(|| Adjustment {
         previous_spec: spec.current_spec(),
         previous_tasks: &spec.generated_tasks,
@@ -162,20 +211,20 @@ fn generate_prompt(spec: &Spec, repo_context: Option<&str>, cwd: &str) -> String
     build_generate_prompt(&GeneratePromptInput {
         brief: spec.brief.as_deref().unwrap_or_default(),
         repo_context,
-        workspace_path: cwd,
+        workspace,
         adjustment,
     })
 }
 
 /// The prompt for a validate run of `spec`: the brief, the current spec (the
 /// user's edit included) and the tasks.
-fn validate_prompt(spec: &Spec, repo_context: Option<&str>, cwd: &str) -> String {
+fn validate_prompt(spec: &Spec, repo_context: Option<&str>, workspace: Workspace) -> String {
     build_validate_prompt(&ValidatePromptInput {
         brief: spec.brief.as_deref().unwrap_or_default(),
         spec: spec.current_spec().unwrap_or_default(),
         tasks: &spec.generated_tasks,
         repo_context,
-        workspace_path: cwd,
+        workspace,
     })
 }
 
@@ -187,6 +236,8 @@ mod tests {
         ValidationGap,
     };
     use crate::models::spec::SpecStatus;
+
+    const REPO: Workspace = Workspace { path: "C:/repo", temporary: false };
 
     fn message(role: RefineRole, content: &str) -> RefineMessage {
         RefineMessage { role, content: content.into(), at: "t".into() }
@@ -246,7 +297,7 @@ mod tests {
     #[test]
     fn generate_prompt_without_a_pending_adjustment_starts_from_the_brief() {
         // The last message is the agent's: a retry, not a requested change.
-        let prompt = generate_prompt(&generated_spec(), Some("## Repository: demo"), "C:/repo");
+        let prompt = generate_prompt(&generated_spec(), Some("## Repository: demo"), REPO);
 
         for needle in ["CONFIRMED BRIEF", "## Repository: demo", "`C:/repo`"] {
             assert!(prompt.contains(needle), "missing {needle}");
@@ -261,7 +312,7 @@ mod tests {
         let mut spec = generated_spec();
         spec.generate_messages.push(message(RefineRole::User, "ADD THE TOGGLE"));
 
-        let prompt = generate_prompt(&spec, None, "C:/repo");
+        let prompt = generate_prompt(&spec, None, REPO);
 
         for needle in [
             "CONFIRMED BRIEF",
@@ -280,7 +331,7 @@ mod tests {
 
     #[test]
     fn validate_prompt_checks_the_current_spec_and_tasks_against_the_brief() {
-        let prompt = validate_prompt(&generated_spec(), Some("## Repository: demo"), "C:/repo");
+        let prompt = validate_prompt(&generated_spec(), Some("## Repository: demo"), REPO);
 
         for needle in ["CONFIRMED BRIEF", "USER EDIT", "PREVIOUS TASK", "## Repository: demo"] {
             assert!(prompt.contains(needle), "missing {needle}");

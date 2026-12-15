@@ -3,9 +3,11 @@ import { http, HttpResponse } from 'msw'
 import { toast } from 'sonner'
 import { server } from '@/test/msw-server'
 import { createMockSpec, createMockValidation } from '@/test/fixtures'
-import { renderWithProviders, screen, userEvent, waitFor } from '@/test/test-utils'
+import { reloadDrafts } from '@/test/reload-drafts'
+import { createTestQueryClient, renderWithProviders, screen, userEvent, waitFor } from '@/test/test-utils'
 import type { Spec } from '../../../types'
 import { AdjustConversation } from '../adjust-conversation'
+import { RefineConversation } from '../refine-conversation'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
@@ -36,6 +38,12 @@ describe('AdjustConversation', () => {
     )
     expect(screen.getByText('5').tagName).toBe('STRONG')
     expect(screen.getByText('Split T002')).toBeInTheDocument()
+  })
+
+  it("shows the line breaks of the agent's message", () => {
+    const note = { ...messages[0], content: 'Changed:\nT002\nT003' }
+    renderWithProviders(<Conversation spec={createMockSpec({ status: 'ready', generate_messages: [note] })} />)
+    expect(screen.getByRole('listitem').querySelectorAll('br')).toHaveLength(2)
   })
 
   it('is disabled while generating', () => {
@@ -122,6 +130,28 @@ describe('AdjustConversation', () => {
     await waitFor(() => expect(screen.getByRole('textbox')).toHaveValue(''))
   })
 
+  it('takes no more text while the message is on its way, and keeps the message when it fails', async () => {
+    let refuse = () => {}
+    const answer = new Promise<void>((resolve) => (refuse = resolve))
+    server.use(
+      http.post('*/api/specs/spec-1/feedback', async () => {
+        await answer
+        return HttpResponse.json({ message: 'No' }, { status: 409 })
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<Conversation spec={createMockSpec({ status: 'ready' })} />)
+    const box = screen.getByRole('textbox')
+    await user.type(box, 'Add tests{Enter}')
+    await waitFor(() => expect(box).toHaveAttribute('readonly'))
+    await user.type(box, ' and docs')
+    expect(box).toHaveValue('Add tests')
+
+    refuse()
+    await waitFor(() => expect(box).not.toHaveAttribute('readonly'))
+    expect(box).toHaveValue('Add tests')
+  })
+
   it('shows the server message in a toast on error', async () => {
     server.use(
       http.post('*/api/specs/spec-1/feedback', () =>
@@ -135,5 +165,60 @@ describe('AdjustConversation', () => {
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith('The agent is still running for this spec. Wait for it to finish.'),
     )
+  })
+
+  describe('a message that was not sent', () => {
+    const checked = createMockSpec({ stage: 'validate', status: 'ready' })
+    const box = () => screen.getByRole('textbox', { name: 'Ask for changes' })
+
+    it('is there when the user comes back, also after a reload', async () => {
+      const user = userEvent.setup()
+      const { unmount } = renderWithProviders(<Conversation spec={checked} />)
+      await user.type(box(), 'Add tests')
+      unmount()
+
+      renderWithProviders(<Conversation spec={checked} />).unmount()
+      await reloadDrafts()
+      renderWithProviders(<Conversation spec={checked} />)
+      expect(box()).toHaveValue('Add tests')
+    })
+
+    it('is not the one of another spec, nor the one of the chat about the brief', async () => {
+      server.use(http.get('*/api/specs/spec-1/attachments', () => HttpResponse.json([])))
+      const user = userEvent.setup()
+      const { unmount } = renderWithProviders(<Conversation spec={checked} />)
+      await user.type(box(), 'Add tests')
+      unmount()
+
+      const other = renderWithProviders(<Conversation spec={{ ...checked, id: 'spec-2' }} />)
+      expect(box()).toHaveValue('')
+      other.unmount()
+      renderWithProviders(<RefineConversation spec={{ ...checked, stage: 'refine' }} logs={[]} />)
+      expect(screen.getByRole('textbox', { name: 'Your answer' })).toHaveValue('')
+    })
+
+    // The message takes the spec to another stage, which has a chat of its own.
+    it('is gone when it is accepted and the chat that sent it is not there any more', async () => {
+      let accept = () => {}
+      const answer = new Promise<void>((resolve) => (accept = resolve))
+      server.use(
+        http.post('*/api/specs/spec-1/feedback', async () => {
+          await answer
+          return HttpResponse.json({ status: 'agent_resumed' })
+        }),
+      )
+      const queryClient = createTestQueryClient()
+      const user = userEvent.setup()
+      const { unmount } = renderWithProviders(<Conversation spec={checked} />, { queryClient })
+      await user.type(box(), 'Add tests{Enter}')
+      await waitFor(() => expect(box()).toHaveAttribute('readonly'))
+      unmount()
+
+      renderWithProviders(<Conversation spec={{ ...checked, stage: 'generate' }} />, { queryClient })
+      expect(box()).toHaveValue('Add tests')
+      expect(box()).toHaveAttribute('readonly')
+      accept()
+      await waitFor(() => expect(box()).toHaveValue(''))
+    })
   })
 })

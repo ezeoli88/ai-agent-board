@@ -54,7 +54,7 @@ export function TaskDiff({ taskId }: TaskDiffProps) {
           <FileCode className="size-12 text-muted-foreground mb-4 opacity-50" />
           <p className="text-lg font-medium">No changes found</p>
           <p className="text-sm text-muted-foreground mt-1">
-            This task has not made any code changes yet.
+            No code changes are recorded for this task.
           </p>
         </CardContent>
       </Card>

@@ -88,8 +88,9 @@ function LoadedPanel({ spec, isFetching }: { spec: Spec; isFetching: boolean }) 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <header className="shrink-0 space-y-3 border-b border-border px-4 py-4 md:px-6">
-        <div className="flex items-start gap-3">
-          <div className="min-w-0 flex-1 text-lg font-semibold tracking-tight">
+        {/* The title keeps at least `basis-60`: in a narrow panel the rest goes to the next line. */}
+        <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
+          <div className="min-w-0 grow basis-60 text-lg font-semibold tracking-tight wrap-anywhere">
             <InlineEdit
               value={spec.title}
               onSave={handleSaveTitle}

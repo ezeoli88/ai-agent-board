@@ -1,29 +1,22 @@
 'use client'
 
-import { Link, useLocation } from '@tanstack/react-router'
+import { Link } from '@tanstack/react-router'
 import { Plus, Layers, Settings } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { MobileNav } from './mobile-nav'
 import { ThemeToggle } from './theme-toggle'
-import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
-import { useSpecUIStore } from '@/features/specs/stores/spec-ui-store'
+import { useCreateAction } from './use-create-action'
 
 export function Header() {
-  const { pathname } = useLocation()
-  const openCreateTask = useTaskUIStore((state) => state.openCreateModal)
-  const openCreateSpec = useSpecUIStore((state) => state.openCreateModal)
-
-  // In the Specs section the primary action creates a spec instead of a task.
-  const inSpecs = pathname === '/specs' || pathname.startsWith('/specs/')
-  const createLabel = inSpecs ? 'New Spec' : 'New Task'
-
-  // The specs workspace mounts the New Spec dialog on /specs and on
-  // /specs/$specId alike, so it opens in place.
-  const handleCreate = inSpecs ? openCreateSpec : openCreateTask
+  const { label, description, onCreate } = useCreateAction()
 
   return (
     // The height is here, with the border: the pages below are `100vh - 56px` tall.
     <header className="sticky top-0 z-50 h-14 w-full border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
       <div className="flex h-full items-center px-4 md:px-6">
+        {/* Menu, where the sidebar does not show */}
+        <MobileNav />
+
         {/* Logo */}
         <div className="flex items-center">
           <Link
@@ -43,16 +36,16 @@ export function Header() {
           <Button
             size="sm"
             className="hidden sm:inline-flex items-center gap-2"
-            onClick={handleCreate}
+            onClick={onCreate}
           >
             <Plus className="h-4 w-4" />
-            <span>{createLabel}</span>
+            <span>{label}</span>
           </Button>
           <Button
             size="icon"
             className="h-9 w-9 sm:hidden"
-            onClick={handleCreate}
-            aria-label={inSpecs ? 'Create new spec' : 'Create new task'}
+            onClick={onCreate}
+            aria-label={description}
           >
             <Plus className="h-5 w-5" />
           </Button>

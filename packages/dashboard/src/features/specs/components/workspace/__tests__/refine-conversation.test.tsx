@@ -3,8 +3,10 @@ import { http, HttpResponse } from 'msw'
 import { toast } from 'sonner'
 import { specsApi } from '@/lib/api-client'
 import { server } from '@/test/msw-server'
+import { useDraftStore } from '@/stores/draft-store'
 import { createBriefState, createMockSpec } from '@/test/fixtures'
-import { renderWithProviders, screen, userEvent, waitFor, within } from '@/test/test-utils'
+import { reloadDrafts } from '@/test/reload-drafts'
+import { createTestQueryClient, fireEvent, renderWithProviders, screen, userEvent, waitFor, within } from '@/test/test-utils'
 import type { SpecLogEntry } from '../../../hooks/use-spec-sse'
 import type { Spec, SpecAttachment } from '../../../types'
 import { RefineConversation } from '../refine-conversation'
@@ -42,6 +44,14 @@ describe('RefineConversation', () => {
     const items = screen.getAllByRole('listitem')
     expect(items.map((li) => li.textContent)).toEqual(['Which provider?', 'Stripe', 'Which currency?'])
     expect(screen.getByText('currency').tagName).toBe('STRONG')
+  })
+
+  it("shows the line breaks of the agent's question", () => {
+    const question = { ...messages[0], content: 'Which one?\nA) Email\nB) In-app' }
+    renderWithProviders(
+      <RefineConversation spec={createMockSpec({ status: 'ready', refine_messages: [question] })} logs={[]} />,
+    )
+    expect(screen.getByRole('listitem').querySelectorAll('br')).toHaveLength(2)
   })
 
   it('disables the input and shows a hint while the agent is thinking', () => {
@@ -262,6 +272,30 @@ describe('RefineConversation', () => {
     await waitFor(() => expect(bodies).toEqual([{ message: 'EUR' }]))
   })
 
+  it('takes no more text while the answer is on its way, then clears the box', async () => {
+    let accept = () => {}
+    const response = new Promise<void>((resolve) => (accept = resolve))
+    server.use(
+      http.post('*/api/specs/spec-1/feedback', async () => {
+        await response
+        return HttpResponse.json({ status: 'feedback_sent' })
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(
+      <RefineConversation spec={createMockSpec({ status: 'ready', refine_messages: messages })} logs={[]} />,
+    )
+    const box = screen.getByRole('textbox', { name: 'Your answer' })
+    await user.type(box, 'EUR{Enter}')
+    await waitFor(() => expect(box).toHaveAttribute('readonly'))
+    await user.type(box, ' or USD')
+    expect(box).toHaveValue('EUR')
+
+    accept()
+    await waitFor(() => expect(box).toHaveValue(''))
+    expect(box).not.toHaveAttribute('readonly')
+  })
+
   it('shows the server message in a toast on error', async () => {
     server.use(
       http.post('*/api/specs/spec-1/feedback', () =>
@@ -280,5 +314,146 @@ describe('RefineConversation', () => {
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('still thinking')),
     )
+  })
+
+  describe('an answer that was not sent', () => {
+    const asking = createMockSpec({ status: 'ready', refine_messages: messages })
+    const box = () => screen.getByRole('textbox', { name: 'Your answer' })
+    const draft = () => useDraftStore.getState().texts['spec-refine:spec-1']
+
+    /** Opens the chat of a spec, in the same app each time. */
+    function setup() {
+      const queryClient = createTestQueryClient()
+      const user = userEvent.setup()
+      return {
+        user,
+        open: (spec: Spec) => renderWithProviders(<RefineConversation spec={spec} logs={[]} />, { queryClient }),
+      }
+    }
+
+    /** The server answers when the test says so. */
+    function holdFeedback() {
+      const held = { requests: 0, accept: () => {}, refuse: (_message: string) => {} }
+      const answer = new Promise<Response>((resolve) => {
+        held.accept = () => resolve(HttpResponse.json({ status: 'agent_resumed' }))
+        held.refuse = (message) => resolve(HttpResponse.json({ message }, { status: 409 }))
+      })
+      server.use(
+        http.post('*/api/specs/spec-1/feedback', () => {
+          held.requests++
+          return answer
+        }),
+      )
+      return held
+    }
+
+    it('is there when the user comes back, also after a reload', async () => {
+      const { user, open } = setup()
+      const { unmount } = open(asking)
+      await user.type(box(), 'EUR')
+      unmount()
+
+      open(asking).unmount()
+      await reloadDrafts()
+      open(asking)
+      expect(box()).toHaveValue('EUR')
+      expect(screen.getByRole('button', { name: 'Send answer' })).toBeEnabled()
+    })
+
+    it('is there when the brief arrived while the user was away: it is the same conversation', async () => {
+      const { user, open } = setup()
+      const { unmount } = open(asking)
+      await user.type(box(), 'Also add a logout button')
+      unmount()
+
+      const answered = messages.slice(0, 2)
+      open({ ...asking, refine_messages: answered, brief: '# Brief', brief_state: createBriefState() })
+      expect(box()).toHaveAttribute('placeholder', 'Ask for changes to the brief…')
+      expect(box()).toHaveValue('Also add a logout button')
+    })
+
+    it('does not show up in another spec', async () => {
+      server.use(http.get('*/api/specs/spec-2/attachments', () => HttpResponse.json([])))
+      const { user, open } = setup()
+      const { unmount } = open(asking)
+      await user.type(box(), 'EUR')
+      unmount()
+
+      open({ ...asking, id: 'spec-2' })
+      expect(box()).toHaveValue('')
+    })
+
+    it('is gone once the user deletes it', async () => {
+      const { user, open } = setup()
+      const { unmount } = open(asking)
+      await user.type(box(), 'EUR')
+      await user.clear(box())
+      unmount()
+
+      open(asking)
+      expect(box()).toHaveValue('')
+    })
+
+    it('is gone when the server accepts it after the user left', async () => {
+      const held = holdFeedback()
+      const { user, open } = setup()
+      const { unmount } = open(asking)
+      await user.type(box(), 'EUR{Enter}')
+      await waitFor(() => expect(held.requests).toBe(1))
+      unmount()
+      expect(draft()).toBe('EUR')
+
+      held.accept()
+      await waitFor(() => expect(draft()).toBeUndefined())
+      open(asking)
+      expect(box()).toHaveValue('')
+    })
+
+    it('stays, and the reason shows, when the server refuses it after the user left', async () => {
+      const held = holdFeedback()
+      const { user, open } = setup()
+      const { unmount } = open(asking)
+      await user.type(box(), 'EUR{Enter}')
+      await waitFor(() => expect(held.requests).toBe(1))
+      unmount()
+
+      held.refuse('The agent is still thinking.')
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('The agent is still thinking.'))
+      open(asking)
+      expect(box()).toHaveValue('EUR')
+      expect(box()).not.toHaveAttribute('readonly')
+    })
+
+    it('is still on its way when the user comes back before the answer: not changed nor sent again', async () => {
+      const held = holdFeedback()
+      const { user, open } = setup()
+      const { unmount } = open(asking)
+      await user.type(box(), 'EUR{Enter}')
+      await waitFor(() => expect(held.requests).toBe(1))
+      unmount()
+
+      open(asking)
+      expect(box()).toHaveAttribute('readonly')
+      expect(screen.getByRole('button', { name: 'Add files' })).toBeDisabled()
+      await user.type(box(), ' or USD{Enter}')
+      expect(box()).toHaveValue('EUR')
+
+      held.accept()
+      await waitFor(() => expect(box()).toHaveValue(''))
+      await waitFor(() => expect(box()).not.toHaveAttribute('readonly'))
+      expect(held.requests).toBe(1)
+    })
+
+    // The box locks a moment after Send is pressed.
+    it('keeps what was typed after Send was pressed', async () => {
+      const held = holdFeedback()
+      const { user, open } = setup()
+      open(asking)
+      await user.type(box(), 'EUR{Enter}')
+      fireEvent.change(box(), { target: { value: 'EUR and' } })
+
+      held.accept()
+      await waitFor(() => expect(box()).toHaveValue('and'))
+    })
   })
 })

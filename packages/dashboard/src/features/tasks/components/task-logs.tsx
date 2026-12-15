@@ -1,9 +1,10 @@
 'use client'
 
-import { useEffect, useRef, useCallback } from 'react'
+import { useEffect, useMemo, useRef, useCallback } from 'react'
 import { Button } from '@/components/ui/button'
 import { Copy, Trash2, ArrowDownToLine } from 'lucide-react'
 import { toast } from 'sonner'
+import { stripLogBlocks } from '@/lib/strip-agent-blocks'
 import { cn } from '@/lib/utils'
 import { useBrowserNotifications } from '@/hooks/use-browser-notifications'
 import { useTaskUIStore } from '../stores/task-ui-store'
@@ -87,6 +88,10 @@ export function TaskLogs({
     },
   })
 
+  // What is shown and copied. Only the runs of a spec's cards write blocks for the server.
+  const isSpecRun = task.kind !== 'standard'
+  const logs = useMemo(() => (isSpecRun ? stripLogBlocks(sse.logs) : sse.logs), [isSpecRun, sse.logs])
+
   // Auto-scroll to bottom when new logs arrive
   useEffect(() => {
     if (isAutoScrollEnabled && bottomRef.current) {
@@ -96,7 +101,7 @@ export function TaskLogs({
 
   // Copy all logs to clipboard
   const handleCopyLogs = useCallback(() => {
-    const logText = sse.logs
+    const logText = logs
       .map((log) => `[${log.timestamp}] [${log.level.toUpperCase()}] ${log.message}`)
       .join('\n')
 
@@ -105,7 +110,7 @@ export function TaskLogs({
     }).catch(() => {
       toast.error('Failed to copy logs')
     })
-  }, [sse.logs])
+  }, [logs])
 
   // Clear all logs
   const handleClearLogs = useCallback(() => {
@@ -151,7 +156,7 @@ export function TaskLogs({
             size="icon-xs"
             onClick={handleCopyLogs}
             title="Copy logs"
-            disabled={sse.logs.length === 0}
+            disabled={logs.length === 0}
           >
             <Copy className="size-3" />
           </Button>
@@ -174,7 +179,7 @@ export function TaskLogs({
         className="flex-1 overflow-y-auto bg-zinc-900 dark:bg-zinc-950"
       >
         <div className="p-2">
-          {sse.logs.length === 0 ? (
+          {logs.length === 0 ? (
             <div className="flex items-center justify-center h-48 text-zinc-400">
               <div className="text-center">
                 <p className="text-sm">No logs yet</p>
@@ -189,7 +194,7 @@ export function TaskLogs({
             </div>
           ) : (
             <>
-              {sse.logs.map((entry) => (
+              {logs.map((entry) => (
                 entry.level === 'user' ? (
                   <LogEntryHighlighted key={entry.id} entry={entry} />
                 ) : (

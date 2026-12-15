@@ -3,6 +3,7 @@ import { http, HttpResponse } from 'msw'
 import { server } from '@/test/msw-server'
 import { createMockChainTask, createMockSpec, createMockTask } from '@/test/fixtures'
 import { renderWithProviders, screen } from '@/test/test-utils'
+import type { TaskStatus } from '@/features/tasks/types'
 import { BoardCard } from '../board-card'
 
 const { draggableOptions } = vi.hoisted(() => ({ draggableOptions: { current: null as null | { disabled?: boolean } } }))
@@ -76,6 +77,23 @@ describe('BoardCard spec kinds', () => {
     expect(screen.getByText('Checks failed')).toBeInTheDocument()
   })
 
+  it.each([
+    ['canceled', 'Agent run canceled by user', 'Checks canceled', 'Checks failed', false],
+    ['blocked', 'No database.', 'Checks failed', 'Checks canceled', true],
+  ])('shows checks that were %s, in red only for a problem', (_name, notes, shown, hidden, isRed) => {
+    renderWithProviders(
+      <BoardCard
+        task={createMockChainTask({
+          kind: 'spec_pr',
+          status: 'awaiting_review',
+          verification: { result: 'blocked', tests: 'n/a', notes, dirty_files: [] },
+        })}
+      />,
+    )
+    expect(/destructive/.test(screen.getByText(shown).className)).toBe(isRed)
+    expect(screen.queryByText(hidden)).not.toBeInTheDocument()
+  })
+
   it('does not flag a clean verification', () => {
     renderWithProviders(
       <BoardCard
@@ -87,6 +105,45 @@ describe('BoardCard spec kinds', () => {
       />,
     )
     expect(screen.queryByText('Checks failed')).not.toBeInTheDocument()
+  })
+
+  describe('checks that ran before the last commits', () => {
+    const renderCard = (tests: string, checked: string | undefined, status: TaskStatus = 'awaiting_review') =>
+      renderWithProviders(
+        <BoardCard
+          task={createMockChainTask({
+            kind: 'spec_pr',
+            status,
+            commit_sha: 'bbb',
+            verification: { result: 'done', tests, notes: '', dirty_files: [], commit_sha: checked },
+          })}
+        />,
+      )
+
+    it.each([
+      ['passed', 'pass', 'aaa'],
+      ['failed', 'fail', 'aaa'],
+      ['passed on an unknown commit', 'pass', undefined],
+    ])('say so, not their result, when they %s', (_name, tests, checked) => {
+      renderCard(tests, checked)
+      expect(screen.getByText('Checks out of date')).toBeInTheDocument()
+      expect(screen.queryByText('Checks failed')).not.toBeInTheDocument()
+    })
+
+    it.each<TaskStatus>(['coding', 'approved', 'merge_conflicts', 'pr_created', 'done', 'canceled'])(
+      'have no tag on a %s card, where they cannot run again',
+      (status) => {
+        renderCard('fail', 'aaa', status)
+        expect(screen.getByText('Spec PR')).toBeInTheDocument()
+        expect(screen.queryByText(/^Checks/)).not.toBeInTheDocument()
+      },
+    )
+
+    it('are up to date on the last commit', () => {
+      renderCard('fail', 'bbb')
+      expect(screen.getByText('Checks failed')).toBeInTheDocument()
+      expect(screen.queryByText('Checks out of date')).not.toBeInTheDocument()
+    })
   })
 
   it('keeps a standard draft card draggable', () => {

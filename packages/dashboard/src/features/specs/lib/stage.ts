@@ -81,11 +81,21 @@ export function isNotStarted(spec: Spec): boolean {
 }
 
 /**
+ * True when the agent asked something and the user has not answered: the last
+ * refine message is the agent's, which is the server's rule too. A brief adds no
+ * message, and a turn that ends in a question keeps the brief there was.
+ */
+export function hasPendingQuestion(spec: Spec): boolean {
+  return spec.refine_messages.at(-1)?.role === 'agent'
+}
+
+/**
  * True when the agent's brief can be confirmed: stage `refine`, a non-blank
- * brief and all six categories `clear`. The server refuses anything else.
+ * brief, no pending question and all six categories `clear`. The server refuses
+ * anything else.
  */
 export function isBriefReady(spec: Spec): boolean {
-  if (spec.stage !== 'refine' || !spec.brief?.trim()) return false
+  if (spec.stage !== 'refine' || !spec.brief?.trim() || hasPendingQuestion(spec)) return false
   const categories = spec.brief_state?.categories
   return !!categories && BRIEF_CATEGORIES.every((c) => categories[c] === 'clear')
 }

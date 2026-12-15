@@ -1,16 +1,15 @@
 'use client'
 
-import { useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { Loader2, Send } from 'lucide-react'
-import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Markdown } from '@/components/shared/markdown'
 import { cn } from '@/lib/utils'
-import { useSpecFeedback } from '../../hooks/use-spec-actions'
+import { useDraftText } from '@/stores/draft-store'
+import { useIsSendingSpecFeedback, useSpecFeedback } from '../../hooks/use-spec-actions'
 import { useIsUploadingSpecAttachments } from '../../hooks/use-spec-attachments'
-import { specKeys } from '../../hooks/query-keys'
 import { useChatScroll } from '../../hooks/use-chat-scroll'
 import { isBriefReady, needsBriefConfirm } from '../../lib/stage'
 import type { SpecLogEntry } from '../../hooks/use-spec-sse'
@@ -19,6 +18,7 @@ import { InputWithAttachments } from './input-with-attachments'
 import { SecurityWarnings } from './security-warnings'
 import { SpecRunLog } from './spec-run-log'
 import { PaneScroll } from './stage-panes'
+import { UnsavedEditReason } from './unsaved-edit-reason'
 
 interface RefineConversationProps {
   spec: Spec
@@ -28,6 +28,8 @@ interface RefineConversationProps {
   notice?: ReactNode
   /** True while something else than a message, e.g. Retry, is starting a run. */
   isStarting?: boolean
+  /** Holds the message back: the agent replaces the brief, and an edit of it would be lost. */
+  hasUnsavedEdit?: boolean
   /** Brings the brief to the front where only one pane fits. */
   onOpenBrief?: () => void
 }
@@ -44,33 +46,30 @@ export function RefineConversation({
   logs,
   notice,
   isStarting = false,
+  hasUnsavedEdit = false,
   onOpenBrief,
 }: RefineConversationProps) {
-  const [answer, setAnswer] = useState('')
-  const queryClient = useQueryClient()
+  // One draft for the answers and for what the user asks about the brief: the brief
+  // can arrive while the user writes, and the server has both in `refine_messages`.
+  const answer = useDraftText(`spec-refine:${spec.id}`)
   const feedback = useSpecFeedback()
+  const isSending = useIsSendingSpecFeedback(spec.id)
   const isUploading = useIsUploadingSpecAttachments(spec.id)
 
   const isThinking = spec.status === 'generating'
   const hasReadyNote = needsBriefConfirm(spec)
-  const canSend = answer.trim().length > 0 && !isThinking && !isUploading && !feedback.isPending
+  const canSend = answer.text.trim().length > 0 && !isThinking && !isUploading && !hasUnsavedEdit && !isSending
+  const blockedReasonId = hasUnsavedEdit ? 'chat-blocked-reason' : undefined
 
   const listRef = useChatScroll(`${spec.refine_messages.length} ${hasReadyNote}`, isThinking)
 
   const submit = () => {
     if (!canSend) return
-    const message = answer.trim()
-    feedback.mutate(
-      { id: spec.id, message },
-      {
-        onSuccess: () => {
-          setAnswer('')
-          // The server already stored the answer and started the next turn
-          queryClient.invalidateQueries({ queryKey: specKeys.detail(spec.id) })
-          queryClient.invalidateQueries({ queryKey: specKeys.lists() })
-        },
-        onError: (err) => toast.error(err.message),
-      },
+    // The promise, because the user can leave before the server answers, and
+    // TanStack Query skips the callbacks of `mutate` once this is unmounted.
+    feedback.mutateAsync({ id: spec.id, message: answer.text.trim() }).then(
+      () => answer.removeSent(answer.text),
+      (err: Error) => toast.error(err.message),
     )
   }
 
@@ -97,7 +96,7 @@ export function RefineConversation({
                 {m.role === 'user' ? (
                   <p className="whitespace-pre-wrap break-words">{m.content}</p>
                 ) : (
-                  <Markdown content={m.content} />
+                  <Markdown content={m.content} lineBreaks />
                 )}
               </div>
             </li>
@@ -132,10 +131,12 @@ export function RefineConversation({
             Agent is thinking…
           </p>
         )}
-        <InputWithAttachments spec={spec} isStarting={isStarting || feedback.isPending}>
+        {/* Also for the Retry in `notice`, right above. */}
+        {hasUnsavedEdit && <UnsavedEditReason id="chat-blocked-reason" document="brief" />}
+        <InputWithAttachments spec={spec} isStarting={isStarting || isSending}>
           <Textarea
-            value={answer}
-            onChange={(e) => setAnswer(e.target.value)}
+            value={answer.text}
+            onChange={(e) => answer.change(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
@@ -144,7 +145,10 @@ export function RefineConversation({
             }}
             placeholder={isBriefReady(spec) ? 'Ask for changes to the brief…' : 'Answer the agent…'}
             aria-label="Your answer"
+            aria-describedby={blockedReasonId}
             disabled={isThinking}
+            // What is on its way stays here, and cannot change, until the server has it.
+            readOnly={isSending}
             rows={1}
             className="max-h-32 min-h-10 resize-none text-sm"
           />
@@ -152,11 +156,12 @@ export function RefineConversation({
             type="button"
             size="icon"
             aria-label="Send answer"
+            aria-describedby={blockedReasonId}
             className="shrink-0 self-end"
             disabled={!canSend}
             onClick={submit}
           >
-            {feedback.isPending ? (
+            {isSending ? (
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             ) : (
               <Send className="h-4 w-4" aria-hidden="true" />

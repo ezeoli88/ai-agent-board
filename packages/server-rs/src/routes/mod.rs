@@ -12,6 +12,7 @@ pub mod repos;
 pub mod secrets;
 pub mod setup;
 pub mod spec_chain;
+pub mod spec_conflicts;
 pub mod spec_runs;
 pub mod specs;
 pub mod tasks;

@@ -18,7 +18,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse,
     },
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -28,16 +28,17 @@ use tokio_stream::StreamExt;
 use tracing::{info, warn};
 
 use crate::agent::sdd_prompts::{
-    build_refine_prompt, FileAttachment, RefinePromptInput, TextAttachment, MAX_INLINE_TEXT_BYTES,
+    build_refine_prompt, FileAttachment, RefinePromptInput, TextAttachment, Workspace, MAX_INLINE_TEXT_BYTES,
 };
 use crate::agent::types::AgentType;
 use crate::agent::{CLIRunnerOptions, AgentEntityContext};
 use crate::error::AppError;
 use crate::models::sdd::{SpecAttachment, SpecStage};
 use crate::models::spec::{ensure_spec_agent, CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
-use crate::routes::{spec_chain, spec_runs};
+use crate::routes::{spec_chain, spec_runs, tasks};
 use crate::services::agent_service::RunnerOptions;
-use crate::services::{repo_service, spec_attachment_service, spec_service};
+use crate::services::spec_worktree::{PlanDir, PlanSource};
+use crate::services::{checkout_git, repo_service, spec_attachment_service, spec_service};
 use crate::utils::agent_validation;
 use crate::utils::{SSEEvent, SSEEventType};
 use crate::AppState;
@@ -68,6 +69,13 @@ struct ConfirmBriefBody {
     brief: Option<String>,
 }
 
+/// Body for `PUT /:id/brief`: the user's edit of the proposed brief.
+#[derive(Debug, Deserialize)]
+struct SaveBriefBody {
+    #[serde(default)]
+    brief: Option<String>,
+}
+
 // ============================================================================
 // Router
 // ============================================================================
@@ -90,6 +98,7 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/send", post(spec_chain::send_spec))
         .route("/{id}/resume", post(spec_chain::resume_spec))
         .route("/{id}/cancel-chain", post(spec_chain::cancel_spec_chain))
+        .route("/{id}/brief", put(save_brief))
         .route("/{id}/confirm-brief", post(confirm_brief))
         .route("/{id}/reopen-brief", post(reopen_brief))
         .route("/{id}/generate", post(generate_spec))
@@ -330,8 +339,8 @@ async fn update_spec(
 ///
 /// Also cancels any running agent. A sent spec's chain tasks and PR card are
 /// deleted with it, but not while its chain runs (409). Any other task created
-/// from the spec stays and only loses its link. Only database rows change: no
-/// git commands run.
+/// from the spec stays and only loses its link. Its planning directory is
+/// removed (see [`spec_runs::discard_plan_dir`]); the checkout is not touched.
 async fn delete_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -368,6 +377,8 @@ async fn delete_spec(
         warn!(id = %id, error = %e, "Failed to remove spec attachments directory");
     }
 
+    spec_runs::discard_plan_dir(&state, &id);
+
     // Clean up SSE history
     state.sse_emitter.clear_history(&id).await;
     state.sse_emitter.close_task(&id).await;
@@ -390,13 +401,27 @@ async fn delete_spec(
 /// that is `draft` (start) or `failed` / `cancelled` (retry). It resolves the
 /// workspace, builds the prompt and runner options, and only then claims the
 /// turn and starts the agent, so a failed lookup leaves the spec as it was.
+///
+/// Like every request that starts a run, it goes on to the end even if it is
+/// dropped meanwhile, as when the page is reloaded: preparing the directory can
+/// take a while, and what the user wrote must not be lost in it.
 async fn refine_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /specs/:id/refine");
 
-    let spec_id = id.clone();
+    tasks::detached("Starting the run", async move { start_refine(&state, &id).await }).await?;
+
+    Ok(Json(json!({
+        "status": "generating",
+        "message": "Spec agent started"
+    })))
+}
+
+/// The work of [`refine_spec`].
+async fn start_refine(state: &AppState, id: &str) -> Result<(), AppError> {
+    let spec_id = id.to_string();
     let spec = state
         .db
         .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
@@ -413,23 +438,18 @@ async fn refine_spec(
     spec_service::ensure_can_start_refine(&spec)?;
 
     // start_agent would reject a second run, but only after the status flip.
-    if state.agent_service.is_running(&id).await {
+    if state.agent_service.is_running(id).await {
         return Err(AppError::Conflict(format!(
             "Agent is already running for spec {id}"
         )));
     }
 
-    let setup = prepare_spec_run(&state, &spec).await?;
-    let attachments = load_refine_attachments(&state, &id).await?;
+    let setup = prepare_spec_run(state, &spec).await?;
+    let attachments = load_refine_attachments(state, id).await?;
     // Everything slow is done: claim the turn (re-checks stage and status).
-    let started = begin_refine_turn(&state, &id, None).await?;
-    let run = refine_runner_options(&state, &started.spec, setup, &attachments);
-    start_spec_agent(&state, &id, started.previous_status, run).await?;
-
-    Ok(Json(json!({
-        "status": "generating",
-        "message": "Spec agent started"
-    })))
+    let started = begin_refine_turn(state, id, None).await?;
+    let run = refine_runner_options(state, &started.spec, setup, &attachments);
+    start_spec_agent(state, id, started.previous_status, run).await
 }
 
 /// POST /api/specs/:id/feedback - Send the user's message to the spec agent.
@@ -443,7 +463,8 @@ async fn refine_spec(
 ///   follows on its own).
 ///
 /// Either way the message is stored before the agent starts, so a failed
-/// start does not lose it.
+/// start does not lose it, and neither does a dropped request (see
+/// [`refine_spec`]).
 async fn send_feedback(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -456,13 +477,23 @@ async fn send_feedback(
         .filter(|m| !m.is_empty())
         .ok_or_else(|| AppError::Validation("Message is required".to_string()))?;
 
-    let spec_id = id.clone();
+    tasks::detached("Starting the run", async move { answer_agent(&state, &id, message).await }).await?;
+
+    Ok(Json(json!({
+        "status": "agent_resumed",
+        "message": "Agent resumed with your feedback"
+    })))
+}
+
+/// The work of [`send_feedback`].
+async fn answer_agent(state: &AppState, id: &str, message: String) -> Result<(), AppError> {
+    let spec_id = id.to_string();
     let spec = state
         .db
         .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
         .await?;
 
-    let agent_running = state.agent_service.is_running(&id).await;
+    let agent_running = state.agent_service.is_running(id).await;
     // Early, cheap refusal before the slow lookups; `begin_refine_turn` /
     // `begin_generate_run` check again atomically. `generating` without a
     // tracked agent is the moment between the status flip and `start_agent`.
@@ -472,11 +503,7 @@ async fn send_feedback(
     )?;
 
     if spec.stage != SpecStage::Refine {
-        spec_runs::start_generate(&state, &id, Some(message)).await?;
-        return Ok(Json(json!({
-            "status": "agent_resumed",
-            "message": "Agent resumed with your feedback"
-        })));
+        return spec_runs::start_generate(state, id, Some(message)).await.map(drop);
     }
 
     // Store user chat message for history (don't broadcast — frontend shows optimistically)
@@ -490,23 +517,42 @@ async fn send_feedback(
         }),
     };
 
-    let setup = prepare_spec_run(&state, &spec).await?;
-    let attachments = load_refine_attachments(&state, &id).await?;
+    let setup = prepare_spec_run(state, &spec).await?;
+    let attachments = load_refine_attachments(state, id).await?;
 
     // Everything slow is done: claim the turn and save the answer in one
     // transaction (refused if the stage or status changed meanwhile, e.g.
     // a confirm or a second answer). The prompt (pure, no I/O) is built from
     // the conversation exactly as stored.
-    let started = begin_refine_turn(&state, &id, Some(message)).await?;
-    state.sse_emitter.store_event(&id, user_chat_event).await;
+    let started = begin_refine_turn(state, id, Some(message)).await?;
+    state.sse_emitter.store_event(id, user_chat_event).await;
 
-    let run = refine_runner_options(&state, &started.spec, setup, &attachments);
-    start_spec_agent(&state, &id, started.previous_status, run).await?;
+    let run = refine_runner_options(state, &started.spec, setup, &attachments);
+    start_spec_agent(state, id, started.previous_status, run).await
+}
 
-    Ok(Json(json!({
-        "status": "agent_resumed",
-        "message": "Agent resumed with your feedback"
-    })))
+/// PUT /api/specs/:id/brief - Store the user's edit of the proposed brief (body
+/// `{ "brief": string }`) without confirming it (see
+/// `spec_service::save_brief`). Returns the spec.
+async fn save_brief(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SaveBriefBody>,
+) -> Result<Json<Spec>, AppError> {
+    info!(id = %id, "PUT /specs/:id/brief");
+
+    let spec_id = id.clone();
+    let brief = body.brief.unwrap_or_default();
+    let spec = state
+        .db
+        .call(move |conn| spec_service::save_brief(conn, &spec_id, &brief))
+        .await?;
+
+    state
+        .data_emitter
+        .emit_change("spec", "updated", Some(&id));
+
+    Ok(Json(spec))
 }
 
 /// POST /api/specs/:id/confirm-brief - Confirm the proposed brief (body
@@ -520,7 +566,8 @@ async fn send_feedback(
 /// [`start_spec_agent`] puts the reason in the spec's log and the response is
 /// still the spec as stored (Retry starts generate again). A claim refused
 /// after the confirm (another request changed the spec first: a run started,
-/// or the brief was reopened) or a database error is only logged here.
+/// or the brief was reopened) or a database error is only logged here. A dropped
+/// request loses nothing (see [`refine_spec`]).
 async fn confirm_brief(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -528,27 +575,34 @@ async fn confirm_brief(
 ) -> Result<Json<Spec>, AppError> {
     info!(id = %id, "POST /specs/:id/confirm-brief");
 
-    let spec_id = id.clone();
+    tasks::detached("Starting the run", async move { confirm_and_generate(&state, &id, body.brief).await })
+        .await
+        .map(Json)
+}
+
+/// The work of [`confirm_brief`].
+async fn confirm_and_generate(state: &AppState, id: &str, edited: Option<String>) -> Result<Spec, AppError> {
+    let spec_id = id.to_string();
     let spec = state
         .db
         .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
         .await?;
     // Like `/generate`: `start_agent` would refuse only after the confirm and
     // the claim, leaving the spec `generating` with no agent.
-    spec_runs::ensure_no_tracked_agent(&state, &id).await?;
-    let setup = prepare_spec_run(&state, &spec).await?;
+    spec_runs::ensure_no_tracked_agent(state, id).await?;
+    let setup = prepare_spec_run(state, &spec).await?;
 
-    let spec_id = id.clone();
+    let spec_id = id.to_string();
     let confirmed = state
         .db
-        .call(move |conn| spec_service::confirm_brief(conn, &spec_id, body.brief.as_deref()))
+        .call(move |conn| spec_service::confirm_brief(conn, &spec_id, edited.as_deref()))
         .await?;
 
-    let spec = match spec_runs::launch_generate(&state, &id, setup, None).await {
+    let spec = match spec_runs::launch_generate(state, id, setup, None).await {
         Ok(spec) => spec,
         Err(e) => {
             warn!(id = %id, error = %e, "Could not start generate after the brief was confirmed");
-            let spec_id = id.clone();
+            let spec_id = id.to_string();
             state
                 .db
                 .call(move |conn| spec_service::get_spec_by_id(conn, &spec_id))
@@ -559,9 +613,9 @@ async fn confirm_brief(
 
     state
         .data_emitter
-        .emit_change("spec", "updated", Some(&id));
+        .emit_change("spec", "updated", Some(id));
 
-    Ok(Json(spec))
+    Ok(spec)
 }
 
 /// POST /api/specs/:id/reopen-brief - Take a confirmed brief back to the
@@ -594,7 +648,7 @@ async fn generate_spec(
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /specs/:id/generate");
 
-    spec_runs::start_generate(&state, &id, None).await?;
+    tasks::detached("Starting the run", async move { spec_runs::start_generate(&state, &id, None).await }).await?;
 
     Ok(Json(json!({ "status": "generating" })))
 }
@@ -607,7 +661,7 @@ async fn validate_spec(
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /specs/:id/validate");
 
-    spec_runs::start_validate(&state, &id).await?;
+    tasks::detached("Starting the run", async move { spec_runs::start_validate(&state, &id).await }).await?;
 
     Ok(Json(json!({ "status": "generating" })))
 }
@@ -633,54 +687,65 @@ async fn override_validation(
     Ok(Json(spec))
 }
 
-/// POST /api/specs/:id/cancel - Cancel the spec's agent run (refine,
-/// generate or validate).
+/// POST /api/specs/:id/cancel - Cancel the spec's agent run.
 ///
-/// Only a `generating` spec can be cancelled: sets status to cancelled
-/// atomically, then cancels the running agent. Returns 404 if the spec does
-/// not exist and 409 if it is in any other status (e.g. the run just
-/// finished); in those cases nothing else happens. A sent or closed spec runs
-/// no agent of its own (its tasks do, each stopped from its card): 409.
+/// Only a `generating` spec can be cancelled. Returns 404 if the spec does not
+/// exist and 409 if it is in any other status (e.g. the run just finished) or
+/// closed; in those cases nothing else happens.
+/// - Refine, generate or validate: sets status to cancelled atomically, then
+///   cancels the running agent, and answers `{"status": "cancelled"}`.
+/// - Sent: stops its chain, whatever of it runs, and answers
+///   `{"status": "cancel_requested"}`. The spec changes when the agent is gone
+///   ([`spec_chain::request_stop`]).
 async fn cancel_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "POST /specs/:id/cancel");
 
-    let spec_id = id.clone();
-    state
-        .db
-        .call(move |conn| {
-            let spec = spec_service::get_spec_by_id(conn, &spec_id)?;
-            if matches!(spec.stage, SpecStage::Sent | SpecStage::Closed) {
-                return Err(AppError::Conflict("Stop the running task from its card.".to_string()));
-            }
-            if spec_service::cancel_if_generating(conn, &spec_id)? {
-                return Ok(());
-            }
-            Err(AppError::Conflict(format!(
-                "Spec is not generating (status: {})",
-                spec.status
-            )))
-        })
-        .await?;
+    // To its end even if this request is dropped, as when the page is reloaded:
+    // the agent must be told.
+    crate::routes::tasks::detached("Stopping the agent", async move {
+        let spec_id = id.clone();
+        let stage = state
+            .db
+            .call(move |conn| {
+                let spec = spec_service::get_spec_by_id(conn, &spec_id)?;
+                if spec.stage == SpecStage::Closed {
+                    return Err(AppError::Conflict("The spec is closed: no agent runs for it.".to_string()));
+                }
+                if spec.stage == SpecStage::Sent || spec_service::cancel_if_generating(conn, &spec_id)? {
+                    return Ok(spec.stage);
+                }
+                Err(AppError::Conflict(format!(
+                    "Spec is not generating (status: {})",
+                    spec.status
+                )))
+            })
+            .await?;
+        if stage == SpecStage::Sent {
+            spec_chain::request_stop(&state, &id).await?;
+            return Ok(Json(json!({ "status": "cancel_requested" })));
+        }
 
-    // Cancel the running agent if any. A spec left `generating` by a killed
-    // server has no agent; it is still cancelled, so the error is ignored.
-    let _ = state.agent_service.cancel_agent(&id).await;
+        // Cancel the running agent if any. A spec left `generating` by a killed
+        // server has no agent; it is still cancelled, so the error is ignored.
+        let _ = state.agent_service.cancel_agent(&id).await;
 
-    // Emit SSE events
-    state
-        .sse_emitter
-        .emit_error(&id, "Agent run canceled by user")
-        .await;
-    state.sse_emitter.emit_status(&id, "cancelled").await;
+        // Emit SSE events
+        state
+            .sse_emitter
+            .emit_error(&id, "Agent run canceled by user")
+            .await;
+        state.sse_emitter.emit_status(&id, "cancelled").await;
 
-    state
-        .data_emitter
-        .emit_change("spec", "updated", Some(&id));
+        state
+            .data_emitter
+            .emit_change("spec", "updated", Some(&id));
 
-    Ok(Json(json!({ "status": "cancelled" })))
+        Ok(Json(json!({ "status": "cancelled" })))
+    })
+    .await
 }
 
 /// GET /api/specs/:id/logs - SSE stream of spec log events.
@@ -847,29 +912,42 @@ pub(crate) struct SpecRunSetup {
     effort: Option<String>,
     workspace_path: PathBuf,
     pub(crate) repo_context: Option<String>,
-    /// Stored model/effort values that were dropped. Shown in the log right
-    /// after the run's `status: generating` (see [`start_spec_agent`]): the
-    /// log replay starts there, so an earlier warning would be hidden.
+    /// What the run reads, e.g. `Reading main at 1a2b3c4.`. `None` when it
+    /// reads the checkout, which a warning says.
+    reading: Option<String>,
+    /// Stored model/effort values that were dropped, and why the run reads the
+    /// checkout. Shown in the log right after the run's `status: generating`
+    /// (see [`start_spec_agent`]): the log replay starts there, so an earlier
+    /// warning would be hidden.
     warnings: Vec<String>,
+    /// The spec's planning directory, locked until the agent has started.
+    plan_dir: Option<PlanDir>,
 }
 
-/// A spec run ready to start: the agent's options and the warnings to show
-/// in the run's log.
+/// A spec run ready to start: the agent's options, what to show in the run's
+/// log, and the lock on the directory it reads (see [`SpecRunSetup`]).
 pub(crate) struct SpecRun {
     pub(crate) runner_options: RunnerOptions,
+    pub(crate) reading: Option<String>,
     pub(crate) warnings: Vec<String>,
+    pub(crate) plan_dir: Option<PlanDir>,
 }
 
 impl SpecRunSetup {
-    /// The workspace path as the prompts show it.
-    pub(crate) fn cwd_str(&self) -> String {
-        self.workspace_path.to_str().unwrap_or("").to_string()
+    /// The workspace as the prompts show it.
+    pub(crate) fn workspace(&self) -> Workspace<'_> {
+        Workspace { path: self.workspace_path.to_str().unwrap_or(""), temporary: self.reading.is_some() }
     }
 }
 
 /// Resolves the agent, model/effort and workspace for a spec run. Only agents
 /// that run read-only may run a spec; stale model/effort values the detected
 /// agent no longer offers are dropped (with a warning in the spec log).
+///
+/// The run reads the commit its implementation would start from, in the spec's
+/// own planning directory (see [`prepare_plan_dir`]), never what the checkout
+/// happens to have. If that can't be, the run reads the checkout, and a warning
+/// says so and why.
 pub(crate) async fn prepare_spec_run(state: &AppState, spec: &Spec) -> Result<SpecRunSetup, AppError> {
     let agent_type = spec_agent_type(spec.agent_type.as_deref())?;
 
@@ -893,12 +971,26 @@ pub(crate) async fn prepare_spec_run(state: &AppState, spec: &Spec) -> Result<Sp
             ))
         })?;
 
-    let workspace_path = repo_service::get_repo_local_path(&repo).ok_or_else(|| {
+    let checkout = repo_service::get_repo_local_path(&repo).ok_or_else(|| {
         AppError::Validation(format!(
             "Repository path not found for repo: {}",
             repo.url
         ))
     })?;
+
+    let mut warnings = config.warnings;
+    let branch = &repo.default_branch;
+    let (plan_dir, source) = prepare_plan_dir(state, &spec.id, &checkout, branch).await?;
+    let (workspace_path, reading) = match source {
+        Ok(source) => {
+            let commit = checkout_git::short_sha(&source.commit);
+            (source.cwd, Some(format!("Reading {branch} at {commit}.")))
+        }
+        Err(reason) => {
+            warnings.push(format!("This run reads the checkout as it is now, not {branch}: {reason}"));
+            (checkout, None)
+        }
+    };
 
     Ok(SpecRunSetup {
         agent_type,
@@ -906,8 +998,60 @@ pub(crate) async fn prepare_spec_run(state: &AppState, spec: &Spec) -> Result<Sp
         effort: config.effort,
         workspace_path,
         repo_context: build_repo_context(&repo),
-        warnings: config.warnings,
+        reading,
+        warnings,
+        plan_dir,
     })
+}
+
+/// Locks the spec's planning directory and puts in it the commit that `branch`,
+/// the repository's default branch, is at now. The inner error is why it can't,
+/// for the user.
+///
+/// Refuses the run, with the directory untouched, while the spec has another one
+/// or is no longer planned. A run keeps the lock from here until its agent is
+/// tracked, so no other request can move the directory under that agent: here
+/// it waits for the lock, and then finds the run. A dropped request must not stop
+/// this half way (see [`refine_spec`]): git would go on writing a directory that
+/// nobody holds.
+async fn prepare_plan_dir(
+    state: &AppState,
+    spec_id: &str,
+    checkout: &FsPath,
+    branch: &str,
+) -> Result<(Option<PlanDir>, Result<PlanSource, String>), AppError> {
+    let dir = match PlanDir::lock(&state.config.spec_worktrees_dir, spec_id).await {
+        Ok(dir) => dir,
+        Err(e) => return Ok((None, Err(user_text(e)))),
+    };
+
+    let id = spec_id.to_string();
+    let now = state
+        .db
+        .call(move |conn| spec_service::get_spec_by_id(conn, &id))
+        .await?;
+    if !spec_service::is_planned(&now.stage) {
+        return Err(AppError::Conflict(format!(
+            "The spec is no longer being planned (stage: {}). Reload it.",
+            now.stage
+        )));
+    }
+    if now.status == SpecStatus::Generating {
+        return Err(AppError::Conflict(spec_service::AGENT_STILL_RUNNING.to_string()));
+    }
+    spec_runs::ensure_no_tracked_agent(state, spec_id).await?;
+
+    let source = dir.checkout(checkout, branch).await.map_err(user_text);
+    Ok((Some(dir), source))
+}
+
+/// An error's message as the user reads it, without the kind of error.
+fn user_text(e: AppError) -> String {
+    match e {
+        AppError::Validation(message) => message,
+        AppError::Internal(inner) => inner.to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Runner options for a spec run. Spec agents are always CLIs (see
@@ -930,7 +1074,9 @@ pub(crate) fn spec_runner_options(
             plan_only: true,
             read_dirs,
         }),
+        reading: setup.reading,
         warnings: setup.warnings,
+        plan_dir: setup.plan_dir,
     }
 }
 
@@ -942,7 +1088,7 @@ fn refine_runner_options(
     setup: SpecRunSetup,
     attachments: &RefineAttachments,
 ) -> SpecRun {
-    let prompt = refine_stage_prompt(spec, attachments, setup.repo_context.as_deref(), &setup.cwd_str());
+    let prompt = refine_stage_prompt(spec, attachments, setup.repo_context.as_deref(), setup.workspace());
     let read_dirs = refine_read_dirs(&state.config.spec_attachments_dir, &spec.id, attachments);
     spec_runner_options(&spec.id, setup, prompt, read_dirs)
 }
@@ -967,15 +1113,20 @@ async fn begin_refine_turn(
 /// `error` (after the run's `status: generating`, so the log stream replays it
 /// as the run's failure reason after a reload), the spec is put back (see
 /// [`restore_status_after_failed_start`]) and the start error is returned.
-/// The run's warnings (dropped model/effort) are logged right after the
-/// `generating` status, inside the run the log replays.
+/// What the run reads and its warnings (dropped model/effort) are logged right
+/// after the `generating` status, inside the run the log replays.
 pub(crate) async fn start_spec_agent(
     state: &AppState,
     id: &str,
     previous: SpecStatus,
     run: SpecRun,
 ) -> Result<(), AppError> {
+    // Until the agent is tracked (or the spec put back), when this returns.
+    let _plan_dir = run.plan_dir;
     state.sse_emitter.emit_status(id, "generating").await;
+    if let Some(reading) = &run.reading {
+        state.sse_emitter.emit_log(id, "info", reading, None).await;
+    }
     for warning in &run.warnings {
         tracing::warn!(spec_id = %id, "{warning}");
         state.sse_emitter.emit_log(id, "warn", warning, None).await;
@@ -1165,7 +1316,7 @@ fn refine_stage_prompt(
     spec: &Spec,
     attachments: &RefineAttachments,
     repo_context: Option<&str>,
-    cwd: &str,
+    workspace: Workspace,
 ) -> String {
     let text: Vec<TextAttachment> = attachments
         .text
@@ -1185,7 +1336,7 @@ fn refine_stage_prompt(
         brief_state: spec.brief_state.as_ref(),
         current_brief: spec.brief.as_deref(),
         repo_context,
-        workspace_path: cwd,
+        workspace,
     })
 }
 
@@ -1544,7 +1695,8 @@ mod tests {
             files: pairs(&[("wire.png", "C:/data/spec-attachments/spec-1/a-wire.png")]),
         };
 
-        let prompt = refine_stage_prompt(&s, &atts, Some("## Repository: demo"), "C:/repo");
+        let repo = Workspace { path: "C:/repo", temporary: false };
+        let prompt = refine_stage_prompt(&s, &atts, Some("## Repository: demo"), repo);
 
         for needle in [
             "Email alerts for failed runs",

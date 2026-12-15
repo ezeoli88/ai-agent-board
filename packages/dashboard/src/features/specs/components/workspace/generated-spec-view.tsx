@@ -1,83 +1,108 @@
 'use client'
 
-import { useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Markdown } from '@/components/shared/markdown'
 import { useUpdateSpec } from '../../hooks/use-spec-mutations'
+import type { TextEdit } from '../../hooks/use-text-edit'
+import { specText } from '../../lib/spec-text'
 import type { Spec } from '../../types'
 
 interface GeneratedSpecViewProps {
   spec: Spec
-  /** Allows editing the spec text (not while an agent run is in progress). */
-  editable: boolean
+  /** The user's edit of the spec text. Without it the spec is read-only. */
+  edit?: TextEdit
+  /** True while the edit cannot take any text: the editor is about to go away. */
+  isLocked?: boolean
 }
 
 /** The generated spec document, rendered as Markdown with an optional editor. */
-export function GeneratedSpecView({ spec, editable }: GeneratedSpecViewProps) {
-  const text = spec.final_spec ?? spec.draft_spec ?? ''
-  // Keyed on the text so a regenerated spec resets the editor
-  return <SpecText key={text} spec={spec} text={text} editable={editable} />
-}
-
-function SpecText({ spec, text, editable }: { spec: Spec; text: string; editable: boolean }) {
-  const [editing, setEditing] = useState(false)
-  const [value, setValue] = useState(text)
+export function GeneratedSpecView({ spec, edit, isLocked = false }: GeneratedSpecViewProps) {
+  // Here and not in the editor: the saved text closes it before the save has ended.
   const update = useUpdateSpec()
 
-  const canSave = value.trim().length > 0 && value !== text && !update.isPending
-
-  const save = () => {
+  const save = (text: string) => {
     update.mutate(
-      { id: spec.id, input: { final_spec: value } },
+      { id: spec.id, input: { final_spec: text } },
       {
         onSuccess: () => {
           toast.success('Spec saved. Check gaps again before you start coding.')
-          setEditing(false)
+          edit?.close()
         },
         onError: (err) => toast.error(err.message),
       },
     )
   }
 
-  const cancel = () => {
-    setValue(text)
-    setEditing(false)
-  }
-
-  if (editing) {
+  if (edit?.isOpen) {
     return (
-      <div className="space-y-2">
-        <Textarea
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          aria-label="Spec text"
-          rows={16}
-          className="font-mono text-sm"
-        />
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="ghost" size="sm" onClick={cancel}>
-            Cancel
-          </Button>
-          <Button type="button" size="sm" disabled={!canSave} onClick={save}>
-            Save
-          </Button>
-        </div>
-      </div>
+      <SpecEditor
+        edit={edit}
+        isReadOnly={isLocked || update.isPending}
+        // The server refuses a new text while an agent run is in progress.
+        canSave={spec.status !== 'generating' && !update.isPending}
+        onSave={() => save(edit.draft)}
+      />
     )
   }
 
+  const text = specText(spec)
   return (
     <div className="space-y-2">
-      {editable && (
+      {edit && spec.status !== 'generating' && (
         <div className="flex justify-end">
-          <Button type="button" variant="outline" size="sm" onClick={() => setEditing(true)}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={isLocked || update.isPending}
+            onClick={edit.open}
+          >
             Edit
           </Button>
         </div>
       )}
       {text.trim() ? <Markdown content={text} /> : <p className="text-sm text-muted-foreground">No spec yet.</p>}
+    </div>
+  )
+}
+
+interface SpecEditorProps {
+  edit: TextEdit
+  isReadOnly: boolean
+  canSave: boolean
+  onSave: () => void
+}
+
+function SpecEditor({ edit, isReadOnly, canSave, onSave }: SpecEditorProps) {
+  return (
+    <div className="space-y-2">
+      <Textarea
+        value={edit.draft}
+        onChange={(e) => edit.change(e.target.value)}
+        readOnly={isReadOnly}
+        aria-label="Spec text"
+        rows={16}
+        className="font-mono text-sm"
+      />
+      {/* Always mounted: a screen reader announces a change of text, not a new element. */}
+      <p role="status" className="text-xs text-amber-700 empty:sr-only dark:text-amber-400">
+        {edit.isOutdated && 'The spec changed since you started editing. Saving your edit replaces the new version.'}
+      </p>
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" size="sm" onClick={edit.close}>
+          Cancel
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          disabled={!canSave || !edit.hasUnsavedChanges || !edit.draft.trim()}
+          onClick={onSave}
+        >
+          Save
+        </Button>
+      </div>
     </div>
   )
 }

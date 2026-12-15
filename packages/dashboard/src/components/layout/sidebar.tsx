@@ -1,13 +1,7 @@
 'use client'
 
 import { Link, useLocation } from '@tanstack/react-router'
-import {
-  ChevronLeft,
-  ChevronRight,
-  LayoutGrid,
-  FileText,
-  Settings,
-} from 'lucide-react'
+import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import {
@@ -17,32 +11,19 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { useLayoutStore } from '@/stores/layout-store'
-
-interface NavItem {
-  title: string
-  href: string
-  icon: React.ComponentType<{ className?: string }>
-}
-
-const navItems: NavItem[] = [
-  { title: 'Board', href: '/board', icon: LayoutGrid },
-  { title: 'Specs', href: '/specs', icon: FileText },
-]
-
-const bottomNavItems: NavItem[] = [
-  { title: 'Settings', href: '/settings', icon: Settings },
-]
+import { bottomNavItems, isInSection, navItems, type NavItem } from './nav-items'
 
 interface SidebarProps {
   className?: string
 }
 
+/** Shows from `lg`. Below it the header has a menu instead (see `MobileNav`). */
 export function Sidebar({ className }: SidebarProps) {
   const { pathname } = useLocation()
   const { isSidebarCollapsed, toggleSidebar } = useLayoutStore()
 
   const renderNavItem = (item: NavItem) => {
-    const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`)
+    const isActive = isInSection(pathname, item.href)
     const Icon = item.icon
 
     if (isSidebarCollapsed) {
@@ -88,16 +69,16 @@ export function Sidebar({ className }: SidebarProps) {
     <TooltipProvider delayDuration={0}>
       <aside
         className={cn(
-          'fixed top-0 left-0 z-30 flex h-screen flex-col border-r border-border bg-gradient-sidebar transition-all duration-300 ease-in-out',
+          'fixed top-0 left-0 z-30 hidden h-screen flex-col lg:flex border-r border-border bg-gradient-sidebar transition-all duration-300 ease-in-out',
           isSidebarCollapsed ? 'w-16' : 'w-[280px]',
           className
         )}
       >
-        {/* Collapse toggle */}
+        {/* Collapse toggle. The page header (56px) covers the top of the sidebar, so it goes below. */}
         <Button
           variant="ghost"
           size="icon"
-          className="absolute -right-3 top-6 z-10 h-6 w-6 rounded-full border border-border bg-background shadow-sm hover:bg-accent"
+          className="absolute -right-3 top-17 z-10 h-6 w-6 rounded-full border border-border bg-background shadow-sm hover:bg-accent"
           onClick={toggleSidebar}
         >
           {isSidebarCollapsed ? (

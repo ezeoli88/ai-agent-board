@@ -15,6 +15,8 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
 import { useCancelSpec } from '../hooks/use-spec-actions'
+import { useSpec } from '../hooks/use-spec'
+import type { Spec } from '../types'
 
 export interface CancelSpecButtonProps {
   /** ID of the spec whose running agent should be stopped. */
@@ -22,21 +24,36 @@ export interface CancelSpecButtonProps {
   className?: string
 }
 
+/** What stopping does now. A sent spec has a PR card once its tasks are done, and then only the card runs. */
+function stopDescription(spec: Spec | undefined): string {
+  if (spec?.stage !== 'sent') {
+    return 'This stops the current run. Your messages and the last saved version of the spec are kept, and you can retry from here.'
+  }
+  return spec.pr_task_id
+    ? 'This stops what is running on the Spec PR card (its checks or your change request), and the card goes back to review. The commits already made stay on the spec branch. Any unfinished changes stay uncommitted in your checkout.'
+    : 'This stops the running task, and no further task starts. The commits already made stay on the spec branch. The unfinished changes of this task stay uncommitted in your checkout, and you can Retry from here.'
+}
+
 /**
- * CancelSpecButton - stops the running spec agent (`POST /api/specs/:id/cancel`)
- * and marks the spec as `cancelled`.
+ * CancelSpecButton - stops the running spec agent (`POST /api/specs/:id/cancel`).
  *
- * A cancelled spec keeps its messages and its last saved version, and the stage
- * offers Retry. The current run's work is lost, though, so the action is
- * confirmed through an AlertDialog.
+ * While the spec is being planned it becomes `cancelled` at once: it keeps its
+ * messages and its last saved version, and the stage offers Retry. The current
+ * run's work is lost, though, so the action is confirmed through an AlertDialog.
+ *
+ * While it is implementing, the server only asks the run to stop, and the spec
+ * stays `generating` until it ends. The dialog is about the whole spec, not one
+ * task: it stays open when the chain moves on, and says what would stop now.
  *
  * Render it only while `spec.status === 'generating'`. Once the status changes,
  * the parent unmounts the button and its dialog, so a spec that finished while
  * the dialog was open cannot be cancelled by a stale confirmation.
  */
 export function CancelSpecButton({ specId, className }: CancelSpecButtonProps) {
+  const { data: spec } = useSpec(specId)
   const cancelSpec = useCancelSpec()
-  const isPending = cancelSpec.isPending
+  // A requested stop is under way until the run ends, which unmounts this component
+  const isPending = cancelSpec.isPending || cancelSpec.data?.status === 'cancel_requested'
 
   // mutateAsync instead of mutate(..., { onSuccess }): a successful cancel flips
   // the status (via SSE and query invalidation), which unmounts this component,
@@ -44,10 +61,12 @@ export function CancelSpecButton({ specId, className }: CancelSpecButtonProps) {
   // promise still settles, so the toast always shows.
   const handleConfirm = async () => {
     try {
-      await cancelSpec.mutateAsync(specId)
-      toast.success('Agent stopped', {
-        description: 'The spec was marked as cancelled.',
-      })
+      const { status } = await cancelSpec.mutateAsync(specId)
+      if (status === 'cancel_requested') {
+        toast.info('Stopping the agent', { description: 'The spec updates when its run ends.' })
+      } else {
+        toast.success('Agent stopped', { description: 'The spec was marked as cancelled.' })
+      }
     } catch (error) {
       console.error('Failed to cancel spec:', error)
       toast.error('Failed to stop the agent', {
@@ -71,10 +90,7 @@ export function CancelSpecButton({ specId, className }: CancelSpecButtonProps) {
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Stop the agent?</AlertDialogTitle>
-          <AlertDialogDescription>
-            This stops the current run. Your messages and the last saved version of the spec are
-            kept, and you can retry from here.
-          </AlertDialogDescription>
+          <AlertDialogDescription>{stopDescription(spec)}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Keep running</AlertDialogCancel>

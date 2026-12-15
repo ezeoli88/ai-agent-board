@@ -1,6 +1,12 @@
 import { describe, it, expect } from 'vitest'
-import type { SpecLogEntry } from '../../hooks/use-spec-sse'
-import { dropBlockLines, stripAgentBlocks, stripCutAgentBlocks } from '../strip-agent-blocks'
+import type { SpecLogEntry } from '@/features/specs/hooks/use-spec-sse'
+import {
+  dropBlockLines,
+  stripAgentBlocks,
+  stripCutAgentBlocks,
+  stripLogBlocks,
+  taskResultsToNotes,
+} from '../strip-agent-blocks'
 
 describe('stripAgentBlocks', () => {
   it('removes a state block and trims', () => {
@@ -81,6 +87,55 @@ describe('stripCutAgentBlocks', () => {
   it('leaves text without blocks unchanged', () => {
     expect(stripCutAgentBlocks('Plain text')).toBe('Plain text')
   })
+})
+
+describe('taskResultsToNotes', () => {
+  const block = (content: string) => `---TASK_RESULT_START---\n${content}\n---TASK_RESULT_END---`
+  const verdict = (notes: string) => JSON.stringify({ result: 'done', tests: 'pass', notes })
+  const NOTES = 'Added the email.\nAlso touched mail.ts.'
+
+  it('puts the notes in the place of the block', () => {
+    expect(taskResultsToNotes(`Done.\n\n${block(verdict(NOTES))}`)).toBe(`Done.\n\n${NOTES}`)
+    expect(taskResultsToNotes(block(verdict(` ${NOTES}\n`)))).toBe(NOTES)
+  })
+
+  // As the server reads it (`strip_code_fence` in `sdd_output.rs`)
+  it.each([
+    ['with an info string', `\`\`\`json\n${verdict(NOTES)}\n\`\`\``],
+    ['without one', `\`\`\`\n${verdict(NOTES)}\n\`\`\``],
+    ['never closed', `\`\`\`json\n${verdict(NOTES)}`],
+  ])('reads JSON in a code fence %s', (_name, content) => {
+    expect(taskResultsToNotes(block(content))).toBe(NOTES)
+  })
+
+  it('skips notes the message already says, whatever its line breaks', () => {
+    const prose = 'Added the email.\n\nAlso touched mail.ts.'
+    expect(taskResultsToNotes(`${prose}\n\n${block(verdict(NOTES))}`)).toBe(prose)
+  })
+
+  it.each([
+    ['is not valid JSON', '{"result":"done",'],
+    ['is JSON in a fence on one line, which the server refuses', `\`\`\`${verdict(NOTES)}\`\`\``],
+    ['has no notes', '{"result":"done","tests":"pass"}'],
+    ['has blank notes', verdict(' \n')],
+    ['has notes that are not text', '{"result":"done","tests":"pass","notes":["a"]}'],
+    ['is not an object', 'null'],
+  ])('keeps a block that %s', (_name, content) => {
+    const text = `Done.\n\n${block(content)}`
+    expect(taskResultsToNotes(text)).toBe(text)
+  })
+
+  it('keeps the prose between a marker named in it and the real block', () => {
+    const prose = 'I will end with ---TASK_RESULT_START--- as asked.\n\nThe repo has no tests.'
+    expect(taskResultsToNotes(`${prose}\n\n${block(verdict(NOTES))}`)).toBe(`${prose}\n\n${NOTES}`)
+  })
+
+  it.each(['A\n---TASK_RESULT_START---\n{"res', '---REFINE_STATE_START---\n{}\n---REFINE_STATE_END---'])(
+    'keeps what is not a whole block of a task run: %j',
+    (text) => {
+      expect(taskResultsToNotes(text)).toBe(text)
+    },
+  )
 })
 
 describe('dropBlockLines', () => {
@@ -172,5 +227,12 @@ describe('dropBlockLines', () => {
   it('leaves a log without block lines as it is', () => {
     const run = ['Tool: Grep ---REFINE_STATE_START---', 'CLI: ends with ---REFINE_STATE_START--- later', 'CLI: Done']
     expect(left(...run)).toEqual(run)
+  })
+})
+
+describe('stripLogBlocks', () => {
+  it('cleans the text and keeps the rest of the entry', () => {
+    const entry = { id: '1', timestamp: '2026-12-11T09:00:00Z', level: 'agent', message: 'Done.\n---X_START---\n{}\n---X_END---' }
+    expect(stripLogBlocks([entry])).toEqual([{ ...entry, message: 'Done.' }])
   })
 })

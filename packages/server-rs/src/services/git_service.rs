@@ -1364,11 +1364,11 @@ impl GitService {
         // Process uncommitted changes
         if status_result.exit_code == 0 && !status_result.stdout.is_empty() {
             for line in status_result.stdout.lines().filter(|l| !l.is_empty()) {
-                if line.len() < 3 {
+                // exec_git() trims the output, so the first line may have lost its leading space.
+                let Some((status_code, file_path)) = line.trim_start().split_once(' ') else {
                     continue;
-                }
-                let status_code = &line[..2];
-                let file_path = line[3..].to_string();
+                };
+                let file_path = file_path.trim_start().to_string();
 
                 let status = if status_code.contains('A') || status_code == "??" {
                     ChangeStatus::Added
@@ -1815,5 +1815,39 @@ impl GitService {
 
         info!(branch, "Branch fetched in worktree successfully");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::checkout_git::test_support::TestRepo;
+
+    /// The first line of the status has lost its leading space, and with this
+    /// setting git does not escape the `ñ`.
+    #[tokio::test]
+    async fn an_edited_file_whose_name_starts_with_an_accent_is_listed() {
+        let repo = TestRepo::new();
+        repo.append_config("[core]\n\tquotepath = false\n");
+        repo.write("ñandú.txt", "uno\n");
+        repo.commit("Add it");
+        repo.write("ñandú.txt", "dos\n");
+        let none = repo.path().join("unused");
+        let service = GitService::new(Arc::new(Config {
+            port: 0,
+            database_path: none.clone(),
+            repos_base_dir: none.clone(),
+            worktrees_dir: none.clone(),
+            spec_attachments_dir: none.clone(),
+            spec_worktrees_dir: none,
+            log_level: "error".to_string(),
+            auth_enabled: false,
+            is_binary_mode: false,
+        }));
+
+        let files = service.get_changed_files(repo.path(), "main").await.unwrap();
+
+        let listed: Vec<_> = files.iter().map(|f| (f.path.as_str(), &f.status)).collect();
+        assert_eq!(listed, [("ñandú.txt", &ChangeStatus::Modified)]);
     }
 }

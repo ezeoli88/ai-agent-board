@@ -13,6 +13,7 @@ use tracing::{error, info, warn};
 use crate::error::AppError;
 use crate::utils::SSEEmitter;
 
+use super::agent_job;
 use super::parsers;
 use super::types::{AgentRunResult, AgentType, CLICommand, CLIRunnerOptions};
 
@@ -179,7 +180,9 @@ pub fn build_cli_command(
             let allowed_tools = if plan_only {
                 "Read,Grep,Glob"
             } else {
-                "Read,Edit,Bash,Write"
+                // PowerShell is its other shell tool on Windows: without it here, a
+                // compound command waits for an approval that nobody can give.
+                "Read,Edit,Bash,PowerShell,Write"
             };
             let mut args = vec![
                 "-p".to_string(),
@@ -707,6 +710,9 @@ impl CLIAgentRunner {
         // the server itself runs inside a Claude Code session (e.g. during dev/testing).
         cmd.env_remove("CLAUDECODE");
 
+        // A normal shutdown of the server drops the run: the CLI goes with it.
+        cmd.kill_on_drop(true);
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -725,6 +731,8 @@ impl CLIAgentRunner {
                 });
             }
         };
+
+        agent_job::end_with_server(&child);
 
         let child_pid = child.id().unwrap_or(0);
         info!(
@@ -845,7 +853,8 @@ impl CLIAgentRunner {
         // Spawn feedback writer task.
         // When stdin_handle is Some (Copilot), feedback messages are written
         // to the child's stdin. When None (Claude Code, Codex, agy), feedback is logged
-        // but cannot be delivered to the process.
+        // but cannot be delivered to the process: the server refuses it before it gets
+        // here (`AgentType::takes_messages`).
         let task_id_feedback = task_id.clone();
         let stdin_for_feedback = stdin_handle.clone();
         let feedback_handle = tokio::spawn(async move {
@@ -1234,6 +1243,20 @@ mod tests {
         }
     }
 
+    /// What the server tells the user is what each command really does.
+    #[test]
+    fn an_agent_takes_messages_when_its_stdin_stays_open() {
+        for agent in [AgentType::ClaudeCode, AgentType::Codex, AgentType::Gemini, AgentType::Copilot] {
+            for plan_only in [false, true] {
+                let cmd = build_cli_command(&agent, "do it", None, None, plan_only, &[]);
+                let stays_open = cmd.use_stdin && !cmd.close_stdin_after_prompt;
+                assert_eq!(agent.takes_messages(), stays_open, "{agent}, plan_only: {plan_only}");
+            }
+        }
+        // It has no command: its runner reads them between turns.
+        assert!(AgentType::MiniMax.takes_messages());
+    }
+
     // ---- Read-only (plan_only) runs: spec stages ----
 
     #[test]
@@ -1262,20 +1285,20 @@ mod tests {
     }
 
     #[test]
-    fn claude_task_run_is_unchanged() {
+    fn claude_task_run_may_edit_and_use_both_shells() {
         let cmd = build_cli_command(&AgentType::ClaudeCode, "p", None, None, false, &["C:/x".into()]);
-        assert_eq!(flag_value(&cmd.args, "--allowedTools"), Some("Read,Edit,Bash,Write"));
+        assert_eq!(flag_value(&cmd.args, "--allowedTools"), Some("Read,Edit,Bash,PowerShell,Write"));
         assert!(!cmd.args.iter().any(|a| {
             a == "--add-dir" || a == "--disallowedTools" || a == "--tools" || a == "--strict-mcp-config"
         }));
 
-        // Byte for byte what a task run passed before read-only spec runs existed.
+        // Nothing of a read-only spec run is passed.
         let cmd = build_cli_command(&AgentType::ClaudeCode, "do it", Some("opus"), Some("high"), false, &read_dirs());
         assert_eq!(
             cmd.args,
             strings(&[
                 "-p", "--output-format", "stream-json", "--verbose",
-                "--allowedTools", "Read,Edit,Bash,Write", "--model", "opus", "--effort", "high",
+                "--allowedTools", "Read,Edit,Bash,PowerShell,Write", "--model", "opus", "--effort", "high",
             ])
         );
     }

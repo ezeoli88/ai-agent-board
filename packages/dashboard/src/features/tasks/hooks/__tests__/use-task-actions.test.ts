@@ -1,6 +1,40 @@
-import { describe, it, expect } from 'vitest'
+import { createElement, type ReactNode } from 'react'
+import { describe, it, expect, vi } from 'vitest'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, renderHook } from '@testing-library/react'
+import { http, HttpResponse } from 'msw'
+import { toast } from 'sonner'
+import { server } from '@/test/msw-server'
 import { ApiClientError } from '@/lib/api-client'
-import { getApproveTaskErrorMessage } from '../use-task-actions'
+import { getApproveTaskErrorMessage, useTaskActions } from '../use-task-actions'
+
+vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({ navigate: vi.fn() }) }))
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }))
+
+describe('cancel', () => {
+  async function cancelWith(answer: { status: string; message?: string }) {
+    vi.clearAllMocks()
+    server.use(http.post('*/api/tasks/t1/cancel', () => HttpResponse.json(answer)))
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: new QueryClient() }, children)
+    const { result } = renderHook(() => useTaskActions('t1'), { wrapper })
+    await act(() => result.current.cancel.mutateAsync())
+  }
+
+  it('says a standard task is canceled', async () => {
+    await cancelWith({ status: 'canceled' })
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith('Task cancelled')
+    expect(toast.info).not.toHaveBeenCalled()
+  })
+
+  it('says the agent of a spec card is only stopping', async () => {
+    await cancelWith({ status: 'cancel_requested', message: 'The agent is stopping.' })
+    expect(toast.info).toHaveBeenCalledExactlyOnceWith('Stopping the agent', {
+      description: 'The card updates when its run ends.',
+    })
+    expect(toast.success).not.toHaveBeenCalled()
+  })
+})
 
 describe('getApproveTaskErrorMessage', () => {
   it('maps LOCAL_REPO_NO_ORIGIN to a clear UI message', () => {

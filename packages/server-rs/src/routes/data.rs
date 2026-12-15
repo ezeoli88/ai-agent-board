@@ -18,6 +18,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::error::AppError;
+use crate::routes::spec_runs;
 use crate::services::{spec_attachment_service, spec_service};
 use crate::utils::agent_validation;
 use crate::AppState;
@@ -283,8 +284,11 @@ async fn import_data(
         })
         .await?;
 
-    // Committed: remove the deleted specs' attachment files.
+    // Committed: remove the deleted specs' attachment files and planning directories.
     spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted_specs);
+    for spec_id in &deleted_specs {
+        spec_runs::discard_plan_dir(&state, spec_id);
+    }
 
     Ok(Json(ImportResponse {
         success: true,
@@ -350,8 +354,11 @@ async fn delete_all_data(
         })
         .await?;
 
-    // Committed: remove the deleted specs' attachment files.
+    // Committed: remove the deleted specs' attachment files and planning directories.
     spec_attachment_service::remove_spec_dirs(&state.config.spec_attachments_dir, &deleted_specs);
+    for spec_id in &deleted_specs {
+        spec_runs::discard_plan_dir(&state, spec_id);
+    }
 
     Ok(Json(DeleteResponse {
         success: true,

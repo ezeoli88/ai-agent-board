@@ -146,11 +146,11 @@ describe('main.tsx - bootAndRender', () => {
     setupDOMMock()
   })
 
-  it('redirects to /repos when server ID changes (restart detection)', async () => {
-    // Store a previous server ID in localStorage
+  // The user rebuilds and restarts the server all the time: F5 must not lose the page.
+  it('stays on the page when the server restarted, and stores the new ID', async () => {
     localStorage.setItem('agent-board-server-id', 'old-server-id')
 
-    setupLocationMock('/board')
+    setupLocationMock('/specs/s1')
     setupFetchMock({
       ok: true,
       body: [{ id: 'repo-1', name: 'test-repo' }],
@@ -159,48 +159,30 @@ describe('main.tsx - bootAndRender', () => {
 
     await import('../main')
 
-    // Wait for async bootAndRender to complete
     await vi.waitFor(() => {
-      expect(redirectedHref).toBe('/repos')
+      expect(mockRender).toHaveBeenCalled()
     })
 
-    // createRoot should NOT have been called since we redirected
-    expect(mockCreateRoot).not.toHaveBeenCalled()
+    expect(redirectedHref).toBeUndefined()
+    expect(localStorage.getItem('agent-board-server-id')).toBe('new-server-id')
   })
 
-  it('redirects to /repos when repos array is empty', async () => {
+  // The router guard decides what to do without repos (see router.test.tsx).
+  it.each([
+    ['the repos array is empty', { ok: true, body: [], serverId: 'server-1' }],
+    ['the API answers 401', { ok: false, status: 401, body: { error: 'Unauthorized' } }],
+    ['the API answers 502', { ok: false, status: 502, body: 'Bad gateway' }],
+  ])('renders without redirecting when %s', async (_, response) => {
     setupLocationMock('/board')
-    setupFetchMock({
-      ok: true,
-      body: [],
-      serverId: 'server-1',
-    })
+    setupFetchMock(response)
 
     await import('../main')
 
     await vi.waitFor(() => {
-      expect(redirectedHref).toBe('/repos')
+      expect(mockRender).toHaveBeenCalled()
     })
 
-    expect(mockCreateRoot).not.toHaveBeenCalled()
-  })
-
-  it('redirects to /repos when API returns error status', async () => {
-    setupLocationMock('/board')
-    setupFetchMock({
-      ok: false,
-      status: 401,
-      body: { error: 'Unauthorized' },
-      serverId: null,
-    })
-
-    await import('../main')
-
-    await vi.waitFor(() => {
-      expect(redirectedHref).toBe('/repos')
-    })
-
-    expect(mockCreateRoot).not.toHaveBeenCalled()
+    expect(redirectedHref).toBeUndefined()
   })
 
   it('renders app normally when repos exist and server ID is unchanged', async () => {

@@ -66,7 +66,7 @@ export function SpecsWorkspace() {
                   </Link>
                 </Button>
               </div>
-              {/* key: switching specs starts from a fresh panel (edit modes, drafts). */}
+              {/* key: switching specs starts from a fresh panel (edit modes, unsaved edits). */}
               <SpecPanel key={selectedSpecId} specId={selectedSpecId} />
             </>
           ) : (

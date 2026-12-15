@@ -1,6 +1,8 @@
 //! Parsers for the machine-readable blocks spec-stage agents end their output with.
 
-use serde::Deserialize;
+use serde::de::{DeserializeOwned, Error as _, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value};
 
 use crate::models::sdd::{BriefCategories, GeneratedTask, SecurityFinding, ValidationGap};
 
@@ -28,14 +30,13 @@ pub struct RefineResult {
 }
 
 /// Parses the `REFINE_STATE` block a refine run ends with. Errors are shown to
-/// the user as the reason the run failed.
+/// the user as the detail of why the run failed.
 ///
 /// Exactly one of `question` / `brief` must be non-blank (both are returned
 /// trimmed), and a brief is only accepted when every category is clear.
 pub fn parse_refine_result(output: &str) -> Result<RefineResult, String> {
     let block = extract_block(output, "REFINE_STATE").ok_or("missing REFINE_STATE block")?;
-    let mut result: RefineResult = serde_json::from_str(strip_code_fence(block))
-        .map_err(|e| format!("invalid REFINE_STATE JSON: {e}"))?;
+    let mut result: RefineResult = parse_block_json(block, "REFINE_STATE")?;
     result.question = non_blank(result.question.take());
     result.brief = non_blank(result.brief.take());
 
@@ -67,15 +68,14 @@ struct GeneratedTasksJson {
 }
 
 /// Parses the `GENERATED_SPEC` and `GENERATED_TASKS` blocks a generate run ends
-/// with. Errors are shown to the user as "The agent's output was invalid: {reason}".
+/// with. Errors are shown to the user as the detail of why the run failed.
 pub fn parse_generate_result(output: &str) -> Result<GenerateResult, String> {
     let spec = extract_block(output, "GENERATED_SPEC")
         .map(strip_spec_fence)
         .ok_or("missing GENERATED_SPEC block")?;
     let tasks_block =
         extract_block(output, "GENERATED_TASKS").ok_or("missing GENERATED_TASKS block")?;
-    let parsed: GeneratedTasksJson = serde_json::from_str(strip_code_fence(tasks_block))
-        .map_err(|e| format!("invalid GENERATED_TASKS JSON: {e}"))?;
+    let parsed: GeneratedTasksJson = parse_block_json(tasks_block, "GENERATED_TASKS")?;
 
     if !spec.lines().any(|l| l.trim_end() == "## Out of scope (v1)") {
         return Err("the spec has no `## Out of scope (v1)` section".into());
@@ -200,8 +200,7 @@ struct ValidationJson {
 /// Parses the `VALIDATION` block a validate run ends with.
 pub fn parse_validate_result(output: &str) -> Result<ValidateResult, String> {
     let block = extract_block(output, "VALIDATION").ok_or("missing VALIDATION block")?;
-    let parsed: ValidationJson = serde_json::from_str(strip_code_fence(block))
-        .map_err(|e| format!("invalid VALIDATION JSON: {e}"))?;
+    let parsed: ValidationJson = parse_block_json(block, "VALIDATION")?;
     if parsed.coverage > 100 {
         return Err(format!("coverage {} is not between 0 and 100", parsed.coverage));
     }
@@ -271,11 +270,10 @@ impl TaskVerdict {
 }
 
 /// Parses the `TASK_RESULT` block a task run ends with (last block wins).
-/// Errors are shown to the user as the reason the run failed.
+/// Errors are shown to the user as the detail of why the run failed.
 pub fn parse_task_verdict(output: &str) -> Result<TaskVerdict, String> {
     let block = extract_block(output, "TASK_RESULT").ok_or("missing TASK_RESULT block")?;
-    serde_json::from_str(strip_code_fence(block))
-        .map_err(|e| format!("invalid TASK_RESULT JSON: {e}"))
+    parse_block_json(block, "TASK_RESULT")
 }
 
 /// Why a verdict that is not a success failed the run.
@@ -284,6 +282,109 @@ pub fn verdict_failure_message(v: &TaskVerdict) -> String {
         format!("The agent did not finish the task: {}", v.notes)
     } else {
         format!("The agent reported failing tests: {}", v.notes)
+    }
+}
+
+/// Parses a block's JSON. An agent may write a key twice, which serde refuses;
+/// the run is only lost when that could lose something the agent said:
+/// - the same value twice is accepted;
+/// - so is `gap_count` with another value (see [`COUNT_KEY`]);
+/// - any other key with two values is an error: both can't be kept, and
+///   dropping one could hide a gap, a task or a `blocked` verdict.
+///
+/// This goes for nested objects too. JSON that serde accepts is read as is.
+fn parse_block_json<T: DeserializeOwned>(block: &str, name: &str) -> Result<T, String> {
+    let json = strip_code_fence(block);
+    serde_json::from_str(json)
+        .or_else(|error| {
+            let merged: MergedJson = serde_json::from_str(json)?;
+            if merged.had_repeats {
+                serde_json::from_value(merged.value)
+            } else {
+                Err(error)
+            }
+        })
+        .map_err(|e| format!("invalid {name} JSON: {e}"))
+}
+
+/// The one key that only restates another: agents guess it before they list the
+/// gaps and may count again after. The last one written stands, and
+/// [`parse_validate_result`] checks it against the gaps listed.
+const COUNT_KEY: &str = "gap_count";
+
+/// Any JSON value with its repeated keys merged, as [`parse_block_json`] says.
+struct MergedJson {
+    value: Value,
+    had_repeats: bool,
+}
+
+impl<'de> Deserialize<'de> for MergedJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(MergeRepeats)
+    }
+}
+
+struct MergeRepeats;
+
+impl MergeRepeats {
+    fn scalar<E>(value: impl Into<Value>) -> Result<MergedJson, E> {
+        Ok(MergedJson { value: value.into(), had_repeats: false })
+    }
+}
+
+impl<'de> Visitor<'de> for MergeRepeats {
+    type Value = MergedJson;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<MergedJson, E> {
+        Self::scalar(())
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<MergedJson, E> {
+        Self::scalar(v)
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<MergedJson, E> {
+        Self::scalar(v)
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<MergedJson, E> {
+        Self::scalar(v)
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<MergedJson, E> {
+        Self::scalar(v)
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<MergedJson, E> {
+        Self::scalar(v)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<MergedJson, A::Error> {
+        let (mut items, mut had_repeats) = (Vec::new(), false);
+        while let Some(item) = seq.next_element::<MergedJson>()? {
+            had_repeats |= item.had_repeats;
+            items.push(item.value);
+        }
+        Ok(MergedJson { value: items.into(), had_repeats })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<MergedJson, A::Error> {
+        let (mut entries, mut had_repeats) = (Map::new(), false);
+        while let Some((key, entry)) = map.next_entry::<String, MergedJson>()? {
+            had_repeats |= entry.had_repeats;
+            if let Some(earlier) = entries.get(&key) {
+                if *earlier != entry.value && key != COUNT_KEY {
+                    return Err(A::Error::custom(format!("`{key}` is written twice with different values")));
+                }
+                had_repeats = true;
+            }
+            entries.insert(key, entry.value);
+        }
+        Ok(MergedJson { value: entries.into(), had_repeats })
     }
 }
 
@@ -736,5 +837,100 @@ mod tests {
         assert!(no_notes.contains("notes"), "{no_notes}");
         let bad_tests = parse_task_verdict(&verdict_block(r#"{"result":"done","tests":"maybe","notes":"x"}"#)).unwrap_err();
         assert!(bad_tests.contains("maybe"), "{bad_tests}");
+    }
+
+    // Keys an agent wrote twice (see `parse_block_json`).
+
+    #[test]
+    fn validate_accepts_a_gap_count_written_again_after_the_gaps() {
+        for (first, last) in [(1, 1), (2, 1), (0, 1)] {
+            let s = val(&format!(
+                "{{\"coverage\":75,\n \"gap_count\":{first},\n \"gaps\":[\n  {GAP}\n ],\n \"covered\":[\"a\"],\n \"gap_count\":{last}}}"
+            ));
+            let r = parse_validate_result(&s).unwrap();
+            assert_eq!((r.coverage, r.gaps.len(), r.covered.len()), (75, 1, 1), "{first} then {last}");
+        }
+    }
+
+    #[test]
+    fn validate_still_checks_a_repeated_gap_count_against_the_gaps() {
+        for (first, last) in [(2, 2), (1, 2)] {
+            let s = val(&format!("{{\"coverage\":75,\"gap_count\":{first},\"gaps\":[{GAP}],\"gap_count\":{last}}}"));
+            assert_eq!(
+                parse_validate_result(&s).unwrap_err(),
+                "gap_count is 2 but 1 gaps are listed",
+                "{first} then {last}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_repeated_with_the_same_value_is_accepted_in_every_block() {
+        let gap = GAP.replace("\"kind\"", "\"description\":\" No task \",\"kind\"");
+        let s = val(&format!("{{\"coverage\":75,\"gap_count\":1,\"gaps\":[{gap}],\"gaps\":[{gap}],\"coverage\":75}}"));
+        assert_eq!(parse_validate_result(&s).unwrap().gaps[0].description, "No task");
+
+        let twice = task("T001", "null", "[\"a\"],\"touches\":[\"a\"]");
+        let s = gen_out(SPEC, &format!("{{\"notes\":\"n\",\"tasks\":[{twice}],\"notes\":\"n\"}}"));
+        assert_eq!(parse_generate_result(&s).unwrap().tasks[0].touches, vec!["a".to_string()]);
+
+        let s = OK_Q
+            .replace("\"user\":\"clear\"", "\"user\":\"clear\",\"user\":\"clear\"")
+            .replace("\"brief\":null", "\"brief\":null,\"brief\":null");
+        assert_eq!(parse_refine_result(&s).unwrap().question.as_deref(), Some("Which email provider?"));
+
+        let s = verdict_block(r#"{"result":"done","tests":"pass","notes":"x","result":"done"}"#);
+        assert!(parse_task_verdict(&s).unwrap().is_success());
+    }
+
+    #[test]
+    fn a_key_repeated_with_another_value_is_refused_in_every_block() {
+        let second = GAP.replace("No task", "Another gap");
+        for (json, key) in [
+            (format!("{{\"coverage\":75,\"gap_count\":1,\"gaps\":[{GAP}],\"gaps\":[{second}]}}"), "gaps"),
+            (format!("{{\"coverage\":75,\"gaps\":[{GAP}],\"gaps\":[],\"gap_count\":0}}"), "gaps"),
+            ("{\"coverage\":75,\"gap_count\":0,\"gaps\":[],\"coverage\":80}".to_string(), "coverage"),
+            (
+                format!(
+                    "{{\"coverage\":75,\"gap_count\":1,\"gaps\":[{}]}}",
+                    GAP.replace("\"kind\"", "\"description\":\"Other\",\"kind\"")
+                ),
+                "description",
+            ),
+        ] {
+            let err = parse_validate_result(&val(&json)).unwrap_err();
+            let expected = format!("invalid VALIDATION JSON: `{key}` is written twice with different values at line ");
+            assert!(err.starts_with(&expected), "{err}");
+        }
+
+        let twice = task("T001", "null", "[\"a\"],\"touches\":[\"b\"]");
+        let err = gen_err(&gen_out(SPEC, &gen_tasks(&[twice])));
+        assert!(err.contains("`touches` is written twice"), "{err}");
+
+        let s = OK_Q.replace("\"brief\":null", "\"brief\":null,\"question\":\"Another?\"");
+        let err = parse_refine_result(&s).unwrap_err();
+        assert!(err.contains("`question` is written twice"), "{err}");
+
+        let s = verdict_block(r#"{"result":"blocked","tests":"pass","notes":"x","result":"done"}"#);
+        let err = parse_task_verdict(&s).unwrap_err();
+        assert!(err.contains("`result` is written twice"), "{err}");
+    }
+
+    #[test]
+    fn a_repeated_key_does_not_hide_another_error() {
+        let s = val(&format!("{{\"gap_count\":1,\"gaps\":[{GAP}],\"gap_count\":1}}"));
+        assert_eq!(parse_validate_result(&s).unwrap_err(), "invalid VALIDATION JSON: missing field `coverage`");
+        // Without one, the error still says where it is.
+        let s = val("{\"gap_count\":0,\"gaps\":[]}");
+        assert_eq!(
+            parse_validate_result(&s).unwrap_err(),
+            "invalid VALIDATION JSON: missing field `coverage` at line 1 column 25"
+        );
+    }
+
+    #[test]
+    fn a_repeated_key_the_server_does_not_read_is_ignored() {
+        let s = verdict_block(r#"{"result":"done","tests":"pass","notes":"x","extra":1,"extra":2}"#);
+        assert!(parse_task_verdict(&s).unwrap().is_success());
     }
 }

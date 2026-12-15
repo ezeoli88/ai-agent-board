@@ -14,7 +14,7 @@ use crate::models::sdd::{
 };
 use crate::models::spec::{CreateSpecInput, Spec, SpecStatus, UpdateSpecInput};
 use crate::services::task_event_service::{self, PersistEvent};
-use crate::utils::{SSEEvent, SSEEventType};
+use crate::utils::{truncate, SSEEvent, SSEEventType};
 
 // ============================================================================
 // Column list
@@ -452,7 +452,7 @@ pub fn update_spec(
 
 /// Why a spec whose implement chain runs can't be deleted.
 pub const CHAIN_RUNNING_DELETE: &str =
-    "The spec's tasks are running. Stop the running task from its card, then delete the spec.";
+    "The spec's tasks are running. Stop the agent first.";
 
 /// The tasks a spec delete changed, so the caller can tell clients.
 #[derive(Debug, Default, PartialEq)]
@@ -569,7 +569,7 @@ pub struct DeletedSpecs {
 
 /// Why every spec can't be deleted (data import or reset) while a chain runs.
 pub const CHAIN_RUNNING_DATA: &str =
-    "A spec's tasks are running. Stop the running task from its card, then try again.";
+    "A spec's tasks are running. Stop the agent first.";
 
 /// A spec row `s` whose implement chain holds the repository's checkout: it
 /// runs (`sent` + `generating`), or its PR card is creating the PR
@@ -775,6 +775,10 @@ pub fn append_refine_message(
 /// or the proposed brief (`brief_confirmed_at` stays NULL until the user
 /// confirms it), and sets the status `ready`.
 ///
+/// A question keeps the stored brief, which may hold the user's own edits, for
+/// the next turn to work on. It can't be confirmed meanwhile (see
+/// [`has_pending_question`]).
+///
 /// A `cancelled` spec is returned unchanged: the user stopped the run first,
 /// so its outcome is dropped, like [`update_spec_status`] does.
 pub fn apply_refine_result(
@@ -804,9 +808,6 @@ pub fn apply_refine_result(
             at: chrono::Utc::now().to_rfc3339(),
         });
         update.refine_messages = Some(messages);
-        // A new question means the brief is open again: an earlier proposal
-        // is stale and must not stay confirmable.
-        update.brief = Some(None);
     }
     if let Some(brief) = &result.brief {
         update.brief = Some(Some(brief.clone()));
@@ -817,15 +818,25 @@ pub fn apply_refine_result(
     Ok(updated)
 }
 
-/// Shown when the user confirms a brief while a category is still open.
+/// Whether the agent's last question is still unanswered, i.e. the last refine
+/// message is the agent's. A proposed brief adds no message.
+pub fn has_pending_question(spec: &Spec) -> bool {
+    spec.refine_messages
+        .last()
+        .is_some_and(|m| m.role == RefineRole::Agent)
+}
+
+/// Shown when the user confirms a brief while a question is pending or a
+/// category is still open.
 pub const BRIEF_HAS_OPEN_QUESTIONS: &str =
     "The brief still has open questions. Answer the agent before confirming.";
 
 /// Confirms the proposed brief, optionally with the user's edit, and moves the
 /// spec to stage `generate`. Requires stage `refine`, no run in progress, a
-/// non-blank brief (the edit if given, otherwise the stored one) and every
-/// category of the stored `brief_state` clear; an open category is a conflict
-/// with [`BRIEF_HAS_OPEN_QUESTIONS`].
+/// non-blank brief (the edit if given, otherwise the stored one), no pending
+/// question (the agent may ask with every category clear) and every category
+/// of the stored `brief_state` clear; a pending question or an open category
+/// is a conflict with [`BRIEF_HAS_OPEN_QUESTIONS`].
 pub fn confirm_brief(
     conn: &Connection,
     spec_id: &str,
@@ -850,7 +861,7 @@ pub fn confirm_brief(
         .brief_state
         .as_ref()
         .is_some_and(|state| state.categories.all_clear());
-    if !all_clear {
+    if !all_clear || has_pending_question(&spec) {
         return Err(AppError::Conflict(BRIEF_HAS_OPEN_QUESTIONS.to_string()));
     }
 
@@ -861,6 +872,42 @@ pub fn confirm_brief(
             brief: edited_brief.map(|b| Some(b.to_string())),
             brief_confirmed_at: Some(Some(chrono::Utc::now().to_rfc3339())),
             stage: Some(SpecStage::Generate),
+            ..Default::default()
+        },
+    )?;
+    tx.commit().map_err(AppError::Database)?;
+    Ok(updated)
+}
+
+/// Stores the user's edit of the proposed brief without confirming it, so that
+/// what they ask for next in the chat works on top of it. Requires stage
+/// `refine`, no run in progress, a brief already proposed and a non-blank
+/// `brief`. Nothing else changes: not the category state, the conversation (a
+/// pending question stays pending) or the status.
+pub fn save_brief(conn: &Connection, spec_id: &str, brief: &str) -> Result<Spec, AppError> {
+    let tx = conn.unchecked_transaction().map_err(AppError::Database)?;
+    let spec = get_spec_by_id(&tx, spec_id)?;
+    if spec.stage != SpecStage::Refine {
+        return Err(AppError::Validation(format!(
+            "Only a spec in the refine stage can change its brief (stage: {})",
+            spec.stage
+        )));
+    }
+    ensure_no_run_in_progress(&spec)?;
+    if spec.brief.as_deref().map_or(true, |b| b.trim().is_empty()) {
+        return Err(AppError::Validation(
+            "There is no brief to edit yet. Answer the agent's questions first.".to_string(),
+        ));
+    }
+    if brief.trim().is_empty() {
+        return Err(AppError::Validation("The brief can't be empty.".to_string()));
+    }
+
+    let updated = update_spec(
+        &tx,
+        spec_id,
+        &UpdateSpecInput {
+            brief: Some(Some(brief.to_string())),
             ..Default::default()
         },
     )?;
@@ -1196,6 +1243,12 @@ pub fn apply_validate_result(
     Ok(updated)
 }
 
+/// Whether a spec in `stage` is still being planned: refine, generate and
+/// validate are the stages that run a (read-only) agent of the spec's own.
+pub fn is_planned(stage: &SpecStage) -> bool {
+    matches!(stage, SpecStage::Refine | SpecStage::Generate | SpecStage::Validate)
+}
+
 /// Whether the last generate turn is the user's adjustment, i.e. the next
 /// generate run must apply it.
 pub fn has_pending_adjustment(spec: &Spec) -> bool {
@@ -1348,7 +1401,7 @@ fn default_title_from_input(user_input: &str) -> String {
     // Take first line only
     let first_line = trimmed.lines().next().unwrap_or(trimmed);
     if first_line.len() > 100 {
-        format!("{}...", &first_line[..97])
+        format!("{}...", truncate(first_line, 97))
     } else {
         first_line.to_string()
     }
@@ -1359,6 +1412,13 @@ mod tests {
     use super::*;
     use crate::models::sdd::{GapArtifact, GapKind, ValidationGap};
     use rusqlite::Connection;
+
+    /// Byte 97 is inside a `ñ`.
+    #[test]
+    fn a_long_default_title_is_cut_between_letters() {
+        assert_eq!(default_title_from_input(&"ñ".repeat(60)), format!("{}...", "ñ".repeat(48)));
+        assert_eq!(default_title_from_input(&"a".repeat(120)), format!("{}...", "a".repeat(97)));
+    }
 
     /// Sets up an in-memory database with the specs table.
     fn setup_db() -> Connection {
@@ -2474,18 +2534,84 @@ mod tests {
     }
 
     #[test]
-    fn apply_refine_result_question_after_a_brief_clears_the_brief() {
+    fn apply_refine_result_question_after_a_brief_keeps_the_users_text() {
         let conn = migrated_db();
         let spec = spec_with_proposed_brief(&conn, "# B");
-        set_status(&conn, &spec.id, SpecStatus::Generating);
+        save_brief(&conn, &spec.id, "# MY OWN WORDS").unwrap();
+        begin_refine_turn(&conn, &spec.id, Some("Use the queue")).unwrap();
 
         let after = apply_refine_result(&conn, &spec.id, &question_result("Q2?")).unwrap();
 
-        // The agent reopened a question: the old brief is stale.
-        assert_eq!(after.brief, None);
+        assert_eq!(after.brief.as_deref(), Some("# MY OWN WORDS"));
+        assert_eq!(after.brief_confirmed_at, None);
         assert_eq!(after.status, SpecStatus::Ready);
         assert_eq!(after.refine_messages.last().map(|m| m.content.as_str()), Some("Q2?"));
-        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().brief, None);
+        assert_eq!(get_spec_by_id(&conn, &spec.id).unwrap().brief, after.brief);
+    }
+
+    /// A question asked with every category clear, over a brief already proposed.
+    fn spec_with_a_question_over_its_brief(conn: &Connection) -> Spec {
+        let spec = spec_with_proposed_brief(conn, "# B");
+        begin_refine_turn(conn, &spec.id, Some("Use the queue")).unwrap();
+        let question = RefineResult {
+            categories: categories(CategoryState::Clear),
+            ..question_result("Which queue?")
+        };
+        apply_refine_result(conn, &spec.id, &question).unwrap()
+    }
+
+    fn assert_not_confirmable(conn: &Connection, id: &str) {
+        let before = get_spec_by_id(conn, id).unwrap();
+        for edit in [None, Some("# B edited")] {
+            match confirm_brief(conn, id, edit) {
+                Err(AppError::Conflict(msg)) => assert_eq!(msg, BRIEF_HAS_OPEN_QUESTIONS),
+                other => panic!("{edit:?}: expected a conflict, got {other:?}"),
+            }
+        }
+        let after = get_spec_by_id(conn, id).unwrap();
+        assert_eq!((after.stage, after.brief), (SpecStage::Refine, before.brief));
+    }
+
+    #[test]
+    fn confirm_brief_is_refused_until_the_pending_question_is_answered_with_a_new_brief() {
+        let conn = migrated_db();
+        let spec = spec_with_a_question_over_its_brief(&conn);
+        assert!(spec.brief_state.as_ref().unwrap().categories.all_clear());
+        assert_not_confirmable(&conn, &spec.id);
+
+        // Saving an edit answers nothing.
+        let saved = save_brief(&conn, &spec.id, "# MY OWN WORDS").unwrap();
+        assert_eq!(saved.brief.as_deref(), Some("# MY OWN WORDS"));
+        assert_not_confirmable(&conn, &spec.id);
+
+        begin_refine_turn(&conn, &spec.id, Some("The one we have")).unwrap();
+        apply_refine_result(&conn, &spec.id, &brief_result("# B2")).unwrap();
+
+        let confirmed = confirm_brief(&conn, &spec.id, None).unwrap();
+        assert_eq!((confirmed.stage, confirmed.brief.as_deref()), (SpecStage::Generate, Some("# B2")));
+    }
+
+    /// Only a question leaves the agent's message last: the other ways back to a
+    /// brief don't make it unconfirmable.
+    #[test]
+    fn a_brief_without_a_pending_question_stays_confirmable() {
+        let conn = migrated_db();
+        // Retry after the run that had the answer failed or was stopped.
+        for ended in [SpecStatus::Failed, SpecStatus::Cancelled] {
+            let spec = spec_with_a_question_over_its_brief(&conn);
+            begin_refine_turn(&conn, &spec.id, Some("The one we have")).unwrap();
+            set_status(&conn, &spec.id, ended);
+            let retried = begin_refine_turn(&conn, &spec.id, None).unwrap().spec;
+            assert!(!has_pending_question(&retried));
+            let spec = apply_refine_result(&conn, &spec.id, &brief_result("# B2")).unwrap();
+            assert!(!has_pending_question(&spec));
+
+            // "Edit brief" from a later stage.
+            confirm_brief(&conn, &spec.id, None).unwrap();
+            let reopened = reopen_brief(&conn, &spec.id).unwrap();
+            assert!(!has_pending_question(&reopened));
+            assert!(confirm_brief(&conn, &spec.id, None).is_ok());
+        }
     }
 
     #[test]
