@@ -354,6 +354,20 @@ describe('SpecAgentButton', () => {
       expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
     })
 
+    it('says to set one up when the agents a spec can use are installed but not set up', async () => {
+      mockAgents([{ ...CLAUDE, authenticated: false }, { ...CODEX, installed: false, authenticated: false }, MINIMAX])
+      const user = userEvent.setup()
+      renderWithProviders(<SpecAgentButton spec={buildSpec()} />)
+
+      await openDialog(user)
+
+      expect(
+        await screen.findByText('No agent that can work on specs is set up yet. Set one up as the Agent list shows.')
+      ).toBeInTheDocument()
+      expect(screen.queryByText(/is installed\./)).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    })
+
     it('says so when the agents fail to load', async () => {
       server.use(http.get('*/api/setup/agents', () => HttpResponse.json({ message: 'Boom' }, { status: 500 })))
       const user = userEvent.setup()

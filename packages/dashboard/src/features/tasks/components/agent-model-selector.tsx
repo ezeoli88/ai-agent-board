@@ -18,7 +18,7 @@ import { useDetectedAgents } from '@/features/setup/hooks/use-detected-agents'
 import { useSettings } from '@/features/setup/hooks/use-settings'
 import { getAgentDisplayInfo, getAgentLabel } from '../utils/agent-display'
 import { getModelEffortLevels, resolveEffortForModel } from '../utils/agent-effort'
-import { getAgentUnavailableReason, isAgentAvailable, isTaskAgentType } from '../utils/task-agents'
+import { getAgentUnavailableReason, isAgentAvailable, isTaskAgentType, type TaskAgentType } from '../utils/task-agents'
 import { isTerminalStatus, isActiveStatus } from '../types'
 import { useUpdateTask } from '../hooks/use-update-task'
 import { useTaskUIStore } from '../stores/task-ui-store'
@@ -69,18 +69,22 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
   const agentInfo = getAgentDisplayInfo(task.agent_type)
   const agentLabel = getAgentLabel(task.agent_type, task.agent_model, task.agent_effort)
 
-  // Default agent info from settings; one that can't run tasks, or is detected
-  // but not installed or not set up, is not named
+  // The agent a task on "Default" runs with, as the server picks it
+  // (`task_agent_for_run` in its `agent_validation`): the default agent in
+  // Settings with its model, or Claude Code when Settings has none or one that
+  // can't run tasks. It is named even when it can't run, because the server
+  // still runs it and the task fails.
   const settingsDefaultAgent = settings?.default_agent_type
-  const settingsDefaultData = taskAgents.find((a) => a.id === settingsDefaultAgent)
-  const defaultAgentInfo = getAgentDisplayInfo(
-    isTaskAgentType(settingsDefaultAgent) && (!settingsDefaultData || isAgentAvailable(settingsDefaultData))
-      ? settingsDefaultAgent
-      : null
-  )
-  const defaultAgentLabel = defaultAgentInfo
-    ? `${defaultAgentInfo.name}${settings?.default_agent_model ? ' / ' + settings.default_agent_model : ''}`
-    : 'System default'
+  const defaultFromSettings = isTaskAgentType(settingsDefaultAgent)
+  const defaultAgentType: TaskAgentType = defaultFromSettings ? settingsDefaultAgent : 'claude-code'
+  const defaultAgentInfo = getAgentDisplayInfo(defaultAgentType)
+  const defaultAgentName = defaultAgentInfo?.name ?? defaultAgentType
+  const defaultAgentModel = defaultFromSettings ? settings?.default_agent_model : null
+  const defaultAgentLabel = `${defaultAgentName}${defaultAgentModel ? ' / ' + defaultAgentModel : ''}`
+  // Why the default agent can't run, once the agents are known (not when they failed to load)
+  const defaultAgentData = taskAgents.find((a) => a.id === defaultAgentType)
+  const defaultAgentReason =
+    agents === undefined ? null : defaultAgentData ? getAgentUnavailableReason(defaultAgentData) : 'Not installed'
 
   // The detected data of the task's agent, whether or not it can run; its models
   // are listed either way
@@ -104,9 +108,13 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
         ? getAgentUnavailableReason(selectedAgentData)
         : staleAgentReason
   const currentAgentName = agentInfo?.name ?? currentAgentType
+  // A task on "Default" whose default agent can't run fails the same way
+  const usesUnavailableDefault = currentAgentType === '' && defaultAgentReason !== null
   const unavailableNotice = currentAgentReason
     ? `${currentAgentName}: ${currentAgentReason}. Choose another agent to run this task.`
-    : null
+    : usesUnavailableDefault
+      ? `${defaultAgentName}, the default agent in Settings: ${defaultAgentReason}. Choose another agent to run this task.`
+      : null
 
   const showModelSelect = currentAgentType !== '' && (availableModels.length > 0 || isStaleModel)
   // Also shown when a stored effort exists but the model has no levels, so it can be reset.
@@ -122,6 +130,8 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
     <>
       {agentInfo?.icon} {currentAgentName}
     </>
+  ) : usesUnavailableDefault ? (
+    `Default (${defaultAgentLabel})`
   ) : undefined
 
   /** Persists an agent config change; resolves to whether it succeeded. */
@@ -273,8 +283,13 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
   // Shared option lists (identical in both editable variants)
   const agentOptions = (
     <>
-      <SelectItem value="default">
-        Default{defaultAgentLabel ? ` (${defaultAgentLabel})` : ''}
+      <SelectItem
+        value="default"
+        disabled={defaultAgentReason !== null}
+        className={defaultAgentReason ? 'text-muted-foreground data-[disabled]:opacity-100' : undefined}
+      >
+        Default ({defaultAgentLabel})
+        {defaultAgentReason && <span className="text-xs">{defaultAgentReason}</span>}
       </SelectItem>
       {[...availableAgents, ...unavailableAgents].map((agent) => (
         <AgentOption key={agent.id} agent={agent} />

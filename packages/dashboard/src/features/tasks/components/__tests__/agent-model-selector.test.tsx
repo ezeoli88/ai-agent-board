@@ -339,7 +339,7 @@ describe('AgentModelSelector', () => {
       )
     })
 
-    it('does not name OpenRouter as the default agent', async () => {
+    it('names Claude Code as the default when the default agent in Settings is OpenRouter, as the server runs it', async () => {
       settingsMock.defaultAgentType = 'openrouter'
       detectedAgentsMock.current = [CLAUDE, OPENROUTER]
       const user = userEvent.setup()
@@ -348,7 +348,45 @@ describe('AgentModelSelector', () => {
       const labels = await agentOptions(user)
 
       expect(labels.some((label) => label?.includes('OpenRouter'))).toBe(false)
-      expect(labels).toEqual(['Default (System default)', 'Claude Code'])
+      expect(labels).toEqual(['Default (Claude Code)', 'Claude Code'])
+    })
+  })
+
+  describe('the default agent', () => {
+    it('is Claude Code when Settings has none, as the server runs it', async () => {
+      settingsMock.defaultAgentType = null
+      const user = userEvent.setup()
+      renderWithProviders(<AgentModelSelector task={opusTask()} variant="compact" />)
+
+      await user.click(screen.getByLabelText('Agent'))
+      const listbox = await screen.findByRole('listbox')
+
+      expect(within(listbox).getAllByRole('option')[0]).toHaveTextContent('Default (Claude Code)')
+    })
+
+    it('is named in the read-only label of a task that ran with it', () => {
+      settingsMock.defaultAgentType = 'gemini'
+      renderWithProviders(
+        <AgentModelSelector
+          task={createMockTask({ status: 'done', agent_type: null, agent_model: null, agent_effort: null })}
+          variant="compact"
+        />
+      )
+
+      expect(screen.getByText('Default (Gemini)')).toBeInTheDocument()
+    })
+
+    it('says nothing for a task on Default when the default agent can run', () => {
+      settingsMock.defaultAgentType = 'gemini'
+      renderWithProviders(
+        <AgentModelSelector
+          task={createMockTask({ status: 'draft', agent_type: null, agent_model: null, agent_effort: null })}
+          variant="compact"
+        />
+      )
+
+      expect(screen.getByLabelText('Agent')).toHaveTextContent('Default (Gemini)')
+      expect(screen.queryByText(/Choose another agent/)).not.toBeInTheDocument()
     })
   })
 
@@ -418,7 +456,7 @@ describe('AgentModelSelector', () => {
       )
     })
 
-    it('does not name the default agent in Settings when it is not set up', async () => {
+    it('names the default agent in Settings when it is not set up, as the server runs it, and disables it', async () => {
       settingsMock.defaultAgentType = 'minimax'
       detectedAgentsMock.current = [CLAUDE, MINIMAX_NO_KEY]
       const user = userEvent.setup()
@@ -426,8 +464,43 @@ describe('AgentModelSelector', () => {
 
       await user.click(screen.getByLabelText('Agent'))
       const listbox = await screen.findByRole('listbox')
+      const defaultOption = within(listbox).getAllByRole('option')[0]
 
-      expect(within(listbox).getAllByRole('option')[0]).toHaveTextContent('Default (System default)')
+      expect(defaultOption).toHaveTextContent('Default (MiniMax)')
+      expect(defaultOption).toHaveTextContent('Not configured · Settings → Connections')
+      expect(defaultOption).toHaveAttribute('aria-disabled', 'true')
+    })
+
+    it('warns when a task on Default would run a default agent that is not set up', () => {
+      settingsMock.defaultAgentType = 'codex'
+      detectedAgentsMock.current = [CLAUDE, CODEX_LOGGED_OUT]
+      renderWithProviders(
+        <AgentModelSelector
+          task={createMockTask({ status: 'failed', agent_type: null, agent_model: null, agent_effort: null })}
+          variant="compact"
+        />
+      )
+
+      const agentTrigger = screen.getByLabelText('Agent')
+      expect(agentTrigger).toHaveTextContent('Default (Codex)')
+      expect(agentTrigger).not.toHaveTextContent('Not configured')
+      expect(agentTrigger).toHaveAccessibleDescription(
+        'Codex, the default agent in Settings: Not configured · Log in to its CLI. Choose another agent to run this task.'
+      )
+    })
+
+    it('warns when the default agent in Settings is not detected at all', () => {
+      settingsMock.defaultAgentType = 'copilot'
+      detectedAgentsMock.current = [CLAUDE]
+      renderWithProviders(
+        <AgentModelSelector
+          task={createMockTask({ status: 'draft', agent_type: null, agent_model: null, agent_effort: null })}
+        />
+      )
+
+      expect(screen.getByLabelText('Agent')).toHaveAccessibleDescription(
+        'GitHub Copilot, the default agent in Settings: Not installed. Choose another agent to run this task.'
+      )
     })
 
     it('says nothing for a stored agent that can run', () => {

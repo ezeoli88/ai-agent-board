@@ -132,9 +132,11 @@ function ChangeAgentForm({ spec, isSaving, onSave }: ChangeAgentFormProps) {
       agentEffort: spec.agent_effort,
     },
   })
-  const { selectedAgent, agentModel, agentEffort } = selection
-  // Undefined while the agents load or when none of the allowed ones is installed
+  const { selectedAgent, agentModel, agentEffort, unavailableAgents } = selection
+  // Undefined while the agents load or when none of the allowed ones can run
   const selectedType = isSpecAgentType(selectedAgent?.id) ? selectedAgent.id : null
+  // Installed but not logged in or without its API key: setting it up fixes it
+  const someNeedSetup = unavailableAgents.some((a) => a.installed)
   // A run can start while the dialog is open
   const isGenerating = spec.status === 'generating'
 
@@ -142,8 +144,9 @@ function ChangeAgentForm({ spec, isSaving, onSave }: ChangeAgentFormProps) {
   const getNotice = (): string | null => {
     if (isLoading) return 'Loading agents...'
     if (!selectedType) {
-      return isError
-        ? "Couldn't load the installed agents."
+      if (isError) return "Couldn't load the installed agents."
+      return someNeedSetup
+        ? 'No agent that can work on specs is set up yet. Set one up as the Agent list shows.'
         : 'No agent that can work on specs is installed.'
     }
     if (isGenerating) return 'The agent is running. You can save when it stops.'
