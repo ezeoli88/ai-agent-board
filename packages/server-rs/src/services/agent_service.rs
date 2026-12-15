@@ -20,7 +20,9 @@ use crate::error::AppError;
 use crate::models::sdd::SpecStage;
 use crate::models::task::{SpecPrVerification, Task, TaskKind, TaskStatus};
 use crate::models::spec::{Spec, SpecStatus};
-use crate::services::git_service::GitService;
+use crate::services::git_service::{
+    normalize_line_endings, uncommitted_changes, GitService, UNCOMMITTED_STATUS_ARGS,
+};
 use crate::services::task_service::AgentOutcome;
 use crate::services::{checkout_git, repo_service, spec_chain_service, spec_service, task_service};
 use crate::utils::{DataEventEmitter, SSEEmitter};
@@ -1862,48 +1864,15 @@ async fn get_changed_file_list(
         }
     }
 
-    // Get uncommitted changes
-    // NOTE: We must use the raw stdout (not trimmed) because `git status --porcelain`
-    // uses a fixed-width format " M filename" where the leading space is significant.
-    // exec_git() trims the full output, which strips the leading space on the first line.
-    // To work around this, we parse more defensively using the last 2 non-space chars
-    // before the filename.
+    // Get uncommitted changes. The output is read untrimmed: the first entry
+    // can start with a space (` M README.md`), and its status is in the two
+    // columns before the path, never in the path.
     if let Ok(result) =
-        GitService::exec_git(&["status", "--porcelain"], workspace_path, None).await
+        GitService::exec_git_untrimmed(&UNCOMMITTED_STATUS_ARGS, workspace_path, None).await
     {
         if result.exit_code == 0 {
-            for line in result.stdout.lines().filter(|l| !l.is_empty()) {
-                // git status --porcelain format: "XY filename"
-                // But exec_git trims the output, so the first line may lose its leading space.
-                // Instead of relying on fixed positions, find the filename after the status codes.
-                // The filename starts after "XY " (2 status chars + 1 space).
-                // However if trim() ate the leading space, we might have "M filename" or "?? filename".
-                // Safest approach: split on first space after status chars.
-                let file_path = if line.len() >= 4 && line.as_bytes()[2] == b' ' {
-                    // Normal format: "XY filename" (e.g., " M index.js" or "?? new.js")
-                    &line[3..]
-                } else if line.len() >= 3 && line.as_bytes()[1] == b' ' {
-                    // Trimmed format: "X filename" (e.g., "M index.js" after trim ate leading space)
-                    &line[2..]
-                } else {
-                    continue;
-                };
-
-                let file_path = file_path.trim().to_string();
-                if file_path.is_empty() {
-                    continue;
-                }
-
-                // Determine status from the available status chars
-                let status = if line.contains("??") || line.starts_with('A') || line.contains('A') {
-                    "added"
-                } else if line.starts_with('D') || line.contains('D') {
-                    "deleted"
-                } else {
-                    "modified"
-                };
-
-                file_statuses.entry(file_path).or_insert(status);
+            for (file_path, status) in uncommitted_changes(result.stdout.as_bytes()) {
+                file_statuses.entry(file_path).or_insert(status.as_str());
             }
         }
     }
@@ -1956,47 +1925,38 @@ async fn get_changed_file_list(
             "deletions": deletions,
         });
 
+        // The viewer compares the two contents line by line, so both are read
+        // whole (`git show` untrimmed) and end their lines alike: the file on
+        // disk has CRLF where git checked it out with `core.autocrlf=true`.
         match *status {
             "added" => {
                 file_json["oldContent"] = json!("");
-                let full_path = workspace_path.join(file_path);
-                if let Ok(content) = tokio::fs::read_to_string(&full_path).await {
-                    if content.len() <= max_content_size {
-                        if additions == 0 {
-                            additions = content.lines().count() as i64;
-                            file_json["additions"] = json!(additions);
-                        }
-                        file_json["newContent"] = json!(content);
+                if let Some(content) = content_on_disk(workspace_path, file_path, max_content_size).await {
+                    if additions == 0 {
+                        additions = content.lines().count() as i64;
+                        file_json["additions"] = json!(additions);
                     }
+                    file_json["newContent"] = json!(content);
                 }
             }
             "deleted" => {
                 if let Some(base) = base_ref {
-                    let spec = format!("{base}:{file_path}");
-                    if let Ok(r) = GitService::exec_git(&["show", &spec], workspace_path, None).await {
-                        if r.exit_code == 0 && r.stdout.len() <= max_content_size {
-                            file_json["oldContent"] = json!(r.stdout);
-                        }
+                    if let Some(content) = content_at(workspace_path, base, file_path, max_content_size).await {
+                        file_json["oldContent"] = json!(content);
                     }
                 }
                 file_json["newContent"] = json!("");
             }
             "modified" => {
                 if let Some(base) = base_ref {
-                    let spec = format!("{base}:{file_path}");
-                    if let Ok(r) = GitService::exec_git(&["show", &spec], workspace_path, None).await {
-                        if r.exit_code == 0 && r.stdout.len() <= max_content_size {
-                            file_json["oldContent"] = json!(r.stdout);
-                        }
+                    if let Some(content) = content_at(workspace_path, base, file_path, max_content_size).await {
+                        file_json["oldContent"] = json!(content);
                     }
                 } else {
                     file_json["oldContent"] = json!("");
                 }
-                let full_path = workspace_path.join(file_path);
-                if let Ok(content) = tokio::fs::read_to_string(&full_path).await {
-                    if content.len() <= max_content_size {
-                        file_json["newContent"] = json!(content);
-                    }
+                if let Some(content) = content_on_disk(workspace_path, file_path, max_content_size).await {
+                    file_json["newContent"] = json!(content);
                 }
             }
             _ => {}
@@ -2006,6 +1966,26 @@ async fn get_changed_file_list(
     }
 
     files
+}
+
+/// `file_path` as committed at `base`, exactly as git stores it but with LF
+/// line endings, when it is at most `max_size` bytes.
+async fn content_at(
+    workspace_path: &std::path::Path,
+    base: &str,
+    file_path: &str,
+    max_size: usize,
+) -> Option<String> {
+    let spec = format!("{base}:{file_path}");
+    let shown = GitService::exec_git_untrimmed(&["show", &spec], workspace_path, None).await.ok()?;
+    (shown.exit_code == 0 && shown.stdout.len() <= max_size).then(|| normalize_line_endings(shown.stdout))
+}
+
+/// `file_path` in the working tree with LF line endings, when it is text of
+/// at most `max_size` bytes.
+async fn content_on_disk(workspace_path: &std::path::Path, file_path: &str, max_size: usize) -> Option<String> {
+    let content = tokio::fs::read_to_string(workspace_path.join(file_path)).await.ok()?;
+    (content.len() <= max_size).then(|| normalize_line_endings(content))
 }
 
 #[cfg(test)]
@@ -3578,6 +3558,84 @@ mod tests {
                 assert!(events.is_empty(), "{events:?}");
                 assert!(changes.is_empty(), "{changes:?}");
             }
+        }
+    }
+
+    /// What `get_changed_file_list` gives the diff viewer for the uncommitted
+    /// changes of a throwaway `TestRepo`, diffed from its last commit.
+    mod changed_file_list {
+        use super::*;
+        use crate::services::checkout_git::test_support::TestRepo;
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+
+        /// The listed files, by path.
+        async fn listed(repo: &TestRepo, base: &str) -> HashMap<String, Value> {
+            get_changed_file_list(repo.path(), Some(base))
+                .await
+                .into_iter()
+                .map(|file| (file["path"].as_str().unwrap().to_string(), file))
+                .collect()
+        }
+
+        /// The status comes from git's two status columns, never from the
+        /// path: `README.md` has an `A` and `Dockerfile` a `D`. Most entries
+        /// start with a space, the first one too, which a trimmed output loses.
+        #[tokio::test]
+        async fn uncommitted_files_get_their_status_from_git_not_from_their_names() {
+            let repo = TestRepo::new();
+            repo.write("Dockerfile", "FROM rust\n");
+            repo.write("gone.txt", "bye\n");
+            let base = repo.commit("Add files");
+            repo.write("README.md", "# Test repo\nMore.\n");
+            repo.write("Dockerfile", "FROM rust:1\n");
+            std::fs::remove_file(repo.path().join("gone.txt")).unwrap();
+            repo.write("new.txt", "fresh\n");
+            repo.write("staged.txt", "staged\n");
+            repo.git(&["add", "staged.txt"]);
+
+            let files = listed(&repo, &base).await;
+
+            let summary = |path: &str| {
+                let file = &files[path];
+                (file["status"].clone(), file["oldContent"].clone(), file["newContent"].clone())
+            };
+            assert_eq!(files.len(), 5, "{files:?}");
+            assert_eq!(summary("README.md"), (json!("modified"), json!("# Test repo\n"), json!("# Test repo\nMore.\n")));
+            assert_eq!(summary("Dockerfile"), (json!("modified"), json!("FROM rust\n"), json!("FROM rust:1\n")));
+            assert_eq!(summary("gone.txt"), (json!("deleted"), json!("bye\n"), json!("")));
+            assert_eq!(summary("new.txt"), (json!("added"), json!(""), json!("fresh\n")));
+            assert_eq!(summary("staged.txt"), (json!("added"), json!(""), json!("staged\n")));
+            assert_eq!((&files["README.md"]["additions"], &files["README.md"]["deletions"]), (&json!(1), &json!(0)));
+        }
+
+        /// With `core.autocrlf=true` (Git for Windows' default) git stores text
+        /// files with LF and checks them out with CRLF, so `git show` and the
+        /// file on disk differ on every line. Both sides get LF, which is how
+        /// git compares them: only the changed lines differ, as numstat says.
+        #[tokio::test]
+        async fn crlf_files_on_disk_are_compared_with_what_git_stores_as_git_does() {
+            let repo = TestRepo::new();
+            repo.append_config("[core]\n\tautocrlf = true\n");
+            repo.write("src/calc.js", "function add(a, b) {\r\n  return a + b;\r\n}\r\n");
+            let base = repo.commit("Add calc");
+            repo.write(
+                "src/calc.js",
+                "function add(a, b) {\r\n  return b + a;\r\n}\r\n\r\nfunction sub(a, b) {\r\n  return a - b;\r\n}\r\n",
+            );
+            repo.write("src/new.js", "one\r\ntwo\r\n");
+
+            let files = listed(&repo, &base).await;
+
+            let calc = &files["src/calc.js"];
+            assert_eq!(calc["status"], "modified");
+            assert_eq!(calc["oldContent"], "function add(a, b) {\n  return a + b;\n}\n");
+            assert_eq!(
+                calc["newContent"],
+                "function add(a, b) {\n  return b + a;\n}\n\nfunction sub(a, b) {\n  return a - b;\n}\n"
+            );
+            assert_eq!((&calc["additions"], &calc["deletions"]), (&json!(5), &json!(1)));
+            assert_eq!(files["src/new.js"]["newContent"], "one\ntwo\n");
         }
     }
 }

@@ -69,8 +69,20 @@ const GEMINI_WITH_NOTICE: DetectedAgent = {
   notice: 'Gemini CLI no longer supports personal Google accounts.',
 }
 
+/** API-based, so always detected as installed, but it can't run tasks. */
+const OPENROUTER: DetectedAgent = {
+  id: 'openrouter',
+  name: 'OpenRouter',
+  installed: true,
+  version: null,
+  authenticated: false,
+  models: [{ id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4 (OpenRouter)' }],
+}
+
 // Mutable agents list returned by the mocked hook (hoisted so vi.mock can see it)
 const detectedAgentsMock = vi.hoisted(() => ({ current: [] as DetectedAgent[] }))
+// Mutable default agent from Settings
+const settingsMock = vi.hoisted(() => ({ defaultAgentType: 'claude-code' as string | null }))
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -97,7 +109,7 @@ vi.mock('@/features/setup/hooks/use-detected-agents', () => ({
 vi.mock('@/features/setup/hooks/use-settings', () => ({
   useSettings: () => ({
     data: {
-      default_agent_type: 'claude-code',
+      default_agent_type: settingsMock.defaultAgentType,
       default_agent_model: null,
     },
     isLoading: false,
@@ -240,6 +252,7 @@ describe('CreateTaskDialog', () => {
 
   beforeEach(() => {
     detectedAgentsMock.current = [CLAUDE_BASIC]
+    settingsMock.defaultAgentType = 'claude-code'
     setupStores()
     // Default MSW handler for task creation
     mockCreateTaskEndpoint()
@@ -637,6 +650,79 @@ describe('CreateTaskDialog', () => {
         agent_model: 'claude-opus-4-5',
         agent_effort: 'high',
       })
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // Agents that can't run tasks
+  // -------------------------------------------------------------------------
+
+  describe('agents that cannot run tasks', () => {
+    it('does not offer OpenRouter', async () => {
+      detectedAgentsMock.current = [CLAUDE_BASIC, OPENROUTER, CODEX_WITH_EFFORT]
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      await user.click(screen.getByLabelText('Agent'))
+      const listbox = await screen.findByRole('listbox')
+      const optionLabels = within(listbox)
+        .getAllByRole('option')
+        .map((option) => option.textContent?.trim())
+
+      expect(optionLabels).toEqual(['Claude Code', 'codex'])
+    })
+
+    it('does not start from OpenRouter when it is the default agent in Settings', async () => {
+      settingsMock.defaultAgentType = 'openrouter'
+      detectedAgentsMock.current = [OPENROUTER, CLAUDE_BASIC]
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.getByLabelText('Agent')).toHaveTextContent('Claude Code')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({
+        agent_type: 'claude-code',
+        agent_model: 'claude-sonnet-4-20250514',
+      })
+    })
+
+    it('heals a remembered OpenRouter choice to an agent that runs tasks', async () => {
+      detectedAgentsMock.current = [OPENROUTER, CLAUDE_BASIC]
+      setupStores({ lastAgent: { type: 'openrouter', model: 'anthropic/claude-sonnet-4', effort: null } })
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.getByLabelText('Agent')).toHaveTextContent('Claude Code')
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).toMatchObject({
+        agent_type: 'claude-code',
+        agent_model: 'claude-sonnet-4-20250514',
+      })
+      await waitFor(() => expect(useTaskUIStore.getState().lastAgentType).toBe('claude-code'))
+    })
+
+    it('sends no agent when OpenRouter is the only one detected', async () => {
+      detectedAgentsMock.current = [OPENROUTER]
+      setupStores({ lastAgent: { type: 'openrouter', model: 'anthropic/claude-sonnet-4', effort: null } })
+      const captured = captureCreateTaskPayload()
+      const user = userEvent.setup()
+      renderWithProviders(<CreateTaskDialog />)
+
+      expect(screen.queryByLabelText('Agent')).not.toBeInTheDocument()
+
+      await fillAndSubmit(user)
+
+      await waitFor(() => expect(captured.body).not.toBeNull())
+      expect(captured.body).not.toHaveProperty('agent_type')
+      expect(captured.body).not.toHaveProperty('agent_model')
     })
   })
 

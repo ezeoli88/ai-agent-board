@@ -35,7 +35,6 @@ use tokio_stream::StreamExt;
 use tracing::{error, info, warn};
 
 use crate::agent::cli_prompts;
-use crate::agent::types::AgentType;
 use crate::agent::{APIRunnerOptions, CLIRunnerOptions, AgentEntityContext};
 use crate::services::agent_service::{PendingStart, RunnerOptions};
 use crate::error::AppError;
@@ -383,6 +382,7 @@ async fn create_task(
         "POST /tasks"
     );
 
+    agent_validation::task_agent_type(input.agent_type.as_deref())?;
     agent_validation::validate_agent_config(
         input.agent_model.as_deref(),
         input.agent_effort.as_deref(),
@@ -446,6 +446,7 @@ async fn update_task(
 ) -> Result<impl IntoResponse, AppError> {
     info!(id = %id, "PATCH /tasks/:id");
 
+    agent_validation::task_agent_type(input.agent_type.as_ref().and_then(|a| a.as_deref()))?;
     agent_validation::validate_agent_config(
         input.agent_model.as_ref().and_then(|m| m.as_deref()),
         input.agent_effort.as_ref().and_then(|e| e.as_deref()),
@@ -2702,6 +2703,8 @@ pub(crate) async fn record_start_failed(state: &AppState, task_id: &str, start: 
 ///
 /// This is shared between `/start` and `/execute` endpoints. The messages the
 /// user sent before the agent ran are added to the task. It:
+/// 0. Resolves the task's agent ([`agent_validation::task_agent_type`]): an
+///    error, recorded by [`run_start`], when it can't run tasks
 /// 1. Sets up an isolated git worktree for the task
 /// 2. Builds repository context for the prompt
 /// 3. Builds the CLI runner options
@@ -2713,14 +2716,9 @@ async fn start_agent_for_task(
     start: &PendingStart,
 ) -> Result<(), AppError> {
     let mut task = task.clone();
+    // Before the worktree: a task whose agent can't run gets none.
+    let agent_type = agent_validation::task_agent_type(task.agent_type.as_deref())?;
     let (cwd, repo_context) = resolve_workspace(state, task_id, &mut task).await?;
-
-    // Parse agent type (default to claude-code)
-    let agent_type = task
-        .agent_type
-        .as_deref()
-        .and_then(|s| s.parse::<AgentType>().ok())
-        .unwrap_or(AgentType::ClaudeCode);
 
     // Validate (hard error) and drop stale model/effort values the detected
     // agent no longer offers (with a warning in the task log).
@@ -2806,13 +2804,8 @@ async fn resume_agent_for_task(
     start: &PendingStart,
 ) -> Result<(), AppError> {
     let mut task = task.clone();
+    let agent_type = agent_validation::task_agent_type(task.agent_type.as_deref())?;
     let (cwd, repo_context) = resolve_workspace(state, task_id, &mut task).await?;
-
-    let agent_type = task
-        .agent_type
-        .as_deref()
-        .and_then(|s| s.parse::<AgentType>().ok())
-        .unwrap_or(AgentType::ClaudeCode);
 
     let (model, effort) = agent_validation::resolve_agent_config_for_run(
         state,

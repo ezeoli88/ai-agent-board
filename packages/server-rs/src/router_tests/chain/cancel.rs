@@ -1,12 +1,13 @@
 //! Cancel on a standard task, from the dashboard and through MCP, at any moment
-//! of its agent's start. The starts prepare a real worktree of a `TestRepo`,
-//! under the OS temp dir.
+//! of its agent's start; and the agents a standard task may run with. The starts
+//! prepare a real worktree of a `TestRepo`, under the OS temp dir.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
 use super::*;
+use crate::agent::AgentType;
 use crate::error::AppError;
 use crate::mcp::tools::call_tool;
 use crate::routes::tasks::{launch_agent, mark_planning, record_start_failed, run_start};
@@ -831,4 +832,112 @@ async fn a_restart_changes_only_the_standard_tasks_whose_agent_worked() {
         let expected = if cut { (TaskStatus::Failed, Some(INTERRUPTED.to_string())) } else { (before.status.clone(), None) };
         assert_eq!((after.status, after.error), expected, "{}", before.status);
     }
+}
+
+// ------------------------------------------------------- the agent a task runs with
+
+const OPENROUTER_CANT: &str = "OpenRouter can't run tasks. Pick Claude Code, Codex, Copilot, Gemini or MiniMax.";
+const UNKNOWN_AGENT: &str = "Unknown agent \"bogus\". Pick Claude Code, Codex, Copilot, Gemini or MiniMax.";
+
+#[tokio::test]
+async fn a_task_runs_with_its_own_agent_or_claude_code_when_it_has_none() {
+    let server = Server::new().await;
+    let state = &server.state;
+    let runs = [
+        (None, AgentType::ClaudeCode),
+        (Some("codex"), AgentType::Codex),
+        (Some("copilot"), AgentType::Copilot),
+        (Some("gemini"), AgentType::Gemini),
+    ];
+    for (n, (stored, expected)) in runs.into_iter().enumerate() {
+        let task = server.task(TaskStatus::Draft).await;
+        set_field(state, &task.id, "agent_type", stored.map(String::from)).await;
+
+        let (status, body) = post_task(state, &task.id, "start", None).await;
+
+        assert_eq!(status, StatusCode::OK, "{stored:?}: {body}");
+        assert_eq!(server.agent_number(n + 1).await.agent_type, expected, "{stored:?}");
+    }
+}
+
+/// A task stored with an agent the server has no runner for (OpenRouter, which
+/// is only set up and detected, or a name it does not know) fails as it starts,
+/// however it is started, as a MiniMax task without its key does. No agent
+/// runs: never Claude Code in its place, and no worktree is prepared for it.
+#[tokio::test]
+async fn an_agent_that_cannot_run_tasks_fails_every_way_to_start_it() {
+    let server = Server::new().await;
+    let state = &server.state;
+    for (agent, reason) in [("openrouter", OPENROUTER_CANT), ("bogus", UNKNOWN_AGENT)] {
+        for (mcp, action, status) in [
+            (false, "start", TaskStatus::Draft),
+            (false, "execute", TaskStatus::Failed),
+            (false, "execute", TaskStatus::ChangesRequested),
+            (false, "feedback", TaskStatus::AwaitingReview),
+            (true, "start_task", TaskStatus::Draft),
+            (true, "execute_task", TaskStatus::ChangesRequested),
+            (true, "send_feedback", TaskStatus::AwaitingReview),
+        ] {
+            let task = server.task(status).await;
+            set_field(state, &task.id, "agent_type", Some(agent.into())).await;
+
+            if mcp {
+                server.mcp(action, json!({ "task_id": task.id, "message": MESSAGE })).await.unwrap();
+            } else {
+                let (status, body) = post_task(state, &task.id, action, Some(json!({ "message": MESSAGE }))).await;
+                assert_eq!(status, StatusCode::OK, "{agent} {action}: {body}");
+            }
+
+            let what = format!("{agent} {action} to fail or start an agent");
+            wait_until(&what, || async {
+                !captured(state).is_empty() || load_task(state, &task.id).await.status == TaskStatus::Failed
+            })
+            .await;
+            let ran: Vec<AgentType> = captured(state).into_iter().map(|start| start.agent_type).collect();
+            assert!(ran.is_empty(), "{agent} {action} ran {ran:?}");
+            let expected = format!("Validation error: {reason}");
+            let failed = load_task(state, &task.id).await;
+            assert_eq!((failed.status, failed.error), (TaskStatus::Failed, Some(expected.clone())), "{agent} {action}");
+            assert_eq!(errors(state, &task.id).await, [expected], "{agent} {action}");
+            assert_eq!(statuses(state, &task.id).await, ["planning", "failed"], "{agent} {action}");
+            let log = server.log(&task.id).await;
+            assert!(!log.iter().any(|line| line.starts_with("Setting up worktree")), "{agent} {action}: {log:?}");
+        }
+    }
+}
+
+/// Creating or editing a task with such an agent is refused, from the dashboard
+/// and through MCP, and stores nothing. The agents that run, and "Default", are
+/// taken.
+#[tokio::test]
+async fn an_agent_that_cannot_run_tasks_is_refused_when_a_task_is_created_or_edited() {
+    let server = Server::new().await;
+    let state = &server.state;
+    let task = server.task(TaskStatus::Draft).await;
+    let new_task = |agent: &str| json!({ "repository_id": "repo-1", "user_input": "Add a page", "agent_type": agent });
+    let refused = |reason: &str| (StatusCode::BAD_REQUEST, json!({ "error": "Bad Request", "message": reason }));
+    let edit = format!("/api/tasks/{}", task.id);
+
+    for (agent, reason) in [("openrouter", OPENROUTER_CANT), ("bogus", UNKNOWN_AGENT)] {
+        assert_eq!(call(state, Method::POST, "/api/tasks", Some(new_task(agent))).await, refused(reason));
+        assert_eq!(call(state, Method::PATCH, &edit, Some(json!({ "agent_type": agent }))).await, refused(reason));
+        let created = server.mcp("create_task", new_task(agent)).await;
+        assert_eq!(created, Err(format!("Error creating task: Validation error: {reason}")));
+        let updated = server.mcp("update_task", json!({ "task_id": task.id, "agent_type": agent })).await;
+        assert_eq!(updated, Err(format!("Error updating task: Validation error: {reason}")));
+    }
+    let (_, all) = call(state, Method::GET, "/api/tasks", None).await;
+    assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(load_task(state, &task.id).await.agent_type, None);
+
+    let (status, created) = call(state, Method::POST, "/api/tasks", Some(new_task("minimax"))).await;
+    assert_eq!((status, created["agent_type"].as_str()), (StatusCode::CREATED, Some("minimax")), "{created}");
+    server.mcp("create_task", new_task("gemini")).await.unwrap();
+    let (status, body) = call(state, Method::PATCH, &edit, Some(json!({ "agent_type": "codex" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    server.mcp("update_task", json!({ "task_id": task.id, "agent_type": "copilot" })).await.unwrap();
+    assert_eq!(load_task(state, &task.id).await.agent_type.as_deref(), Some("copilot"));
+    let (status, body) = call(state, Method::PATCH, &edit, Some(json!({ "agent_type": null }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(load_task(state, &task.id).await.agent_type, None);
 }

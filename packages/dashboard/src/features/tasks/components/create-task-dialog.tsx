@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Loader2, Play, Plus } from 'lucide-react'
 import {
   Dialog,
@@ -23,6 +23,7 @@ import { useDetectedAgents } from '@/features/setup/hooks/use-detected-agents'
 import { useSettings } from '@/features/setup/hooks/use-settings'
 import type { CreateTaskInput } from '../types'
 import { useAgentSelection } from '../hooks/use-agent-selection'
+import { isTaskAgentType } from '../utils/task-agents'
 import { AgentConfigFields } from './agent-config-fields'
 
 export function CreateTaskDialog() {
@@ -42,11 +43,17 @@ export function CreateTaskDialog() {
   const [isExecuting, setIsExecuting] = useState(false)
 
   // Agent / model / effort selection, seeded with the last remembered choice.
-  // Stale remembered values self-heal (see useAgentSelection).
+  // Stale remembered values self-heal (see useAgentSelection). Only the agents
+  // that can run tasks are offered: a remembered or default OpenRouter is
+  // dropped (with its model and effort), even before the agents load.
+  const taskAgents = useMemo(() => agents?.filter((a) => isTaskAgentType(a.id)), [agents])
+  const settingsDefaultAgent = settings?.default_agent_type
   const agentSelection = useAgentSelection({
-    agents,
-    defaultAgentType: settings?.default_agent_type,
-    initial: { agentType: lastAgentType, agentModel: lastAgentModel, agentEffort: lastAgentEffort },
+    agents: taskAgents,
+    defaultAgentType: isTaskAgentType(settingsDefaultAgent) ? settingsDefaultAgent : null,
+    initial: isTaskAgentType(lastAgentType)
+      ? { agentType: lastAgentType, agentModel: lastAgentModel, agentEffort: lastAgentEffort }
+      : undefined,
   })
   const { agentType, agentModel, agentEffort } = agentSelection
 

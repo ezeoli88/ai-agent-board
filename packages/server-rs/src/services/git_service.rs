@@ -23,6 +23,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::error::AppError;
+use crate::services::checkout_git;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -68,6 +69,75 @@ pub enum ChangeStatus {
     Added,
     Modified,
     Deleted,
+}
+
+impl ChangeStatus {
+    /// The status as the diff viewer reads it: `added`, `modified` or `deleted`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the diff viewer compares
+// ---------------------------------------------------------------------------
+
+/// `git status` arguments for the uncommitted changes of a worktree. Run them
+/// with [`GitService::exec_git_untrimmed`] and read the output with
+/// [`uncommitted_changes`]. Entries are NUL-separated, so no path is quoted,
+/// and a staged rename is listed as the deleted file and the added one.
+pub(crate) const UNCOMMITTED_STATUS_ARGS: [&str; 4] =
+    ["status", "--porcelain=v1", "-z", "--no-renames"];
+
+/// The uncommitted changes in the output of [`UNCOMMITTED_STATUS_ARGS`], as
+/// `(path, status)` in git's order. `raw` must be untrimmed: each entry is
+/// `XY <path>`, and `X` (the index) is a space for a change made only in the
+/// working tree, as in ` M README.md`. The status comes from those two columns
+/// alone, never from the path, which can have any letter (`README.md` has an
+/// `A`, `Dockerfile` a `D`). Output git would not write gives no changes.
+pub(crate) fn uncommitted_changes(raw: &[u8]) -> Vec<(String, ChangeStatus)> {
+    let entries = match checkout_git::parse_status_entries(raw) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!("Could not read the uncommitted changes: {e}");
+            return Vec::new();
+        }
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| change_status(entry.code).map(|status| (entry.path, status)))
+        .collect()
+}
+
+/// What an `XY` status code means to the diff viewer, which compares the base
+/// with the working tree: a file new to git (untracked, or added to the index)
+/// is added, one deleted from the index or the working tree is deleted, and
+/// any other change is a modification. `None` for an ignored file.
+fn change_status(code: [u8; 2]) -> Option<ChangeStatus> {
+    match code {
+        [b'!', b'!'] => None,
+        [b'?', b'?'] => Some(ChangeStatus::Added),
+        _ if code.contains(&b'A') => Some(ChangeStatus::Added),
+        _ if code.contains(&b'D') => Some(ChangeStatus::Deleted),
+        _ => Some(ChangeStatus::Modified),
+    }
+}
+
+/// `text` with its CRLF line endings turned into LF, which is what git does to
+/// a text file it stores under `core.autocrlf=true` (Git for Windows' default).
+/// The diff viewer compares `oldContent` (from git) with `newContent` (from the
+/// disk) line by line, so both sides get it: on a CRLF checkout every line
+/// would differ otherwise.
+pub(crate) fn normalize_line_endings(text: String) -> String {
+    if text.contains("\r\n") {
+        text.replace("\r\n", "\n")
+    } else {
+        text
+    }
 }
 
 /// Result of the `setup_worktree` operation.
@@ -160,10 +230,25 @@ impl GitService {
     // Git command execution
     // -----------------------------------------------------------------------
 
-    /// Executes a git command and returns the result (stdout, stderr, exit code).
+    /// Executes a git command and returns the result (stdout, stderr, exit code),
+    /// stdout trimmed. See [`Self::exec_git_untrimmed`] for output whose edges
+    /// matter.
     ///
     /// On Windows, sets `CREATE_NO_WINDOW` to avoid flashing console windows.
     pub async fn exec_git(
+        args: &[&str],
+        cwd: &Path,
+        env: Option<&HashMap<String, String>>,
+    ) -> Result<GitCommandResult, AppError> {
+        let mut result = Self::exec_git_untrimmed(args, cwd, env).await?;
+        result.stdout = result.stdout.trim().to_string();
+        Ok(result)
+    }
+
+    /// [`Self::exec_git`], with stdout exactly as git wrote it: the leading
+    /// space of `status --porcelain` output and the edges of a file's content
+    /// (`show <rev>:<path>`) are significant.
+    pub async fn exec_git_untrimmed(
         args: &[&str],
         cwd: &Path,
         env: Option<&HashMap<String, String>>,
@@ -192,7 +277,7 @@ impl GitService {
             .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to execute git: {e}")))?;
 
         Ok(GitCommandResult {
-            stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             exit_code: output.status.code().unwrap_or(1),
         })
@@ -1336,7 +1421,7 @@ impl GitService {
 
         // Get uncommitted changes
         let status_result =
-            Self::exec_git(&["status", "--porcelain"], worktree_path, None).await?;
+            Self::exec_git_untrimmed(&UNCOMMITTED_STATUS_ARGS, worktree_path, None).await?;
 
         let mut file_statuses: HashMap<String, ChangeStatus> = HashMap::new();
 
@@ -1362,22 +1447,8 @@ impl GitService {
         }
 
         // Process uncommitted changes
-        if status_result.exit_code == 0 && !status_result.stdout.is_empty() {
-            for line in status_result.stdout.lines().filter(|l| !l.is_empty()) {
-                // exec_git() trims the output, so the first line may have lost its leading space.
-                let Some((status_code, file_path)) = line.trim_start().split_once(' ') else {
-                    continue;
-                };
-                let file_path = file_path.trim_start().to_string();
-
-                let status = if status_code.contains('A') || status_code == "??" {
-                    ChangeStatus::Added
-                } else if status_code.contains('D') {
-                    ChangeStatus::Deleted
-                } else {
-                    ChangeStatus::Modified
-                };
-
+        if status_result.exit_code == 0 {
+            for (file_path, status) in uncommitted_changes(status_result.stdout.as_bytes()) {
                 let existing = file_statuses.get(&file_path);
                 match existing {
                     None => {
@@ -1477,6 +1548,9 @@ impl GitService {
                     )
                 }
             };
+            // The one from git and the one from the disk end their lines alike.
+            let old_content = old_content.map(normalize_line_endings);
+            let new_content = new_content.map(normalize_line_endings);
 
             changed_files.push(ChangedFile {
                 path: file_path.clone(),
@@ -1564,7 +1638,8 @@ impl GitService {
         }
     }
 
-    /// Reads the content of a file at a specific git reference.
+    /// Reads the content of a file at a specific git reference, exactly as
+    /// stored (untrimmed).
     async fn get_file_content_at_ref(
         &self,
         worktree_path: &Path,
@@ -1572,7 +1647,7 @@ impl GitService {
         git_ref: &str,
     ) -> Option<String> {
         let spec = format!("{git_ref}:{file_path}");
-        let result = Self::exec_git(&["show", &spec], worktree_path, None)
+        let result = Self::exec_git_untrimmed(&["show", &spec], worktree_path, None)
             .await
             .ok()?;
         if result.exit_code != 0 {
@@ -1823,17 +1898,10 @@ mod tests {
     use super::*;
     use crate::services::checkout_git::test_support::TestRepo;
 
-    /// The first line of the status has lost its leading space, and with this
-    /// setting git does not escape the `ñ`.
-    #[tokio::test]
-    async fn an_edited_file_whose_name_starts_with_an_accent_is_listed() {
-        let repo = TestRepo::new();
-        repo.append_config("[core]\n\tquotepath = false\n");
-        repo.write("ñandú.txt", "uno\n");
-        repo.commit("Add it");
-        repo.write("ñandú.txt", "dos\n");
+    /// A service whose directories (unused by these tests) are in `repo`.
+    fn service(repo: &TestRepo) -> GitService {
         let none = repo.path().join("unused");
-        let service = GitService::new(Arc::new(Config {
+        GitService::new(Arc::new(Config {
             port: 0,
             database_path: none.clone(),
             repos_base_dir: none.clone(),
@@ -1843,11 +1911,118 @@ mod tests {
             log_level: "error".to_string(),
             auth_enabled: false,
             is_binary_mode: false,
-        }));
+        }))
+    }
 
-        let files = service.get_changed_files(repo.path(), "main").await.unwrap();
+    /// The first line of the status has lost its leading space, and with this
+    /// setting git does not escape the `ñ`.
+    #[tokio::test]
+    async fn an_edited_file_whose_name_starts_with_an_accent_is_listed() {
+        let repo = TestRepo::new();
+        repo.append_config("[core]\n\tquotepath = false\n");
+        repo.write("ñandú.txt", "uno\n");
+        repo.commit("Add it");
+        repo.write("ñandú.txt", "dos\n");
+
+        let files = service(&repo).get_changed_files(repo.path(), "main").await.unwrap();
 
         let listed: Vec<_> = files.iter().map(|f| (f.path.as_str(), &f.status)).collect();
         assert_eq!(listed, [("ñandú.txt", &ChangeStatus::Modified)]);
+    }
+
+    fn changes(list: &[(&str, ChangeStatus)]) -> Vec<(String, ChangeStatus)> {
+        list.iter().map(|(path, status)| (path.to_string(), status.clone())).collect()
+    }
+
+    /// Only the two status columns count, never the path: `README.md` has an
+    /// `A` and `Dockerfile` a `D`. The first entry starts with a space, as git
+    /// writes it.
+    #[test]
+    fn uncommitted_changes_take_their_status_from_the_two_status_columns() {
+        let raw = b" M README.md\0 M Dockerfile\0?? new.txt\0A  added.txt\0 D gone.txt\0D  removed.txt\0AM edited after add.txt\0MM Added.md\0";
+
+        assert_eq!(
+            uncommitted_changes(raw),
+            changes(&[
+                ("README.md", ChangeStatus::Modified),
+                ("Dockerfile", ChangeStatus::Modified),
+                ("new.txt", ChangeStatus::Added),
+                ("added.txt", ChangeStatus::Added),
+                ("gone.txt", ChangeStatus::Deleted),
+                ("removed.txt", ChangeStatus::Deleted),
+                ("edited after add.txt", ChangeStatus::Added),
+                ("Added.md", ChangeStatus::Modified),
+            ])
+        );
+    }
+
+    /// With `-z` no path is quoted and none is split: spaces, accents and
+    /// ` -> ` come through as they are. A rename's entry is followed by the
+    /// path it came from, which is not an entry of its own.
+    #[test]
+    fn uncommitted_changes_read_renames_and_paths_as_they_are() {
+        let raw = "R  new name.txt\0old name.txt\0 M ñandú.txt\0?? a -> b.txt\0".as_bytes();
+
+        assert_eq!(
+            uncommitted_changes(raw),
+            changes(&[
+                ("new name.txt", ChangeStatus::Modified),
+                ("ñandú.txt", ChangeStatus::Modified),
+                ("a -> b.txt", ChangeStatus::Added),
+            ])
+        );
+        assert_eq!(uncommitted_changes(b""), changes(&[]));
+    }
+
+    /// [`GitService::exec_git`] trims its output, which took the leading space
+    /// of the first status entry (` M README.md` became `M README.md`).
+    #[tokio::test]
+    async fn the_first_uncommitted_entry_keeps_its_leading_space() {
+        let repo = TestRepo::new();
+        repo.write("README.md", "# Edited\n");
+
+        let status = GitService::exec_git_untrimmed(&UNCOMMITTED_STATUS_ARGS, repo.path(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(status.stdout, " M README.md\0");
+        assert_eq!(
+            uncommitted_changes(status.stdout.as_bytes()),
+            changes(&[("README.md", ChangeStatus::Modified)])
+        );
+    }
+
+    #[test]
+    fn line_endings_are_normalized_to_lf() {
+        let normalized = |text: &str| normalize_line_endings(text.to_string());
+        assert_eq!(normalized("a\r\nb\r\n"), "a\nb\n");
+        assert_eq!(normalized("a\r\nb\nc"), "a\nb\nc");
+        assert_eq!(normalized("a\nb\n"), "a\nb\n");
+        // A lone CR is not a line ending git converts.
+        assert_eq!(normalized("a\rb\r"), "a\rb\r");
+        assert_eq!(normalized(""), "");
+    }
+
+    /// With `core.autocrlf=true` (Git for Windows' default) git stores LF and
+    /// checks out CRLF. Both contents get LF, so only the edited line differs,
+    /// and the one from git is exactly as stored (its last newline included).
+    #[tokio::test]
+    async fn changed_files_compare_a_crlf_checkout_with_git_as_git_does() {
+        let repo = TestRepo::new();
+        repo.append_config("[core]\n\tautocrlf = true\n");
+        repo.write("calc.js", "one\r\ntwo\r\n");
+        repo.commit("Add calc");
+        repo.write("calc.js", "one\r\nTWO\r\n");
+
+        let files = service(&repo).get_changed_files(repo.path(), "main").await.unwrap();
+
+        let listed: Vec<_> = files
+            .iter()
+            .map(|f| (f.path.as_str(), &f.status, f.old_content.as_deref(), f.new_content.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            [("calc.js", &ChangeStatus::Modified, Some("one\ntwo\n"), Some("one\nTWO\n"))]
+        );
     }
 }

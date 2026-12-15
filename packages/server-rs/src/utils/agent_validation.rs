@@ -1,5 +1,6 @@
 //! Validation and run-time sanitization of per-entity agent configuration
-//! (`agent_model`, `agent_effort`) for tasks and specs.
+//! (`agent_model`, `agent_effort`) for tasks and specs, and of the agent a
+//! task runs with ([`task_agent_type`]).
 //!
 //! Two layers:
 //! - **Input validation** (`validate_agent_config`): enforced on REST/MCP
@@ -70,6 +71,27 @@ pub fn validate_agent_effort(effort: Option<&str>) -> Result<(), AppError> {
 pub fn validate_agent_config(model: Option<&str>, effort: Option<&str>) -> Result<(), AppError> {
     validate_agent_model(model)?;
     validate_agent_effort(effort)
+}
+
+/// The agents a task can run with: one runner each, see [`AgentType`].
+const TASK_AGENTS: &str = "Pick Claude Code, Codex, Copilot, Gemini or MiniMax.";
+
+/// The agent a standard task runs with: its own `agent_type`, or Claude Code
+/// when it has none. A name the server has no runner for (OpenRouter, which is
+/// only set up and detected, or any unknown one) is a validation error, never
+/// a silent switch to Claude Code. Checked when a task is created or edited
+/// (REST and MCP) and again before each run of its agent, for rows stored
+/// before the check existed.
+pub fn task_agent_type(agent_type: Option<&str>) -> Result<AgentType, AppError> {
+    let Some(agent) = agent_type else {
+        return Ok(AgentType::ClaudeCode);
+    };
+    agent.parse().map_err(|_| {
+        AppError::Validation(match agent {
+            "openrouter" => format!("OpenRouter can't run tasks. {TASK_AGENTS}"),
+            other => format!("Unknown agent {:?}. {TASK_AGENTS}", truncate_for_message(other)),
+        })
+    })
 }
 
 /// Caps user-provided values echoed back in error messages.
@@ -309,6 +331,40 @@ mod tests {
         assert!(validate_agent_config(None, None).is_ok());
         assert!(validate_agent_config(Some("x' ; calc"), Some("high")).is_err());
         assert!(validate_agent_config(Some("opus"), Some("turbo")).is_err());
+    }
+
+    // ---- task agent type ----
+
+    #[test]
+    fn task_agent_type_defaults_to_claude_code_and_parses_every_runnable_agent() {
+        assert_eq!(task_agent_type(None).unwrap(), AgentType::ClaudeCode);
+        for agent in [
+            AgentType::ClaudeCode,
+            AgentType::Codex,
+            AgentType::Copilot,
+            AgentType::Gemini,
+            AgentType::MiniMax,
+        ] {
+            assert_eq!(task_agent_type(Some(agent.as_str())).unwrap(), agent);
+        }
+    }
+
+    #[test]
+    fn task_agent_type_rejects_openrouter_and_unknown_agents() {
+        let pick = "Pick Claude Code, Codex, Copilot, Gemini or MiniMax.";
+        let long = "x".repeat(500);
+        for (agent, expected) in [
+            ("openrouter", format!("OpenRouter can't run tasks. {pick}")),
+            ("bogus", format!("Unknown agent \"bogus\". {pick}")),
+            ("", format!("Unknown agent \"\". {pick}")),
+            ("Claude-Code", format!("Unknown agent \"Claude-Code\". {pick}")),
+            (long.as_str(), format!("Unknown agent \"{}…\". {pick}", "x".repeat(64))),
+        ] {
+            match task_agent_type(Some(agent)) {
+                Err(AppError::Validation(msg)) => assert_eq!(msg, expected),
+                other => panic!("{agent:?}: expected a validation error, got {other:?}"),
+            }
+        }
     }
 
     #[test]

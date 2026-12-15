@@ -108,7 +108,8 @@ pub fn tool_definitions() -> Value {
                         },
                         "agent_type": {
                             "type": "string",
-                            "description": "CLI agent type override (e.g. claude-code, codex, gemini)"
+                            "enum": ["claude-code", "codex", "copilot", "gemini", "minimax"],
+                            "description": "Agent that runs the task. Omit to use Claude Code. OpenRouter can't run tasks."
                         },
                         "agent_model": {
                             "type": "string",
@@ -188,7 +189,8 @@ pub fn tool_definitions() -> Value {
                         },
                         "agent_type": {
                             "type": "string",
-                            "description": "Agent type override"
+                            "enum": ["claude-code", "codex", "copilot", "gemini", "minimax"],
+                            "description": "Agent that runs the task. OpenRouter can't run tasks."
                         },
                         "agent_model": {
                             "type": "string",
@@ -636,9 +638,10 @@ async fn handle_create_task(state: &AppState, args: Value) -> Value {
         Ok(v) => v.flatten(),
         Err(msg) => return tool_error(&msg),
     };
-    if let Err(e) =
+    let agent_type = args["agent_type"].as_str().map(String::from);
+    if let Err(e) = agent_validation::task_agent_type(agent_type.as_deref()).and_then(|_| {
         agent_validation::validate_agent_config(agent_model.as_deref(), agent_effort.as_deref())
-    {
+    }) {
         return tool_app_error("Error creating task", e);
     }
 
@@ -657,7 +660,7 @@ async fn handle_create_task(state: &AppState, args: Value) -> Value {
                     .collect()
             }),
         build_command: args["build_command"].as_str().map(String::from),
-        agent_type: args["agent_type"].as_str().map(String::from),
+        agent_type,
         agent_model,
         agent_effort,
         spec_id: args["spec_id"].as_str().map(String::from),
@@ -782,10 +785,14 @@ async fn handle_update_task(state: &AppState, args: Value) -> Value {
         Ok(None) => {}
         Err(msg) => return tool_error(&msg),
     }
-    if let Err(e) = agent_validation::validate_agent_config(
-        update.agent_model.as_ref().and_then(|m| m.as_deref()),
-        update.agent_effort.as_ref().and_then(|e| e.as_deref()),
-    ) {
+    if let Err(e) = agent_validation::task_agent_type(update.agent_type.as_ref().and_then(|a| a.as_deref()))
+        .and_then(|_| {
+            agent_validation::validate_agent_config(
+                update.agent_model.as_ref().and_then(|m| m.as_deref()),
+                update.agent_effort.as_ref().and_then(|e| e.as_deref()),
+            )
+        })
+    {
         return tool_app_error("Error updating task", e);
     }
     if let Some(files) = args["context_files"].as_array() {

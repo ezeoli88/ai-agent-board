@@ -55,7 +55,18 @@ const GEMINI: DetectedAgent = {
   notice: 'Gemini CLI no longer supports personal Google accounts.',
 }
 
+/** API-based, so always detected as installed, but it can't run tasks. */
+const OPENROUTER: DetectedAgent = {
+  id: 'openrouter',
+  name: 'OpenRouter',
+  installed: true,
+  version: null,
+  authenticated: false,
+  models: [{ id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4 (OpenRouter)' }],
+}
+
 const detectedAgentsMock = vi.hoisted(() => ({ current: [] as DetectedAgent[] }))
+const settingsMock = vi.hoisted(() => ({ defaultAgentType: 'claude-code' as string | null }))
 
 vi.mock('@/features/setup/hooks/use-detected-agents', () => ({
   useDetectedAgents: () => ({
@@ -67,7 +78,7 @@ vi.mock('@/features/setup/hooks/use-detected-agents', () => ({
 
 vi.mock('@/features/setup/hooks/use-settings', () => ({
   useSettings: () => ({
-    data: { default_agent_type: 'claude-code', default_agent_model: null },
+    data: { default_agent_type: settingsMock.defaultAgentType, default_agent_model: null },
     isLoading: false,
   }),
 }))
@@ -118,6 +129,7 @@ describe('AgentModelSelector', () => {
 
   beforeEach(() => {
     detectedAgentsMock.current = [CLAUDE, GEMINI]
+    settingsMock.defaultAgentType = 'claude-code'
   })
 
   it('shows the stored effort in the Effort select', () => {
@@ -248,6 +260,64 @@ describe('AgentModelSelector', () => {
 
     expect(screen.getByText(GEMINI.notice!)).toBeInTheDocument()
     expect(screen.getByLabelText('Agent')).toHaveAccessibleDescription(GEMINI.notice!)
+  })
+
+  describe('agents that cannot run tasks', () => {
+    /** The option labels of the open Agent select. */
+    async function agentOptions(user: User) {
+      await user.click(screen.getByLabelText('Agent'))
+      const listbox = await screen.findByRole('listbox')
+      return within(listbox)
+        .getAllByRole('option')
+        .map((option) => option.textContent?.trim())
+    }
+
+    it('does not offer OpenRouter', async () => {
+      detectedAgentsMock.current = [CLAUDE, OPENROUTER, GEMINI]
+      const user = userEvent.setup()
+      renderWithProviders(<AgentModelSelector task={opusTask()} variant="compact" />)
+
+      expect(await agentOptions(user)).toEqual(['Default (Claude Code)', 'Claude Code', 'Gemini'])
+    })
+
+    it('shows a stored OpenRouter as unable to run the task, and switching fixes it', async () => {
+      detectedAgentsMock.current = [CLAUDE, OPENROUTER]
+      const task = createMockTask({
+        status: 'failed',
+        agent_type: 'openrouter',
+        agent_model: null,
+        agent_effort: null,
+      })
+      const patches = capturePatches(task)
+      const user = userEvent.setup()
+      renderWithProviders(<AgentModelSelector task={task} variant="compact" />)
+
+      expect(screen.getByLabelText('Agent')).toHaveTextContent('OpenRouter')
+      expect(await agentOptions(user)).toEqual(['Default (Claude Code)', 'Claude Code', 'OpenRouter'])
+      const listbox = screen.getByRole('listbox')
+      expect(within(listbox).getByText("Can't run tasks")).toBeInTheDocument()
+      expect(within(listbox).queryByText('Not installed')).not.toBeInTheDocument()
+
+      await user.click(within(listbox).getByRole('option', { name: 'Claude Code' }))
+
+      await waitFor(() =>
+        expect(patches).toEqual([
+          { agent_type: 'claude-code', agent_model: 'claude-opus-4-5', agent_effort: null },
+        ])
+      )
+    })
+
+    it('does not name OpenRouter as the default agent', async () => {
+      settingsMock.defaultAgentType = 'openrouter'
+      detectedAgentsMock.current = [CLAUDE, OPENROUTER]
+      const user = userEvent.setup()
+      renderWithProviders(<AgentModelSelector task={opusTask()} variant="compact" />)
+
+      const labels = await agentOptions(user)
+
+      expect(labels.some((label) => label?.includes('OpenRouter'))).toBe(false)
+      expect(labels).toEqual(['Default (System default)', 'Claude Code'])
+    })
   })
 
   it('appends the effort to the read-only label', () => {

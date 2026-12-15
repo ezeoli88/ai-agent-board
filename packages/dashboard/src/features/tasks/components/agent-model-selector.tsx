@@ -18,6 +18,7 @@ import { useDetectedAgents } from '@/features/setup/hooks/use-detected-agents'
 import { useSettings } from '@/features/setup/hooks/use-settings'
 import { getAgentDisplayInfo, getAgentLabel } from '../utils/agent-display'
 import { getModelEffortLevels, resolveEffortForModel } from '../utils/agent-effort'
+import { isTaskAgentType } from '../utils/task-agents'
 import { isTerminalStatus, isActiveStatus } from '../types'
 import { useUpdateTask } from '../hooks/use-update-task'
 import { useTaskUIStore } from '../stores/task-ui-store'
@@ -52,8 +53,8 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
   // Determine if the selector should be editable
   const isEditable = (!isTerminalStatus(task.status) || task.status === 'failed') && !isActiveStatus(task.status)
 
-  // Filter to only installed agents
-  const installedAgents = (agents ?? []).filter((a) => a.installed)
+  // Only installed agents that can run tasks (OpenRouter is detected but can't)
+  const installedAgents = (agents ?? []).filter((a) => a.installed && isTaskAgentType(a.id))
 
   // Current values from the task (null means "use default")
   const currentAgentType = task.agent_type ?? ''
@@ -64,8 +65,11 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
   const agentInfo = getAgentDisplayInfo(task.agent_type)
   const agentLabel = getAgentLabel(task.agent_type, task.agent_model, task.agent_effort)
 
-  // Default agent info from settings
-  const defaultAgentInfo = getAgentDisplayInfo(settings?.default_agent_type)
+  // Default agent info from settings; one that can't run tasks is not named
+  const settingsDefaultAgent = settings?.default_agent_type
+  const defaultAgentInfo = getAgentDisplayInfo(
+    isTaskAgentType(settingsDefaultAgent) ? settingsDefaultAgent : null
+  )
   const defaultAgentLabel = defaultAgentInfo
     ? `${defaultAgentInfo.name}${settings?.default_agent_model ? ' / ' + settings.default_agent_model : ''}`
     : 'System default'
@@ -250,7 +254,7 @@ export function AgentModelSelector({ task, variant = 'full' }: AgentModelSelecto
       })}
       {isStaleAgent && (
         <SelectGroup>
-          <SelectLabel>Not installed</SelectLabel>
+          <SelectLabel>{isTaskAgentType(currentAgentType) ? 'Not installed' : "Can't run tasks"}</SelectLabel>
           <SelectItem value={currentAgentType}>
             {agentInfo?.icon} {agentInfo?.name ?? currentAgentType}
           </SelectItem>

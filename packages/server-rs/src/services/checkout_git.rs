@@ -1119,7 +1119,7 @@ pub(super) struct StatusEntry {
 /// Parses `status --porcelain=v1 -z` output entry by entry. Each entry is
 /// `XY <path>`; a rename or copy is followed by one more entry holding the
 /// original path.
-fn parse_status_entries(raw: &[u8]) -> Result<Vec<StatusEntry>, AppError> {
+pub(super) fn parse_status_entries(raw: &[u8]) -> Result<Vec<StatusEntry>, AppError> {
     let text = String::from_utf8_lossy(raw);
     let mut fields = text.split('\0').filter(|field| !field.is_empty());
     let mut entries = Vec::new();
