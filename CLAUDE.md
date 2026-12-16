@@ -73,7 +73,7 @@ This instance uses the user's real database and real registered repositories. Be
 Releases are automated via GitHub Actions (`.github/workflows/release.yml`). Pushing a semver tag triggers:
 1. **build** - Compiles 4 platform binaries, bundles frontend assets + sql-wasm.wasm, creates ZIPs
 2. **github-release** - Generates manifest.json with SHA256 checksums and publishes a GitHub release for the tag with the 4 ZIPs + manifest. `npx ai-agent-board` downloads the binaries from there
-3. **publish-npm** - Publishes `ai-agent-board` to npm via trusted publishing (OIDC, no token needed)
+3. **publish-npm** - Copies the root `README.md` into `packages/cli` (the README npm shows, kept nowhere else) and publishes `ai-agent-board` to npm via trusted publishing (OIDC, no token needed). A README change reaches npmjs.com only with the next release
 
 ### How to Release
 When the user asks to release or deploy to npm, follow these steps:
