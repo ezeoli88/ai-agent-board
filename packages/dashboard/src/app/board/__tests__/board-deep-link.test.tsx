@@ -69,6 +69,49 @@ describe('Task drawer in the URL (/board?task=<id>)', () => {
     expect(router.history.length).toBe(entries)
   })
 
+  describe('closing a drawer that a card opened', () => {
+    const historyIndex = (router: ReturnType<typeof renderBoard>['router']) => router.history.location.state.__TSR_index
+
+    async function openFromTheBoard() {
+      const rendered = renderBoard('/board')
+      await screen.findByText('Board')
+      const boardIndex = historyIndex(rendered.router)
+      act(() => useTaskUIStore.getState().openDrawer('t1'))
+      await screen.findByRole('dialog', { name: 'Linked task' })
+      expect(historyIndex(rendered.router)).toBe(boardIndex + 1)
+      return { ...rendered, boardIndex }
+    }
+
+    it('goes Back to the board, so the next Back leaves it', async () => {
+      const user = userEvent.setup()
+      const { router, boardIndex } = await openFromTheBoard()
+
+      await user.keyboard('{Escape}')
+
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+      expect(taskInUrl(router)).toBeUndefined()
+      expect(historyIndex(router)).toBe(boardIndex)
+    })
+
+    it('goes Back to the board also after the drawer moved to another task', async () => {
+      server.use(
+        http.get('*/api/tasks/t2', () =>
+          HttpResponse.json(createMockTask({ id: 't2', title: 'Other task', status: 'draft' })),
+        ),
+      )
+      const user = userEvent.setup()
+      const { router, boardIndex } = await openFromTheBoard()
+      act(() => useTaskUIStore.getState().openDrawer('t2'))
+      await screen.findByRole('dialog', { name: 'Other task' })
+      expect(historyIndex(router)).toBe(boardIndex + 1)
+
+      await user.keyboard('{Escape}')
+
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+      expect(historyIndex(router)).toBe(boardIndex)
+    })
+  })
+
   it('closes the drawer, drops the param and says so when the task does not exist', async () => {
     const { router } = renderBoard('/board?task=gone')
 

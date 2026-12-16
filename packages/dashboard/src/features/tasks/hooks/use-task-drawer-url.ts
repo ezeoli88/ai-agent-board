@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef } from 'react'
-import { useNavigate, useSearch } from '@tanstack/react-router'
+import { useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { toast } from 'sonner'
 import { ApiClientError } from '@/lib/api-client'
 import { setDrawerNavigator, useTaskUIStore } from '../stores/task-ui-store'
@@ -17,15 +17,19 @@ import { useTask } from './use-task'
  *   the URL. So a reload or a pasted link opens the drawer, and a caller that
  *   only knows the store (a card, the command palette, a spec's chain) works
  *   unchanged.
- * - Opening pushes an entry, so Back closes the drawer. Closing, and moving to
- *   another task while one is open, replace the entry: Back never walks through
- *   a trail of drawers that were closed.
+ * - Opening pushes an entry, so Back closes the drawer. Moving to another task
+ *   while one is open replaces it: Back never walks through a trail of drawers.
+ * - Closing the drawer that opening pushed goes Back to the board's own entry,
+ *   however it closes (Escape, the close button), so the next Back leaves the
+ *   board as it would have before the drawer opened. A drawer that a link or a
+ *   reload opened has no board entry before it: closing it replaces its entry.
  *
  * A task that is not there (stale link, deleted) closes the drawer, drops the
  * param and tells the user.
  */
 export function useTaskDrawerUrl(): void {
   const navigate = useNavigate()
+  const router = useRouter()
   const { task } = useSearch({ strict: false }) as { task?: unknown }
   const taskId = parseTaskParam(task) ?? null
   const taskIdRef = useRef(taskId)
@@ -34,10 +38,21 @@ export function useTaskDrawerUrl(): void {
   // The navigator: store actions become URL changes
   useEffect(() => {
     setDrawerNavigator((nextTaskId) => {
+      const isOpen = taskIdRef.current !== null
+      if (nextTaskId === null && isOpen && router.history.location.state.taskDrawerPushed) {
+        // Closed until the URL says so: a second close meanwhile must not go Back twice
+        taskIdRef.current = null
+        router.history.back()
+        return
+      }
+      const opening = nextTaskId !== null && !isOpen
+      const switching = nextTaskId !== null && isOpen
       void navigate({
         to: '/board',
         search: (previous: Record<string, unknown>) => ({ ...previous, task: nextTaskId ?? undefined }),
-        replace: nextTaskId === null || taskIdRef.current !== null,
+        replace: !opening,
+        // The entry that opening pushes is marked, and keeps the mark when another task replaces it
+        state: opening ? { taskDrawerPushed: true } : switching ? true : undefined,
       })
     })
     return () => {
@@ -45,7 +60,7 @@ export function useTaskDrawerUrl(): void {
       // Leaving the board must not leave its drawer open on the next page
       useTaskUIStore.setState({ drawerTaskId: null })
     }
-  }, [navigate])
+  }, [navigate, router])
 
   // URL -> store
   useEffect(() => {
@@ -67,4 +82,11 @@ export function useTaskDrawerUrl(): void {
     })
     useTaskUIStore.getState().closeDrawer()
   }, [unreachable, notFound])
+}
+
+declare module '@tanstack/history' {
+  interface HistoryState {
+    /** On the board's entry that opening the task drawer pushed: closing the drawer goes Back. */
+    taskDrawerPushed?: boolean
+  }
 }
