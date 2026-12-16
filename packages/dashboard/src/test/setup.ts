@@ -17,6 +17,11 @@ afterAll(() => server.close());
 // ---------------------------------------------------------------------------
 
 class MockEventSource {
+  // EventSource readyState constants
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 2;
+
   static instances: MockEventSource[] = [];
 
   url: string;
@@ -68,11 +73,6 @@ class MockEventSource {
     MockEventSource.instances = [];
   }
 }
-
-// EventSource readyState constants
-(MockEventSource as Record<string, unknown>).CONNECTING = 0;
-(MockEventSource as Record<string, unknown>).OPEN = 1;
-(MockEventSource as Record<string, unknown>).CLOSED = 2;
 
 vi.stubGlobal('EventSource', MockEventSource);
 

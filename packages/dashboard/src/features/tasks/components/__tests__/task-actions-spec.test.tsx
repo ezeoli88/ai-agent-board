@@ -46,8 +46,11 @@ vi.mock('@/hooks/use-browser-notifications', () => ({
 }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }))
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({ children, to, ...props }: { children: React.ReactNode; to: string }) => (
-    <a href={to} {...props}>{children}</a>
+  // Fills the route's params into its path, as the router does
+  Link: ({ children, to, params = {}, ...props }: { children: React.ReactNode; to: string; params?: Record<string, string> }) => (
+    <a href={Object.entries(params).reduce((path, [name, value]) => path.replace(`$${name}`, value), to)} {...props}>
+      {children}
+    </a>
   ),
 }))
 vi.mock('../edit-task-dialog', () => ({ EditTaskDialog: () => <div data-testid="edit-dialog" /> }))

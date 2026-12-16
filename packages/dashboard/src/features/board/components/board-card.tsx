@@ -77,12 +77,12 @@ export function BoardCard({ task, isOverlay }: BoardCardProps) {
   return (
     <div
       ref={setNodeRef}
+      {...attributes}
       role="button"
       tabIndex={0}
       onClick={handleClick}
       onKeyDown={handleKeyDown}
       {...listeners}
-      {...attributes}
       className={cn(
         'group relative rounded-lg border bg-card p-3 shadow-sm',
         'transition-all duration-200 ease-out',

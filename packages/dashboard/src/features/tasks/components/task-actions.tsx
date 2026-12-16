@@ -1009,7 +1009,7 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
         <div className="flex flex-wrap gap-2">
           {showDiffButton && (
             <Button variant="outline" size="sm" asChild>
-              <Link to={`/diff/${task.id}`}>
+              <Link to="/diff/$taskId" params={{ taskId: task.id }}>
                 <GitCompareArrows className="h-4 w-4" />
                 Diff
               </Link>

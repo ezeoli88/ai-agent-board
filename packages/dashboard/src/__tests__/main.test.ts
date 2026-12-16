@@ -286,8 +286,7 @@ describe('main.tsx - bootAndRender', () => {
       expect(fetchMock).toHaveBeenCalled()
     })
 
-    const callArgs = fetchMock.mock.calls[0]
-    const requestOptions = callArgs[1] as RequestInit
+    const [, requestOptions] = fetchMock.mock.calls[0] as unknown as [RequestInfo, RequestInit]
     expect((requestOptions.headers as Record<string, string>)['Authorization']).toBe('Bearer test-token')
   })
 })
