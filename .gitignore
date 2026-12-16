@@ -6,6 +6,9 @@ node_modules/
 .pnp
 .pnp.js
 
+# npm README: the release workflow copies README.md here before publishing
+packages/cli/README.md
+
 # Build outputs
 dist/
 build/

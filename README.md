@@ -4,7 +4,7 @@
 
 **A visual dashboard for managing autonomous AI coding agents.**
 
-Kanban board &bull; Real-time chat &bull; Diff review &bull; One-click PRs &bull; MCP integration
+Kanban board &bull; Specs &bull; Real-time chat &bull; Diff review &bull; One-click PRs &bull; MCP integration
 
 [![npm version](https://img.shields.io/npm/v/ai-agent-board?color=blue&label=npm)](https://www.npmjs.com/package/ai-agent-board)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -30,7 +30,7 @@ It auto-detects the coding CLIs you already have installed:
 |-------|---------|-------|
 | **Claude Code** | `claude` | Requires Anthropic API key or CLI login |
 | **Codex** | `codex` | Requires OpenAI API key or CLI login |
-| **Gemini** | `gemini` | Requires Google API key or CLI login |
+| **Gemini** | `agy` | Runs through Antigravity CLI. Requires a Gemini API key or CLI login |
 | **GitHub Copilot** | `copilot` | Requires GitHub Copilot subscription |
 | **MiniMax** | _(API)_ | MiniMax-M4 (default), M3.1-Flash, M3 — list refreshed from your API key |
 | **OpenRouter** | _(API)_ | Use any model via OpenRouter API key |
@@ -77,7 +77,22 @@ Describe what you need, and the agent handles the rest:
 1. **Create task** &mdash; describe what you need in plain language
 2. **Agent codes** &mdash; the AI agent works in an isolated git worktree, with full context of your repo's stack and conventions
 3. **Chat in real-time** &mdash; send feedback, redirect the approach, or approve the agent's plan mid-execution
-4. **Review & merge** &mdash; inspect the diff, then create a PR directly from the dashboard
+4. **Review & merge** &mdash; inspect the diff, then create a PR from the dashboard, or merge locally if the repo has no GitHub or GitLab remote
+
+### Specs
+
+For bigger features, start with a spec instead of a single task. A spec goes through four steps:
+
+1. **Refine**: describe the idea and attach notes, screenshots or wireframes. The agent asks one question at a time until you confirm a brief.
+2. **Generate**: the agent writes the spec (user stories with Given/When/Then criteria, approach, project commands) and an ordered list of tasks.
+3. **Validate**: the agent checks that the spec and its tasks cover the brief and lists any gaps. Sending is blocked until there are none, unless you choose to send anyway.
+4. **Implement**: Send to Tasks runs the tasks one after another on a single spec branch, one commit per task. One card on the board holds the whole branch. From there you review it, run a read-only AI review that lists findings, and create one PR or merge locally.
+
+> Implement runs in your own checkout, not in a worktree. It starts only when the working tree has no uncommitted changes. Don't edit the repo while a spec is running.
+
+### Models and Effort
+
+Pick the agent, model and effort level for each task or spec. The effort selector shows only the levels the model supports, and each agent remembers the last model you used.
 
 ### Real-time Chat
 
@@ -91,6 +106,7 @@ Review all code changes before they go anywhere. Inline diff viewer shows exactl
 
 - **GitHub** &mdash; create PRs, review comments, request changes, and track merge status
 - **GitLab** &mdash; connect via Personal Access Token
+- **Local merge** &mdash; for repos without a GitHub or GitLab remote, merge the task's branch into its target branch. It stops on conflicts or uncommitted changes and never discards anything
 - **Merge conflict resolution** &mdash; open VS Code directly at the worktree to resolve conflicts
 
 ### MCP Integration
@@ -119,10 +135,10 @@ Full light and dark theme support. Automatically follows your system preference.
 
 `agent-board` runs a native server binary that:
 
-1. **Detects** which AI coding CLIs you have installed (Claude Code, Codex, Gemini, Copilot) or uses your MiniMax/OpenRouter API key
+1. **Detects** which AI coding CLIs you have installed (Claude Code, Codex, Antigravity CLI for Gemini, Copilot) or uses your MiniMax/OpenRouter API key
 2. **Assigns** a coding agent to work on your task in an isolated git worktree
 3. **Streams** real-time output, chat messages, and tool activity to the browser via SSE
-4. **Isolates** code changes in git worktrees &mdash; your main branch is never at risk
+4. **Isolates** each task's changes in its own git worktree. Spec implementation is the exception: it runs on a spec branch in your checkout
 5. **Creates** Pull Requests via the GitHub/GitLab API when you approve changes
 
 All data is stored in a local SQLite database. Nothing leaves your machine except the API calls your AI coding CLIs already make and the git provider API calls for PR creation.
