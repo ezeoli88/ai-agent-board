@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { screen } from '@/test/test-utils'
 import { renderWithProviders, userEvent } from '@/test/test-utils'
-import { createMockTask, resetTaskCounter } from '@/test/fixtures'
+import { createMockChainTask, createMockTask, resetTaskCounter } from '@/test/fixtures'
 import { TaskLogs } from '../task-logs'
 import { toast } from 'sonner'
 import type { Task, LogEntry, SSEConnectionStatus } from '../../types'
@@ -131,6 +131,75 @@ describe('TaskLogs', () => {
     expect(screen.getByText('Starting task...')).toBeInTheDocument()
     expect(screen.getByText('Something failed')).toBeInTheDocument()
     expect(screen.queryByText('No logs yet')).not.toBeInTheDocument()
+  })
+
+  // ========================================================================
+  // The blocks the agent writes for the server
+  // ========================================================================
+
+  describe('the machine blocks of the agent', () => {
+    const BLOCK = '---TASK_RESULT_START---\n{"result":"done","tests":"pass","notes":""}\n---TASK_RESULT_END---'
+
+    function logsOf(...items: [LogEntry['level'], string][]): LogEntry[] {
+      return items.map(([level, message], i) => ({ id: `log-${i}`, timestamp: '2026-01-01T12:00:00Z', level, message }))
+    }
+
+    /** What Copy logs puts in the clipboard, which must be what is on screen. */
+    async function copiedLines(): Promise<string[]> {
+      const user = userEvent.setup()
+      const writeText = vi.spyOn(navigator.clipboard, 'writeText')
+      await user.click(screen.getByTitle('Copy logs'))
+      return writeText.mock.calls[0][0].split('\n')
+    }
+
+    it('are hidden, and not copied, in every form the server logs them', async () => {
+      mockLogs = logsOf(
+        ['agent', `Added the endpoint.\n\n${BLOCK}`],
+        ['agent', BLOCK],
+        // Copies cut at a fixed length
+        ['info', 'Agent: Added the route.\n\n---TASK_RESULT_START---\n{"res'],
+        ['info', `Result: ${BLOCK} ($0.0500, 12.3s)`],
+        ['info', 'Result: ---TASK_RESULT_START---\n{"res'],
+        // Copilot logs one entry per line
+        ...BLOCK.split('\n').map((line): [LogEntry['level'], string] => ['info', `CLI: ${line}`]),
+        ['info', 'CLI: Bye'],
+      )
+      renderTaskLogs(createMockChainTask({ status: 'coding' }))
+
+      const shown = ['Added the endpoint.', 'Agent: Added the route.', 'Result: ($0.0500, 12.3s)', 'CLI: Bye']
+      for (const message of shown) expect(screen.getByText(message)).toBeInTheDocument()
+      expect(document.body.textContent).not.toMatch(/TASK_RESULT|"res/)
+      expect(await copiedLines()).toEqual([
+        '[2026-01-01T12:00:00Z] [AGENT] Added the endpoint.',
+        '[2026-01-01T12:00:00Z] [INFO] Agent: Added the route.',
+        '[2026-01-01T12:00:00Z] [INFO] Result: ($0.0500, 12.3s)',
+        '[2026-01-01T12:00:00Z] [INFO] CLI: Bye',
+      ])
+    })
+
+    it.each([
+      ['user', `Why do you print this? ${BLOCK}`],
+      ['error', `The result was invalid: ${BLOCK}`],
+      ['info', `Tool: Bash: echo '${BLOCK}'`],
+    ] as const)('stay in other text, where they are the information (%s)', (level, message) => {
+      mockLogs = logsOf([level, message])
+      renderTaskLogs(createMockChainTask({ status: 'coding' }))
+      expect(screen.getByText(/TASK_RESULT_START/).textContent).toBe(message)
+    })
+
+    it('stay in a standard task, whose run is not asked for any', () => {
+      const message = `The server reads this: ${BLOCK}`
+      mockLogs = logsOf(['agent', message])
+      renderTaskLogs(createMockTask({ status: 'coding' }))
+      expect(screen.getByText(/TASK_RESULT_START/).textContent).toBe(message)
+    })
+
+    it('leave the empty state when there is nothing else', () => {
+      mockLogs = logsOf(['agent', BLOCK])
+      renderTaskLogs(createMockChainTask({ status: 'coding' }))
+      expect(screen.getByText('No logs yet')).toBeInTheDocument()
+      expect(screen.getByTitle('Copy logs')).toBeDisabled()
+    })
   })
 
   // ========================================================================

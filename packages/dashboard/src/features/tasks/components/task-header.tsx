@@ -58,6 +58,7 @@ export function TaskHeader({ task }: TaskHeaderProps) {
               onSave={handleSaveTitle}
               isSaving={updateTaskMutation.isPending}
               disabled={!isTitleEditable}
+              readOnly={task.kind !== 'standard'}
               minLength={1}
               placeholder="Enter task title..."
               inputClassName="text-2xl lg:text-3xl font-bold tracking-tight h-auto py-1"
@@ -81,7 +82,7 @@ export function TaskHeader({ task }: TaskHeaderProps) {
                 agentInfo?.colorClasses.text ?? 'text-muted-foreground'
               )}>
                 <Terminal className="size-3" />
-                {getAgentLabel(task.agent_type, task.agent_model)}
+                {getAgentLabel(task.agent_type, task.agent_model, task.agent_effort)}
               </span>
             )}
           </div>

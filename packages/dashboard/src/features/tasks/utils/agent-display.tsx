@@ -1,4 +1,5 @@
 import type { AgentType } from '@dash-agent/shared'
+import { getEffortLabel } from './agent-effort'
 
 export interface AgentDisplayInfo {
   name: string
@@ -140,9 +141,18 @@ export function getAgentDisplayInfo(agentType: string | null | undefined): Agent
   return AGENT_DISPLAY_INFO[agentType as AgentType] ?? null
 }
 
-export function getAgentLabel(agentType: string | null | undefined, agentModel: string | null | undefined): string | null {
+/**
+ * Read-only label for a task/spec agent configuration,
+ * e.g. "Claude Code / claude-opus-4-5 · High". The effort suffix is only
+ * added when an explicit effort is stored (null means provider default).
+ */
+export function getAgentLabel(
+  agentType: string | null | undefined,
+  agentModel: string | null | undefined,
+  agentEffort?: string | null
+): string | null {
   const info = getAgentDisplayInfo(agentType)
   if (!info) return null
-  if (agentModel) return `${info.name} / ${agentModel}`
-  return info.name
+  const base = agentModel ? `${info.name} / ${agentModel}` : info.name
+  return agentEffort ? `${base} · ${getEffortLabel(agentEffort)}` : base
 }

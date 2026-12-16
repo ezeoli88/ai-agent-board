@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useMemo, useState } from 'react'
 import { Loader2, Play, Plus } from 'lucide-react'
 import {
   Dialog,
@@ -12,23 +12,19 @@ import {
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { useTaskUIStore } from '../stores/task-ui-store'
 import { useCreateTask } from '../hooks/use-create-task'
-import { taskKeys } from '../hooks/query-keys'
+import { invalidateTask } from '../hooks/invalidate-task'
 import { tasksApi } from '@/lib/api-client'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
 import { useDetectedAgents } from '@/features/setup/hooks/use-detected-agents'
 import { useSettings } from '@/features/setup/hooks/use-settings'
-import { getAgentDisplayInfo } from '../utils/agent-display'
+import type { CreateTaskInput } from '../types'
+import { useAgentSelection } from '../hooks/use-agent-selection'
+import { isTaskAgentType } from '../utils/task-agents'
+import { AgentConfigFields } from './agent-config-fields'
 
 export function CreateTaskDialog() {
   const { isCreateModalOpen, closeCreateModal } = useTaskUIStore()
@@ -42,33 +38,34 @@ export function CreateTaskDialog() {
   const [userInput, setUserInput] = useState('')
   const lastAgentType = useTaskUIStore((state) => state.lastAgentType)
   const lastAgentModel = useTaskUIStore((state) => state.lastAgentModel)
+  const lastAgentEffort = useTaskUIStore((state) => state.lastAgentEffort)
   const setLastAgent = useTaskUIStore((state) => state.setLastAgent)
-  const [agentType, setAgentType] = useState<string>(lastAgentType ?? '')
-  const [agentModel, setAgentModel] = useState<string>(lastAgentModel ?? '')
+  const lastAgentChoices = useTaskUIStore((state) => state.lastAgentChoices)
   const [isExecuting, setIsExecuting] = useState(false)
 
-  // Agent derived values
-  const installedAgents = (agents ?? []).filter((a) => a.installed)
-  const selectedAgentData = installedAgents.find((a) => a.id === agentType)
-  const selectedAgentModels = selectedAgentData?.models ?? []
+  // Agent / model / effort selection, seeded with the last remembered choice.
+  // Stale remembered values self-heal (see useAgentSelection). Only the agents
+  // that can run tasks are offered: a remembered or default OpenRouter is
+  // dropped (with its model and effort), even before the agents load. Agents
+  // that are not installed or not set up are listed but can't be chosen, and
+  // neither the Settings default nor the remembered choice starts from one.
+  const taskAgents = useMemo(() => agents?.filter((a) => isTaskAgentType(a.id)), [agents])
+  const settingsDefaultAgent = settings?.default_agent_type
+  const agentSelection = useAgentSelection({
+    agents: taskAgents,
+    defaultAgentType: isTaskAgentType(settingsDefaultAgent) ? settingsDefaultAgent : null,
+    initial: isTaskAgentType(lastAgentType)
+      ? { agentType: lastAgentType, agentModel: lastAgentModel, agentEffort: lastAgentEffort }
+      : undefined,
+    remembered: lastAgentChoices,
+  })
+  const { agentType, agentModel, agentEffort } = agentSelection
+  // Agents are listed, but none can run: the task would only fail to start.
+  // (With none listed at all, the server picks the agent, as before.)
+  const noAgentCanRun =
+    agentSelection.availableAgents.length === 0 && agentSelection.unavailableAgents.length > 0
 
-  // Auto-select first installed agent if none selected
-  useEffect(() => {
-    if (!agentType && installedAgents.length > 0) {
-      const defaultId = settings?.default_agent_type ?? installedAgents[0]?.id
-      const agent = installedAgents.find((a) => a.id === defaultId) ?? installedAgents[0]
-      if (agent) setAgentType(agent.id)
-    }
-  }, [agentType, installedAgents, settings?.default_agent_type])
-
-  // Auto-select first model when agent changes and no model is selected
-  useEffect(() => {
-    if (selectedAgentModels.length > 0 && !selectedAgentModels.find((m) => m.id === agentModel)) {
-      setAgentModel(selectedAgentModels[0].id)
-    }
-  }, [agentType, selectedAgentModels, agentModel])
-
-  const buildTaskPayload = () => ({
+  const buildTaskPayload = (): CreateTaskInput => ({
     repository_id: selectedRepoId!,
     user_input: userInput.trim(),
     title: userInput.trim().slice(0, 100),
@@ -76,9 +73,17 @@ export function CreateTaskDialog() {
     repo_url: selectedRepo?.url || '',
     target_branch: selectedRepo?.default_branch || 'main',
     context_files: [] as string[],
-    ...(agentType ? { agent_type: agentType as 'claude-code' | 'codex' | 'gemini' | 'copilot' | 'openrouter' } : {}),
+    ...(agentType ? { agent_type: agentType as CreateTaskInput['agent_type'] } : {}),
     ...(agentModel ? { agent_model: agentModel } : {}),
+    // Sent explicitly (null = "Default") whenever an agent is chosen
+    ...(agentType ? { agent_effort: agentEffort } : {}),
   })
+
+  const rememberAgentChoice = () => {
+    if (agentType) {
+      setLastAgent(agentType, agentModel || null, agentEffort)
+    }
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -87,13 +92,12 @@ export function CreateTaskDialog() {
       toast.error('No repository selected. Please select a repository first.')
       return
     }
+    if (noAgentCanRun) return // The reason is under the agent fields
 
     try {
       await createTaskMutation.mutateAsync(buildTaskPayload())
 
-      if (agentType) {
-        setLastAgent(agentType, agentModel || null)
-      }
+      rememberAgentChoice()
 
       toast.success("Task created", {
         description: "The task is ready to execute.",
@@ -116,20 +120,20 @@ export function CreateTaskDialog() {
       toast.error("No repository selected. Please select a repository first.");
       return;
     }
+    if (noAgentCanRun) return; // The reason is under the agent fields
 
     setIsExecuting(true);
     try {
       const task = await createTaskMutation.mutateAsync(buildTaskPayload());
 
-      if (agentType) {
-        setLastAgent(agentType, agentModel || null);
-      }
+      rememberAgentChoice();
 
       // Start the task immediately (draft tasks need /start, not /execute)
       await tasksApi.start(task.id);
 
-      // Invalidate queries so the board reflects the new status
-      await queryClient.invalidateQueries({ queryKey: taskKeys.all });
+      // So the board shows the new status: gathered with the creation's own refresh and the
+      // server's events for this change, it refetches once
+      await invalidateTask(queryClient, task.id);
 
       toast.success("Task created and executing", {
         description: "The agent is now working on your task.",
@@ -158,6 +162,8 @@ export function CreateTaskDialog() {
   }
 
   const isSubmitting = createTaskMutation.isPending || isExecuting
+  const cannotSubmit = !selectedRepoId || !userInput.trim() || isSubmitting || noAgentCanRun
+  const noAgentMessageId = 'create-task-no-agent'
 
   return (
     <Dialog open={isCreateModalOpen} onOpenChange={handleOpenChange}>
@@ -189,58 +195,15 @@ export function CreateTaskDialog() {
             </p>
           </div>
 
-          {/* Agent & Model */}
-          {installedAgents.length > 0 && (
-            <div className="flex gap-3">
-              <div className="flex-1 space-y-1.5">
-                <Label htmlFor="agent-select" className="text-sm">Agent</Label>
-                <Select
-                  value={agentType}
-                  onValueChange={(val) => {
-                    setAgentType(val)
-                    setAgentModel('')
-                  }}
-                  disabled={isSubmitting}
-                >
-                  <SelectTrigger id="agent-select" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {installedAgents.map((agent) => {
-                      const info = getAgentDisplayInfo(agent.id)
-                      return (
-                        <SelectItem key={agent.id} value={agent.id}>
-                          {info?.icon} {info?.name ?? agent.name}
-                        </SelectItem>
-                      )
-                    })}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {selectedAgentModels.length > 0 && (
-                <div className="flex-1 space-y-1.5">
-                  <Label htmlFor="model-select" className="text-sm">Model</Label>
-                  <Select
-                    value={agentModel}
-                    onValueChange={setAgentModel}
-                    disabled={isSubmitting}
-                  >
-                    <SelectTrigger id="model-select" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {selectedAgentModels.map((model) => (
-                        <SelectItem key={model.id} value={model.id}>
-                          {model.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              )}
-            </div>
-          )}
+          {/* Agent, Model & Effort (hidden while empty, so no agent listed adds no gap) */}
+          <div className="space-y-2 empty:hidden">
+            <AgentConfigFields selection={agentSelection} idPrefix="" disabled={isSubmitting} />
+            {noAgentCanRun && (
+              <p id={noAgentMessageId} className="text-xs text-destructive">
+                No agent can run tasks yet. Set one up as the Agent list shows.
+              </p>
+            )}
+          </div>
 
           {/* Actions */}
           <div className="flex justify-end gap-3">
@@ -255,7 +218,8 @@ export function CreateTaskDialog() {
             <Button
               type="submit"
               variant="outline"
-              disabled={!selectedRepoId || !userInput.trim() || isSubmitting}
+              disabled={cannotSubmit}
+              aria-describedby={noAgentCanRun ? noAgentMessageId : undefined}
             >
               {createTaskMutation.isPending && !isExecuting ? (
                 <>
@@ -271,7 +235,8 @@ export function CreateTaskDialog() {
             </Button>
             <Button
               type="button"
-              disabled={!selectedRepoId || !userInput.trim() || isSubmitting}
+              disabled={cannotSubmit}
+              aria-describedby={noAgentCanRun ? noAgentMessageId : undefined}
               onClick={handleCreateAndExecute}
             >
               {isExecuting ? (

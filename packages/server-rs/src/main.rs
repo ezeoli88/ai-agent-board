@@ -59,4 +59,7 @@ fn main() {
             std::process::exit(1);
         }
     });
+    // Dropping the runtime would wait for every blocking thread, and one that
+    // reads what a process started by git still holds open may never end.
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
 }

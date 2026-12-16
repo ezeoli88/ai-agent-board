@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, waitFor, act } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { server } from '@/test/msw-server'
+import { useRepoStore } from '@/features/repos/stores/repo-store'
 
 /**
  * Tests for router guards (beforeLoad) in router.tsx.
@@ -45,6 +46,16 @@ vi.mock('@/app/repos/page', () => ({
 
 vi.mock('@/app/settings/page', () => ({
   default: () => <div data-testid="settings-page">Settings Page</div>,
+}))
+
+// Both spec pages render SpecsWorkspace, which pulls in the Markdown renderer,
+// whose import alone can take several seconds under a parallel test run.
+vi.mock('@/app/specs/page', () => ({
+  default: () => <div data-testid="specs-page">Specs Page</div>,
+}))
+
+vi.mock('@/app/specs/[specId]/page', () => ({
+  default: () => <div data-testid="spec-detail-page">Spec Detail Page</div>,
 }))
 
 vi.mock('@/lib/auth', () => ({
@@ -166,6 +177,58 @@ describe('Router guards', () => {
       )
     })
 
+    describe('with a stored repo', () => {
+      beforeEach(() => useRepoStore.getState().setSelectedRepoId('repo-1'))
+
+      it.each([
+        ['answers 401', () => HttpResponse.json({ error: 'Unauthorized' }, { status: 401 })],
+        ['answers 502', () => new HttpResponse('Bad gateway', { status: 502 })],
+        ['does not answer', () => HttpResponse.error()],
+      ])('stays on the page when the API %s', async (_, answer) => {
+        server.use(http.get('*/api/repos', answer))
+
+        const { router } = await renderRouter('/specs/s1')
+
+        expect(await screen.findByTestId('spec-detail-page', {}, { timeout: 5000 })).toBeInTheDocument()
+        expect(router.state.location.pathname).toBe('/specs/s1')
+        expect(useRepoStore.getState().selectedRepoId).toBe('repo-1')
+      })
+
+      it('drops it when the server has no repos', async () => {
+        mockReposEndpoint([])
+
+        await renderRouter('/board')
+
+        expect(await screen.findByTestId('repos-page', {}, { timeout: 5000 })).toBeInTheDocument()
+        expect(useRepoStore.getState().selectedRepoId).toBeNull()
+      })
+    })
+
+    it('/repos knows the page to go back to', async () => {
+      mockReposEndpoint([])
+
+      const { router } = await renderRouter('/specs/s1')
+
+      expect(await screen.findByTestId('repos-page', {}, { timeout: 5000 })).toBeInTheDocument()
+      expect(router.state.location.search).toEqual({ from: '/specs/s1' })
+    })
+
+    it.each([
+      ['/specs', 'specs-page'],
+      ['/specs/s1', 'spec-detail-page'],
+    ])('routes %s to its specs page (sibling routes, same screen)', async (path, testId) => {
+      mockReposEndpoint([{ id: 'repo-1', name: 'test-repo' }])
+
+      await renderRouter(path)
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId(testId)).toBeInTheDocument()
+        },
+        { timeout: 5000 },
+      )
+    })
+
     it('allows navigation to /settings when repos exist', async () => {
       mockReposEndpoint([{ id: 'repo-1', name: 'test-repo' }])
 
@@ -197,6 +260,17 @@ describe('Router guards', () => {
   })
 
   describe('reposRoute', () => {
+    it.each(['https://evil.example', '//evil.example', '/repos'])(
+      'ignores a page to go back to that is not one of its own: %s',
+      async (from) => {
+        mockReposEndpoint([])
+
+        const { router } = await renderRouter(`/repos?from=${encodeURIComponent(from)}`)
+
+        expect(router.state.matches.at(-1)?.search).toEqual({ from: undefined })
+      },
+    )
+
     it('renders repos page directly (no guard)', async () => {
       // repos route has no beforeLoad guard
       mockReposEndpoint([])

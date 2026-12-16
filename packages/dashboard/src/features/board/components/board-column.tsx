@@ -6,13 +6,17 @@ import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { cn } from '@/lib/utils'
 import type { Task } from '@/features/tasks/types'
+import { isChainTask } from '@/features/tasks/utils/spec-chain'
 import type { BoardColumnConfig } from '../types'
 import { BoardCard } from './board-card'
+import { SpecMasterCard } from './spec-master-card'
 import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 
 interface BoardColumnProps {
   config: BoardColumnConfig
   tasks: Task[]
+  /** Ordered `spec_task` commits per `spec_id` for rendering Option 3 Spec master cards. */
+  specTasksBySpecId?: Record<string, Task[]>
 }
 
 /**
@@ -20,7 +24,7 @@ interface BoardColumnProps {
  * Displays a header with title and task count, followed by a scrollable list of cards.
  * Acts as a drop target for draggable task cards.
  */
-export function BoardColumn({ config, tasks }: BoardColumnProps) {
+export function BoardColumn({ config, tasks, specTasksBySpecId }: BoardColumnProps) {
   const { id, title, color, bgColor, borderColor } = config
   const count = tasks.length
   const openCreateModal = useTaskUIStore((state) => state.openCreateModal)
@@ -66,14 +70,26 @@ export function BoardColumn({ config, tasks }: BoardColumnProps) {
       </div>
 
       {/* Column Content */}
-      <ScrollArea className="flex-1 p-2">
-        <div className="space-y-2 pb-2">
+      <ScrollArea className="flex-1 p-2 [&_[data-slot=scroll-area-viewport]>div]:!block">
+        <div className="space-y-2 pb-2 min-w-0">
           {tasks.length === 0 ? (
             <div className="flex h-20 items-center justify-center rounded-md border border-dashed border-muted-foreground/25">
               <p className="text-xs text-muted-foreground">No tasks</p>
             </div>
           ) : (
-            tasks.map((task) => <BoardCard key={task.id} task={task} />)
+            tasks.map((task) =>
+              isChainTask(task) && task.spec_id ? (
+                <SpecMasterCard
+                  key={task.id}
+                  task={task}
+                  specTasks={
+                    specTasksBySpecId?.[task.spec_id] ?? (task.kind === 'spec_task' ? [task] : [])
+                  }
+                />
+              ) : (
+                <BoardCard key={task.id} task={task} />
+              ),
+            )
           )}
         </div>
       </ScrollArea>

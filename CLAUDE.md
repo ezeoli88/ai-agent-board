@@ -7,6 +7,11 @@ Before implementing any request, you MUST:
 - **Ask when in doubt**: If requirements are ambiguous or you see potential issues, raise them before writing code. It's better to debate first than to rewrite later.
 - **Challenge assumptions**: If the user's approach could cause problems (performance, UX, maintainability), flag it explicitly.
 
+## Working-Tree Safety (MANDATORY)
+These rules live in `AGENTS.md`, so every agent (Codex, Antigravity, Claude Code) reads the same text. Follow them before starting the server, calling app endpoints, or running anything that can touch git:
+
+@AGENTS.md
+
 ## Project Overview
 Dashboard web para gestionar tareas de un agente IA autonomo. Permite crear tareas, monitorear su ejecucion en tiempo real via SSE, enviar feedback al agente, revisar cambios (diff) y aprobar la creacion de PRs.
 
@@ -59,6 +64,8 @@ The bash alias is defined in `~/.bashrc`:
 ```bash
 ai-agent-board() { __BIN_MODE__=1 /c/ezequiel/dashboard-agentic/dist/local/agent-board.exe "$@"; }
 ```
+
+This instance uses the user's real database and real registered repositories. Before you exercise task actions on it, follow **Working-Tree Safety**: back up first, and never act on a task whose repository is a checkout with uncommitted work.
 
 ## Release & Publishing Pipeline
 

@@ -1,8 +1,11 @@
 //! Bash/shell command execution tool.
 
 use super::ToolResult;
+use crate::agent::agent_job::end_with_server;
+use crate::utils::truncate;
 use serde_json::Value;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -108,11 +111,15 @@ async fn run_with_timeout(
     args: &[&str],
     cwd: &Path,
 ) -> Result<std::process::Output, String> {
-    let run = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new(program).args(args).current_dir(cwd).output(),
-    )
-    .await;
+    let child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    end_with_server(&child);
+    let run = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await;
 
     match run {
         Ok(Ok(output)) => Ok(output),
@@ -128,12 +135,12 @@ fn format_output(output: std::process::Output) -> String {
 
     let max_len = 10_000;
     let stdout_trunc = if stdout.len() > max_len {
-        format!("{}...(truncated)", &stdout[..max_len])
+        format!("{}...(truncated)", truncate(&stdout, max_len))
     } else {
         stdout.to_string()
     };
     let stderr_trunc = if stderr.len() > max_len {
-        format!("{}...(truncated)", &stderr[..max_len])
+        format!("{}...(truncated)", truncate(&stderr, max_len))
     } else {
         stderr.to_string()
     };
@@ -160,4 +167,18 @@ fn format_output(output: std::process::Output) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Byte 10,000 is inside a `ñ`.
+    #[test]
+    fn long_output_is_cut_between_letters() {
+        let long = format!("a{}", "ñ".repeat(6_000)).into_bytes();
+        let output = std::process::Output { status: Default::default(), stdout: long.clone(), stderr: long };
+        let cut = format!("a{}...(truncated)", "ñ".repeat(4_999));
+        assert_eq!(format_output(output), format!("{cut}\nstderr: {cut}"));
+    }
 }

@@ -8,6 +8,12 @@ import type {
   PRClosedResponse,
   PRCommentsResponse,
 } from "@/features/tasks/types";
+import type {
+  Spec,
+  SpecAttachment,
+  CreateSpecInput,
+  UpdateSpecInput,
+} from "@/features/specs/types";
 import type { ActionResponse, CleanupWorktreeResponse } from "@/types/api";
 import { getAuthToken } from "./auth";
 
@@ -101,8 +107,10 @@ async function request<T>(
   const url = buildUrl(endpoint, params);
 
   const authToken = getAuthToken();
+  // FormData: the browser sets the multipart Content-Type with its boundary
+  const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
   const headers: HeadersInit = {
-    "Content-Type": "application/json",
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
     ...customHeaders,
   };
@@ -111,7 +119,7 @@ async function request<T>(
     ...restOptions,
     headers,
     cache: "no-store",
-    body: body ? JSON.stringify(body) : undefined,
+    body: isFormData ? body : body ? JSON.stringify(body) : undefined,
   };
 
   try {
@@ -229,12 +237,54 @@ export const apiClient = {
   },
 };
 
+/**
+ * GET /tasks/:id/merge-local. Offered for a standard task in review whose repository was added
+ * from this computer and has no GitHub or GitLab remote, where Create PR can't work.
+ */
+export type MergeLocalInfo =
+  | {
+      available: true;
+      task_branch: string;
+      target_branch: string;
+      repo_path: string;
+      has_hosted_remote?: boolean;
+    }
+  | { available: false; reason: string };
+
+export interface RunAdversarialReviewRequest {
+  agent_type?: string;
+  agent_model?: string;
+  agent_effort?: string;
+}
+
+export interface RunAdversarialReviewResponse {
+  status: string;
+  message: string;
+  adversarial_review?: Task["adversarial_review"];
+}
+
+/** POST /tasks/:id/merge-local. A refusal is a 409 whose message says why and what to do. */
+export interface MergeLocallyResponse {
+  status: "done";
+  merge: "fast_forward" | "merge_commit" | "already_merged";
+  /** The target branch's tip after the merge */
+  commit: string;
+  task_branch: string;
+  target_branch: string;
+  repo_path: string;
+  /** The working tree whose files the merge updated, if the target branch is checked out */
+  checkout: string | null;
+  message: string;
+  warnings: string[];
+}
+
 // Standalone tasksApi for use with TanStack Query hooks
 export const tasksApi = {
   getAll: async (filters?: {
     status?: string[];
     search?: string;
     repository_id?: string;
+    spec_id?: string;
   }) => {
     const params: Record<string, string | undefined> = {};
 
@@ -246,6 +296,9 @@ export const tasksApi = {
     }
     if (filters?.repository_id) {
       params.repository_id = filters.repository_id;
+    }
+    if (filters?.spec_id) {
+      params.spec_id = filters.spec_id;
     }
 
     return apiClient.get<Task[]>("/tasks", { params });
@@ -282,6 +335,25 @@ export const tasksApi = {
   approve: (id: string) =>
     apiClient.post<ActionResponse>(`/tasks/${id}/approve`),
 
+  /** Whether Merge locally is offered for a standard task in review, and what into what */
+  mergeLocalInfo: (id: string) =>
+    apiClient.get<MergeLocalInfo>(`/tasks/${id}/merge-local`),
+
+  /** Merge the task's branch into its target branch in the local repository (status: awaiting_review -> done) */
+  mergeLocally: (id: string) =>
+    apiClient.post<MergeLocallyResponse>(`/tasks/${id}/merge-local`),
+
+  /** Run the spec PR's checks again on its last commit (status: awaiting_review -> coding) */
+  verify: (id: string) => apiClient.post<ActionResponse>(`/tasks/${id}/verify`),
+
+  /** Run a read-only adversarial code review on a spec PR card */
+  runAdversarialReview: (id: string, body?: RunAdversarialReviewRequest) =>
+    apiClient.post<RunAdversarialReviewResponse>(`/tasks/${id}/adversarial-review`, body ?? {}),
+
+  /** Mark one finding from an adversarial review as resolved or unresolved */
+  patchAdversarialFinding: (id: string, finding_id: string, resolved: boolean) =>
+    apiClient.patch<Task>(`/tasks/${id}/adversarial-review`, { finding_id, resolved }),
+
   /** Cancel running agent */
   cancel: (id: string) => apiClient.post<ActionResponse>(`/tasks/${id}/cancel`),
 
@@ -313,6 +385,75 @@ export const tasksApi = {
   // PR comments
   getPRComments: (id: string): Promise<PRCommentsResponse> =>
     apiClient.get<PRCommentsResponse>(`/tasks/${id}/pr-comments`),
+};
+
+// Standalone specsApi for use with TanStack Query hooks
+export const specsApi = {
+  getAll: (filters?: { repository_id?: string }) => {
+    const params: Record<string, string | undefined> = {};
+    if (filters?.repository_id) {
+      params.repository_id = filters.repository_id;
+    }
+    return apiClient.get<Spec[]>("/specs", { params });
+  },
+
+  getById: (id: string) => apiClient.get<Spec>(`/specs/${id}`),
+
+  create: (input: CreateSpecInput) => apiClient.post<Spec>("/specs", input),
+
+  update: (id: string, input: UpdateSpecInput) =>
+    apiClient.patch<Spec>(`/specs/${id}`, input),
+
+  delete: (id: string) => apiClient.delete<void>(`/specs/${id}`),
+
+  refine: (id: string) =>
+    apiClient.post<{ status: string }>(`/specs/${id}/refine`),
+
+  sendFeedback: (id: string, message: string) =>
+    apiClient.post<{ status: string }>(`/specs/${id}/feedback`, { message }),
+
+  cancel: (id: string) =>
+    apiClient.post<{ status: string }>(`/specs/${id}/cancel`),
+
+  listAttachments: (id: string) =>
+    apiClient.get<SpecAttachment[]>(`/specs/${id}/attachments`),
+
+  uploadAttachments: (id: string, files: File[]) => {
+    const form = new FormData();
+    for (const file of files) form.append("file", file, file.name);
+    return apiClient.post<SpecAttachment[]>(`/specs/${id}/attachments`, form);
+  },
+
+  deleteAttachment: (id: string, attachmentId: string) =>
+    apiClient.delete<void>(`/specs/${id}/attachments/${attachmentId}`),
+
+  confirmBrief: (id: string, brief: string | null) =>
+    apiClient.post<Spec>(`/specs/${id}/confirm-brief`, { brief }),
+
+  /** Saves the user's edit of the proposed brief, without confirming it */
+  saveBrief: (id: string, brief: string) =>
+    apiClient.put<Spec>(`/specs/${id}/brief`, { brief }),
+
+  reopenBrief: (id: string) =>
+    apiClient.post<Spec>(`/specs/${id}/reopen-brief`),
+
+  generate: (id: string) =>
+    apiClient.post<{ status: string }>(`/specs/${id}/generate`),
+
+  validate: (id: string) =>
+    apiClient.post<{ status: string }>(`/specs/${id}/validate`),
+
+  overrideValidation: (id: string) =>
+    apiClient.post<Spec>(`/specs/${id}/override-validation`),
+
+  /** Sends the validated spec to Tasks and starts its chain in the checkout. */
+  send: (id: string) => apiClient.post<Spec>(`/specs/${id}/send`),
+
+  /** Resumes a failed chain; a 200 may still carry `status: 'failed'`. */
+  resume: (id: string, input: { note?: string; keep_changes?: boolean } = {}) =>
+    apiClient.post<Spec>(`/specs/${id}/resume`, input),
+
+  cancelChain: (id: string) => apiClient.post<Spec>(`/specs/${id}/cancel-chain`),
 };
 
 // Export types for consumers

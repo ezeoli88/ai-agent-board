@@ -4,14 +4,18 @@ import { Link, useParams } from '@tanstack/react-router'
 import { ChevronRight, ArrowLeft, AlertCircle, FileQuestion } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { useOpenEditor } from '@/features/tasks/hooks/use-open-editor'
 import { useTask } from '@/features/tasks/hooks/use-task'
+import { OpenEditorButton } from '@/features/tasks/components/open-editor-button'
 import { TaskDiff, TaskDiffSkeleton } from '@/features/tasks/components/task-diff'
+import { canOpenInEditor } from '@/features/tasks/utils/spec-chain'
 import { ApiClientError } from '@/lib/api-client'
 
 export default function DiffPage() {
   const { taskId } = useParams({ strict: false }) as { taskId: string }
 
   const { data: task, isLoading, error } = useTask(taskId)
+  const openEditor = useOpenEditor(taskId)
 
   if (isLoading) {
     return (
@@ -51,14 +55,19 @@ export default function DiffPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <Breadcrumb taskId={taskId} taskTitle={task.title} />
-        <Button variant="outline" size="sm" asChild>
-          <Link to="/board">
-            <ArrowLeft className="mr-1.5 size-3.5" />
-            Back to Board
-          </Link>
-        </Button>
+        <div className="flex items-center gap-2">
+          {canOpenInEditor(task) && (
+            <OpenEditorButton onClick={() => openEditor.mutate()} isPending={openEditor.isPending} />
+          )}
+          <Button variant="outline" size="sm" asChild>
+            <Link to="/board">
+              <ArrowLeft className="mr-1.5 size-3.5" />
+              Back to Board
+            </Link>
+          </Button>
+        </div>
       </div>
       <TaskDiff taskId={taskId} />
     </div>
@@ -72,7 +81,12 @@ function Breadcrumb({ taskId, taskTitle }: { taskId: string; taskTitle?: string 
         Tasks
       </Link>
       <ChevronRight className="h-4 w-4" />
-      <Link to="/board" className="hover:text-foreground transition-colors">
+      {/* The task itself: the board with its drawer open */}
+      <Link
+        to="/board"
+        search={taskTitle ? { task: taskId } : undefined}
+        className="hover:text-foreground transition-colors"
+      >
         {taskTitle || `Task ${taskId}`}
       </Link>
       <ChevronRight className="h-4 w-4" />

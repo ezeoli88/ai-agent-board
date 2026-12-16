@@ -17,6 +17,11 @@ afterAll(() => server.close());
 // ---------------------------------------------------------------------------
 
 class MockEventSource {
+  // EventSource readyState constants
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 2;
+
   static instances: MockEventSource[] = [];
 
   url: string;
@@ -69,12 +74,37 @@ class MockEventSource {
   }
 }
 
-// EventSource readyState constants
-(MockEventSource as Record<string, unknown>).CONNECTING = 0;
-(MockEventSource as Record<string, unknown>).OPEN = 1;
-(MockEventSource as Record<string, unknown>).CLOSED = 2;
-
 vi.stubGlobal('EventSource', MockEventSource);
+
+// ---------------------------------------------------------------------------
+// Mock ResizeObserver (not available in jsdom, which has no layout)
+// ---------------------------------------------------------------------------
+
+class MockResizeObserver implements ResizeObserver {
+  static instances: MockResizeObserver[] = [];
+
+  private callback: ResizeObserverCallback;
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    MockResizeObserver.instances.push(this);
+  }
+
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+
+  /** Helper to simulate a size change in tests. */
+  simulateResize() {
+    this.callback([], this);
+  }
+
+  static reset() {
+    MockResizeObserver.instances = [];
+  }
+}
+
+vi.stubGlobal('ResizeObserver', MockResizeObserver);
 
 // ---------------------------------------------------------------------------
 // Cleanup between tests
@@ -83,6 +113,7 @@ vi.stubGlobal('EventSource', MockEventSource);
 afterEach(() => {
   cleanup();
   MockEventSource.reset();
+  MockResizeObserver.reset();
   resetAllStores();
   vi.restoreAllMocks();
 });

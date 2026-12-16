@@ -1,11 +1,16 @@
 'use client'
 
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRouter } from '@tanstack/react-router'
 import { taskKeys } from './query-keys'
-import { ApiClientError, tasksApi } from '@/lib/api-client'
+import { invalidateTask as invalidateTaskQueries, refreshQueries } from './invalidate-task'
+import { taskActionKey, taskFeedbackKey } from './use-running-actions'
+import { toastActionError, toastMergeConflicts, toastPrCreated, toastWarnings } from '../utils/action-toasts'
+import { ApiClientError, tasksApi, type MergeLocalInfo, type MergeLocallyResponse } from '@/lib/api-client'
 import { toast } from 'sonner'
+import { useDraftStore } from '@/stores/draft-store'
 import { useTaskUIStore } from '../stores/task-ui-store'
+import type { Task } from '../types'
 import type { ActionResponse, RequestChangesResponse, PRMergedResponse, PRClosedResponse, CleanupWorktreeResponse } from '@/types/api'
 
 export function getApproveTaskErrorMessage(error: Error): string {
@@ -26,17 +31,55 @@ export function getApproveTaskErrorMessage(error: Error): string {
     }
   }
 
-  return `Failed to approve task: ${error.message}`
+  return `Failed to create the PR: ${error.message}`
 }
 
-export function useTaskActions(taskId: string) {
+/** Whether Merge locally is offered for a task, and what it would merge into what. */
+export function mergeLocalKey(taskId: string) {
+  return [...taskKeys.all, 'merge-local', taskId] as const
+}
+
+/**
+ * Merge locally: for a standard task in review (local repo without GitHub/GitLab remote)
+ * or a `spec_pr` card in review (local checkout). `info` is what it merges into what,
+ * and only set while the server offers it.
+ */
+export function useMergeLocally(task: Pick<Task, 'id' | 'kind' | 'status'>) {
+  const queryClient = useQueryClient()
+  const inReview =
+    (task.kind === 'standard' || task.kind === 'spec_pr') &&
+    task.status === 'awaiting_review'
+
+  const offer = useQuery({
+    queryKey: mergeLocalKey(task.id),
+    queryFn: (): Promise<MergeLocalInfo> => tasksApi.mergeLocalInfo(task.id),
+    enabled: inReview,
+  })
+
+  const merge = useMutation({
+    mutationKey: taskActionKey(task.id, 'merge_locally'),
+    mutationFn: (): Promise<MergeLocallyResponse> => tasksApi.mergeLocally(task.id),
+    onSuccess: (data) => {
+      toast.success(data.message)
+      toastWarnings(data.warnings)
+    },
+    onError: (error: Error) => {
+      toastActionError(error, `Failed to merge locally: ${error.message}`)
+    },
+    // After a refusal too: the server puts the task back in review with the reason
+    onSettled: () => invalidateTaskQueries(queryClient, task.id),
+  })
+
+  const info = inReview && offer.data?.available ? offer.data : undefined
+  return { info, merge }
+}
+
+/** `kind` only changes what approving says: on a spec PR it creates the PR of the whole spec. */
+export function useTaskActions(taskId: string, kind: Task['kind'] = 'standard') {
   const queryClient = useQueryClient()
   const router = useRouter()
 
-  const invalidateTask = () => {
-    queryClient.invalidateQueries({ queryKey: taskKeys.detail(taskId) })
-    queryClient.invalidateQueries({ queryKey: taskKeys.lists() })
-  }
+  const invalidateTask = () => invalidateTaskQueries(queryClient, taskId)
 
   const execute = useMutation({
     mutationFn: (): Promise<ActionResponse> => tasksApi.execute(taskId),
@@ -50,17 +93,29 @@ export function useTaskActions(taskId: string) {
   })
 
   const approve = useMutation({
+    mutationKey: taskActionKey(taskId, 'approve'),
     mutationFn: (): Promise<ActionResponse> => tasksApi.approve(taskId),
     onSuccess: (data) => {
-      toast.success('Task approved successfully')
-      if (data.pr_url) {
-        toast.info(`PR available at: ${data.pr_url}`)
+      if (data.status === 'merge_conflicts') {
+        toastMergeConflicts(data.message)
+      } else if (kind === 'spec_pr') {
+        toastPrCreated(data.pr_url)
+      } else {
+        toast.success('Task approved successfully')
+        if (data.pr_url) {
+          toast.info(`PR available at: ${data.pr_url}`)
+        }
       }
-      invalidateTask()
+      toastWarnings(data.warnings)
     },
     onError: (error: Error) => {
-      toast.error(getApproveTaskErrorMessage(error))
+      toastActionError(
+        error,
+        kind === 'spec_pr' ? `Failed to create the PR: ${error.message}` : getApproveTaskErrorMessage(error),
+      )
     },
+    // After a failure too: the server may have moved the card before failing
+    onSettled: invalidateTask,
   })
 
   const approvePlan = useMutation({
@@ -76,8 +131,13 @@ export function useTaskActions(taskId: string) {
 
   const cancel = useMutation({
     mutationFn: (): Promise<ActionResponse> => tasksApi.cancel(taskId),
-    onSuccess: () => {
-      toast.success('Task cancelled')
+    onSuccess: ({ status }) => {
+      if (status === 'cancel_requested') {
+        // The cards of a spec chain: the server only asks the run to stop
+        toast.info('Stopping the agent', { description: 'The card updates when its run ends.' })
+      } else {
+        toast.success('Task canceled')
+      }
       invalidateTask()
     },
     onError: (error: Error) => {
@@ -97,6 +157,7 @@ export function useTaskActions(taskId: string) {
   })
 
   const sendFeedback = useMutation({
+    mutationKey: taskFeedbackKey(taskId),
     mutationFn: (message: string): Promise<ActionResponse> => tasksApi.feedback(taskId, message),
     onSuccess: () => {
       toast.success('Feedback sent to agent')
@@ -169,9 +230,10 @@ export function useTaskActions(taskId: string) {
     onSuccess: () => {
       // Close drawer immediately before any query invalidation
       useTaskUIStore.getState().closeDrawer()
+      useDraftStore.getState().discard(`task-chat:${taskId}`)
       toast.success('Task deleted')
       queryClient.removeQueries({ queryKey: taskKeys.detail(taskId) })
-      queryClient.invalidateQueries({ queryKey: taskKeys.lists() })
+      void refreshQueries(queryClient, [taskKeys.lists()])
       router.navigate({ to: '/board' })
     },
     onError: (error: Error) => {

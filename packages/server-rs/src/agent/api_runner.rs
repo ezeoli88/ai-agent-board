@@ -13,12 +13,15 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::agent::api_client::{AccumulatedToolCall, MiniMaxClient, StreamResult};
+use crate::agent::api_client::{
+    minimax_effort_levels, resolve_minimax_effort, AccumulatedToolCall, MiniMaxClient,
+    StreamResult, MINIMAX_DEFAULT_MODEL,
+};
 use crate::agent::tools;
 use crate::agent::types::{APIRunnerOptions, AgentRunResult};
 use crate::agent::xml_parser;
 use crate::error::AppError;
-use crate::utils::SSEEmitter;
+use crate::utils::{truncate, SSEEmitter};
 
 /// Maximum agentic loop turns before stopping.
 const MAX_TURNS: usize = 50;
@@ -30,7 +33,7 @@ const COMPRESSION_THRESHOLD: usize = 100_000;
 const MESSAGES_TO_KEEP: usize = 20;
 
 /// Default model if none specified.
-const DEFAULT_MODEL: &str = "MiniMax-M2.5";
+const DEFAULT_MODEL: &str = MINIMAX_DEFAULT_MODEL;
 
 pub struct APIAgentRunner {
     options: APIRunnerOptions,
@@ -64,17 +67,21 @@ impl APIAgentRunner {
     }
 
     /// Creates a sub-agent runner with limited turns and no sub_agent tool.
+    ///
+    /// `effort` should be the parent's effort so sub-agents keep the task's choice.
     pub fn new_sub_agent(
         api_key: &str,
         model: Option<String>,
+        effort: Option<String>,
         cwd: PathBuf,
-        task_id: String,
+        entity_id: String,
     ) -> Self {
         let options = APIRunnerOptions {
-            task_id,
+            entity_id,
             agent_type: crate::agent::types::AgentType::MiniMax,
             prompt: String::new(), // Set by caller
             model,
+            effort,
             cwd,
             api_key: api_key.to_string(),
         };
@@ -126,7 +133,7 @@ impl APIAgentRunner {
     }
 
     async fn run_inner(&mut self, sse: &Arc<SSEEmitter>) -> Result<AgentRunResult, AppError> {
-        let task_id = &self.options.task_id.clone();
+        let task_id = &self.options.entity_id.clone();
         let model = self
             .options
             .model
@@ -153,8 +160,42 @@ impl APIAgentRunner {
             "content": self.options.prompt,
         }));
 
-        sse.emit_log(task_id, "info", &format!("Starting API agent (model: {model})"), None)
+        // A level the model accepts is sent as is; otherwise the model's default is
+        // sent (see `minimax_effort_levels`), or nothing for models without effort.
+        let requested_effort = self.options.effort.clone();
+        let applied_effort = resolve_minimax_effort(&model, requested_effort.as_deref());
+        let requested_supported = requested_effort.as_deref().is_some_and(|requested| {
+            minimax_effort_levels(&model)
+                .0
+                .iter()
+                .any(|level| level.eq_ignore_ascii_case(requested.trim()))
+        });
+        let effort_label = match applied_effort {
+            Some(level) if requested_supported => level.to_string(),
+            Some(level) => format!("default ({level})"),
+            None => "default".to_string(),
+        };
+        sse.emit_log(
+            task_id,
+            "info",
+            &format!("Starting API agent (model: {model}, effort: {effort_label})"),
+            None,
+        )
+        .await;
+        if let Some(requested) = requested_effort.as_deref().filter(|_| !requested_supported) {
+            let fallback = applied_effort
+                .map(|level| format!("'{level}'"))
+                .unwrap_or_else(|| "the provider default".to_string());
+            sse.emit_log(
+                task_id,
+                "warn",
+                &format!(
+                    "Reasoning effort '{requested}' is not supported by {model}; using {fallback}"
+                ),
+                None,
+            )
             .await;
+        }
 
         let tool_defs = tools::get_tool_definitions(!self.is_sub_agent);
         let tool_defs_json: Vec<Value> = tool_defs;
@@ -183,6 +224,7 @@ impl APIAgentRunner {
                     error: Some("Cancelled by user".into()),
                     summary: None,
                     changes_data: None,
+                    final_text: None,
                 });
             }
 
@@ -217,6 +259,7 @@ impl APIAgentRunner {
                     &model,
                     &messages,
                     Some(&tool_defs_json),
+                    applied_effort,
                     sse,
                     task_id,
                     self.cancel_token.clone(),
@@ -234,12 +277,23 @@ impl APIAgentRunner {
                         error: Some(err_msg),
                         summary: None,
                         changes_data: None,
+                        final_text: None,
                     });
                 }
             };
 
             // Update token tracking
             self.total_tokens = result.usage.total_tokens;
+
+            if result.finish_reason == "length" {
+                sse.emit_log(
+                    task_id,
+                    "warn",
+                    "Response hit the output token limit (finish_reason: length)",
+                    None,
+                )
+                .await;
+            }
 
             // Parse response — extract tool calls (JSON first, XML fallback)
             let tool_calls = self.parse_tool_calls(&result);
@@ -254,10 +308,12 @@ impl APIAgentRunner {
                 "role": "assistant",
                 "content": result.content,
             });
+            // MiniMax docs: keep the full assistant message, including its
+            // `reasoning_content`, in history so the reasoning chain stays continuous
+            // across tool calls. Streamed fragments are joined back into one string.
             if !result.reasoning_details.is_empty() {
-                assistant_msg["reasoning_details"] = serde_json::json!(
-                    result.reasoning_details.iter().map(|r| serde_json::json!({"text": r})).collect::<Vec<_>>()
-                );
+                assistant_msg["reasoning_content"] =
+                    serde_json::json!(result.reasoning_details.concat());
             }
             if !tool_calls.is_empty() {
                 assistant_msg["tool_calls"] = serde_json::json!(
@@ -344,18 +400,15 @@ impl APIAgentRunner {
             .rev()
             .find(|msg| msg.get("role").and_then(|r| r.as_str()) == Some("assistant"))
             .and_then(|msg| msg.get("content").and_then(|c| c.as_str()))
-            .map(|s| {
-                if s.len() > 500 {
-                    format!("{}...", &s[..500])
-                } else {
-                    s.to_string()
-                }
-            });
+            .map(|s| s.to_string());
 
+        // The last assistant message is already whole here, so it is the
+        // final text too.
         Ok(AgentRunResult {
             success: true,
             pr_url: None,
             error: None,
+            final_text: summary.clone(),
             summary,
             changes_data: None,
         })
@@ -463,7 +516,7 @@ impl APIAgentRunner {
         sse.emit_log(
             task_id,
             "info",
-            &format!("Spawning sub-agent (max_turns: {max_turns}): {}", &task[..task.len().min(100)]),
+            &format!("Spawning sub-agent (max_turns: {max_turns}): {}", truncate(task, 100)),
             None,
         )
         .await;
@@ -471,6 +524,7 @@ impl APIAgentRunner {
         let mut sub_runner = APIAgentRunner::new_sub_agent(
             &self.options.api_key,
             Some(model.to_string()),
+            self.options.effort.clone(),
             cwd.clone(),
             task_id.to_string(),
         );
@@ -507,6 +561,7 @@ impl APIAgentRunner {
                     // Strip reasoning from old assistant messages
                     if msg.get("role").and_then(|r| r.as_str()) == Some("assistant") {
                         if let Some(obj) = msg.as_object_mut() {
+                            obj.remove("reasoning_content");
                             obj.remove("reasoning_details");
                         }
                     }
@@ -515,14 +570,9 @@ impl APIAgentRunner {
                     if msg.get("role").and_then(|r| r.as_str()) == Some("tool") {
                         if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
                             if content.len() > 4000 {
-                                let end = content
-                                    .char_indices()
-                                    .nth(1500)
-                                    .map(|(idx, _)| idx)
-                                    .unwrap_or(content.len().min(1500));
                                 msg["content"] = serde_json::json!(format!(
                                     "{}...\n[truncated, originally {} chars]",
-                                    &content[..end],
+                                    truncate(content, 1500),
                                     content.len()
                                 ));
                             }
@@ -573,18 +623,14 @@ impl APIAgentRunner {
                 }
                 "assistant" => {
                     if let Some(obj) = msg.as_object_mut() {
+                        obj.remove("reasoning_content");
                         obj.remove("reasoning_details");
                     }
                     if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
                         if content.len() > 500 {
-                            let end = content
-                                .char_indices()
-                                .nth(200)
-                                .map(|(idx, _)| idx)
-                                .unwrap_or(200);
                             msg["content"] = serde_json::json!(format!(
                                 "{}...[compressed]",
-                                &content[..end]
+                                truncate(content, 200)
                             ));
                         }
                     }
@@ -615,7 +661,13 @@ impl APIAgentRunner {
                     .and_then(|t| serde_json::to_string(t).ok())
                     .map(|s| s.len())
                     .unwrap_or(0);
-                (content_len + tool_args_len) / 4
+                // Reasoning is sent back with recent assistant messages.
+                let reasoning_len = msg
+                    .get("reasoning_content")
+                    .and_then(|c| c.as_str())
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                (content_len + tool_args_len + reasoning_len) / 4
             })
             .sum()
     }
@@ -627,7 +679,7 @@ fn format_tool_summary(name: &str, args: &Value) -> String {
         "bash" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("...");
             let cmd_short = if cmd.len() > 60 {
-                format!("{}...", &cmd[..60])
+                format!("{}...", truncate(cmd, 60))
             } else {
                 cmd.to_string()
             };
@@ -652,7 +704,7 @@ fn format_tool_summary(name: &str, args: &Value) -> String {
         "sub_agent" => {
             let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("...");
             let short = if task.len() > 60 {
-                format!("{}...", &task[..60])
+                format!("{}...", truncate(task, 60))
             } else {
                 task.to_string()
             };
@@ -667,4 +719,50 @@ fn timestamp_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Byte 60 is inside a `ñ`.
+    #[test]
+    fn a_tool_summary_is_cut_between_letters() {
+        for (tool, arg, prefix) in [("bash", "command", "$ "), ("sub_agent", "task", "sub_agent: ")] {
+            let summary = |text: String| format_tool_summary(tool, &serde_json::json!({ arg: text }));
+            assert_eq!(summary(format!("a{}", "ñ".repeat(40))), format!("{prefix}a{}...", "ñ".repeat(29)));
+            assert_eq!(summary("a".repeat(70)), format!("{prefix}{}...", "a".repeat(60)));
+        }
+    }
+
+    /// Few characters of many bytes each, so that the cut is at a byte: 1500 and
+    /// 200 are inside a `—` here.
+    #[tokio::test]
+    async fn old_messages_are_cut_between_letters() {
+        let mut runner = APIAgentRunner::new(APIRunnerOptions {
+            entity_id: "task-1".into(),
+            agent_type: crate::agent::types::AgentType::MiniMax,
+            prompt: String::new(),
+            model: None,
+            effort: None,
+            cwd: std::env::temp_dir(),
+            api_key: String::new(),
+        });
+        let message = |role: &str, content: String| serde_json::json!({ "role": role, "content": content });
+        runner.history = vec![
+            message("system", String::new()),
+            message("tool", format!("a{}", "—".repeat(1400))),
+            message("assistant", format!("a{}", "—".repeat(190))),
+        ];
+        // The messages that are kept whole, long enough for the others to be compressed.
+        let recent = "a".repeat(COMPRESSION_THRESHOLD * 4 / MESSAGES_TO_KEEP);
+        runner.history.extend((0..MESSAGES_TO_KEEP).map(|_| message("user", recent.clone())));
+
+        let sent = runner.build_messages_for_api();
+        let tool = sent[1]["content"].as_str().unwrap();
+        assert!(tool.starts_with(&format!("a{}...", "—".repeat(499))), "{tool}");
+
+        runner.compress_history_if_needed().await;
+        assert_eq!(runner.history[2]["content"], format!("a{}...[compressed]", "—".repeat(66)));
+    }
 }

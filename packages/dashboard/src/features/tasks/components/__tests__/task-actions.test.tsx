@@ -37,6 +37,8 @@ vi.mock('../../hooks/use-task-actions', () => ({
     cleanupWorktree: mockCleanupWorktree,
     sendFeedback: mockSendFeedback,
   }),
+  // Not offered here: task-actions-merge-locally.test.tsx covers it
+  useMergeLocally: () => ({ info: undefined, merge: { mutate: vi.fn(), isPending: false } }),
 }))
 
 const mockStartTaskMutate = vi.fn()

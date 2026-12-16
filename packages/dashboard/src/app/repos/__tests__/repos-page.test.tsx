@@ -3,6 +3,7 @@ import { screen, waitFor } from '@/test/test-utils'
 import { renderWithProviders, userEvent } from '@/test/test-utils'
 import { http, HttpResponse } from 'msw'
 import { server } from '@/test/msw-server'
+import { createMockRepo } from '@/test/repo-fixture'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
 import ReposPage from '../page'
 
@@ -11,11 +12,13 @@ import ReposPage from '../page'
 // ---------------------------------------------------------------------------
 
 const mockNavigate = vi.fn()
+const { search } = vi.hoisted(() => ({ search: {} as { from?: string } }))
 
 vi.mock('@tanstack/react-router', () => ({
   useRouter: () => ({
     navigate: mockNavigate,
   }),
+  useSearch: () => search,
   Link: ({ children, ...props }: any) => <a {...props}>{children}</a>,
 }))
 
@@ -114,6 +117,7 @@ describe('ReposPage', () => {
 
   afterEach(() => {
     vi.clearAllMocks()
+    delete search.from
   })
 
   it('shows scanning spinner while loading', () => {
@@ -303,5 +307,44 @@ describe('ReposPage', () => {
     // Click again to deselect
     await user.click(repoCard)
     expect(continueBtn).toBeDisabled()
+  })
+
+  describe('where a choice goes', () => {
+    const registered = createMockRepo({ id: 'repo-a', name: 'registered-repo' })
+
+    const chooseRegistered = async () => {
+      server.use(http.get('*/api/repos', () => HttpResponse.json([registered])))
+      const user = userEvent.setup()
+      renderWithProviders(<ReposPage />)
+      await user.click(await screen.findByRole('button', { name: /registered-repo/ }))
+    }
+
+    it('to the board, also when a repo was already selected', async () => {
+      useRepoStore.getState().setSelectedRepoId('repo-b')
+      await chooseRegistered()
+
+      // "Cambiar repo" on the board: nothing moves until the user chooses.
+      expect(mockNavigate).toHaveBeenCalledTimes(1)
+      expect(mockNavigate).toHaveBeenCalledWith({ to: '/board' })
+      expect(useRepoStore.getState().selectedRepoId).toBe('repo-a')
+    })
+
+    it('back to the page that needed a repo', async () => {
+      search.from = '/specs/s1'
+      await chooseRegistered()
+
+      expect(mockNavigate).toHaveBeenCalledWith({ href: '/specs/s1' })
+    })
+
+    it('back to that page after adding a repo too', async () => {
+      search.from = '/diff/t1'
+      const user = userEvent.setup()
+      renderWithProviders(<ReposPage />)
+      await user.click(await screen.findByRole('button', { name: /project-alpha/ }))
+      await user.click(screen.getByRole('button', { name: /Continuar/i }))
+
+      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith({ href: '/diff/t1' }))
+      expect(useRepoStore.getState().selectedRepoId).toBe('new-repo-1')
+    })
   })
 })

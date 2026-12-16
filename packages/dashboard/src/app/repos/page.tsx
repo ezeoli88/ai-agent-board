@@ -2,14 +2,13 @@
 
 import { useState, useCallback, useMemo } from 'react'
 import { AlertTriangle, Check, FolderSearch, GitBranch, Loader2, HardDrive, ArrowRight, Plug } from 'lucide-react'
-import { useRouter, Link } from '@tanstack/react-router'
+import { useRouter, useSearch, Link } from '@tanstack/react-router'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { useLocalRepos, useAddLocalRepo } from '@/features/repos/hooks/use-local-repos'
 import { useRepos } from '@/features/repos/hooks/use-repos'
 import { useRepoStore } from '@/features/repos/stores/repo-store'
-import { apiClient } from '@/lib/api-client'
 import type { LocalRepository, Repository } from '@/features/repos/types'
 import { useSecretsStatus } from '@/features/setup/hooks/use-secrets-status'
 
@@ -18,11 +17,20 @@ function normalizePath(s: string): string {
   return s.replace(/\\/g, '/')
 }
 
+/**
+ * Grid compartido por las tarjetas de repos registrados y escaneados (deben verse identicos).
+ * 1 columna en mobile; 4 desde `lg` (1024px), donde el contenedor `max-w-4xl` ya ocupa su ancho completo.
+ */
+const REPO_GRID_CLASS = 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3'
+
 export default function ReposPage() {
   const router = useRouter()
 
+  // Set when the user was sent here from a page that needs a repo (checked by the route)
+  const { from: returnPath } = useSearch({ from: '/repos' })
+
   // Fetch already-registered repos from the API
-  const { data: registeredRepos } = useRepos()
+  const { data: registeredRepos, refetch: refetchRepos } = useRepos()
 
   // Scan local repos automatically
   const { data: localReposData, isLoading: isScanning, error: scanError } = useLocalRepos(true)
@@ -64,6 +72,12 @@ export default function ReposPage() {
     setSelectedPath((prev) => (prev === path ? null : path))
   }, [])
 
+  const openRepo = useCallback((repo: Repository) => {
+    setSelectedRepo(repo)
+    if (returnPath) router.navigate({ href: returnPath })
+    else router.navigate({ to: '/board' })
+  }, [setSelectedRepo, router, returnPath])
+
   const handleContinue = useCallback(async () => {
     const repo = allRepos.find((r) => r.path === selectedPath)
     if (!repo) return
@@ -71,8 +85,7 @@ export default function ReposPage() {
     // Si el repo ya esta registrado, seleccionarlo directamente sin POST
     const existingRepo = findRegisteredRepo(repo.path)
     if (existingRepo) {
-      setSelectedRepo(existingRepo)
-      router.navigate({ to: '/board' })
+      openRepo(existingRepo)
       return
     }
 
@@ -83,20 +96,16 @@ export default function ReposPage() {
         default_branch: repo.default_branch ?? repo.current_branch,
         remote_url: repo.remote_url,
       })
-      setSelectedRepo(created)
-      router.navigate({ to: '/board' })
+      openRepo(created)
     } catch {
-      // Repo might already exist (409) -- fetch existing and navigate
-      const repos = await apiClient.get<Repository[]>('/repos')
-      const existing = repos.find(
+      // Repo might already exist (409): the list here is out of date, so load it again
+      const { data: repos } = await refetchRepos()
+      const existing = repos?.find(
         (r) => normalizePath(r.url) === normalizePath(`file://${repo.path}`)
       )
-      if (existing) {
-        setSelectedRepo(existing)
-        router.navigate({ to: '/board' })
-      }
+      if (existing) openRepo(existing)
     }
-  }, [allRepos, selectedPath, findRegisteredRepo, addLocalRepo, setSelectedRepo, router])
+  }, [allRepos, selectedPath, findRegisteredRepo, addLocalRepo, openRepo, refetchRepos])
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-gradient-to-b from-background to-muted/20 p-4">
@@ -146,24 +155,18 @@ export default function ReposPage() {
               <Check className="size-4" />
               <span>{registeredRepos.length} repositorio(s) registrado(s)</span>
             </div>
-            <div className="grid grid-cols-4 gap-3">
+            <div className={REPO_GRID_CLASS}>
               {registeredRepos.map((repo) => (
                 <button
                   key={repo.id}
                   type="button"
-                  onClick={() => {
-                    setSelectedRepo(repo)
-                    router.navigate({ to: '/board' })
-                  }}
+                  onClick={() => openRepo(repo)}
                   className="relative rounded-lg border-2 border-primary/30 bg-primary/5 p-4 text-left transition-all hover:border-primary hover:bg-primary/10"
                 >
                   <FolderSearch className="size-5 text-primary mb-2" />
                   <p className="text-sm font-medium truncate">{repo.name}</p>
                   <div className="mt-2 flex items-center gap-1.5">
-                    <Badge variant="secondary" className="gap-1 text-xs">
-                      <GitBranch className="size-3" />
-                      {repo.default_branch}
-                    </Badge>
+                    <BranchBadge branch={repo.default_branch} />
                   </div>
                 </button>
               ))}
@@ -217,7 +220,7 @@ export default function ReposPage() {
             {/* All repos */}
             {allRepos.length > 0 && (
               <div>
-                <div className="grid grid-cols-4 gap-3">
+                <div className={REPO_GRID_CLASS}>
                   {allRepos.map((repo) => (
                     <RepoCard
                       key={repo.path}
@@ -261,6 +264,24 @@ export default function ReposPage() {
 }
 
 /**
+ * Badge de rama que nunca desborda su tarjeta.
+ *
+ * El `Badge` compartido usa `w-fit whitespace-nowrap shrink-0`, asi que con ramas largas
+ * (p.ej. `claude/agent-harness-design-K469W`) el texto se salia del borde de la tarjeta.
+ * Aqui lo acotamos al ancho del contenedor (`max-w-full min-w-0`) y truncamos solo el texto;
+ * el icono queda con `shrink-0` para que siempre se vea. El nombre completo sigue en el DOM
+ * (lectores de pantalla) y en `title` (tooltip al hacer hover).
+ */
+function BranchBadge({ branch }: { branch: string }) {
+  return (
+    <Badge variant="secondary" className="max-w-full min-w-0 gap-1 text-xs" title={branch}>
+      <GitBranch className="size-3 shrink-0" />
+      <span className="min-w-0 truncate">{branch}</span>
+    </Badge>
+  )
+}
+
+/**
  * Selectable repo card
  */
 interface RepoCardProps {
@@ -292,10 +313,7 @@ function RepoCard({ repo, isSelected, isRegistered, onToggle }: RepoCardProps) {
       <FolderSearch className={cn('size-5 mb-2', isRegistered ? 'text-primary' : 'text-muted-foreground')} />
       <p className="text-sm font-medium truncate pr-6">{repo.name}</p>
       <div className="mt-2 flex items-center gap-1.5 flex-wrap">
-        <Badge variant="secondary" className="gap-1 text-xs">
-          <GitBranch className="size-3" />
-          {repo.current_branch}
-        </Badge>
+        <BranchBadge branch={repo.current_branch} />
         {repo.language && (
           <Badge variant="outline" className="text-xs">
             {repo.language}

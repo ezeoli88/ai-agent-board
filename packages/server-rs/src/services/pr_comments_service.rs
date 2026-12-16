@@ -394,16 +394,12 @@ async fn poll_single_pr(
             AppError::Unauthorized("GitHub token not configured".into())
         })?;
 
-        // Parse owner/repo from URL
-        let re = regex_lite::Regex::new(r"github\.com[/:]([^/]+)/([^/\s.]+)").unwrap();
-        let caps = re.captures(&repo_url).ok_or_else(|| {
+        let (owner, repo) = github_service::parse_github_url(&repo_url).ok_or_else(|| {
             AppError::Validation(format!("Cannot parse GitHub URL: {repo_url}"))
         })?;
-        let owner = caps.get(1).unwrap().as_str();
-        let repo = caps.get(2).unwrap().as_str().trim_end_matches(".git");
 
         let comments =
-            github_service::get_pr_comments(token, owner, repo, pr_number, Some(&since)).await?;
+            github_service::get_pr_comments(token, &owner, &repo, pr_number, Some(&since)).await?;
 
         let prs = tracked_prs.read().await;
         if let Some(pr) = prs.get(task_id) {

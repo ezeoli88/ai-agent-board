@@ -11,13 +11,20 @@
 //! - Review: `get_changes`, `approve_changes`, `request_changes`
 //! - PR lifecycle: `mark_pr_merged`, `mark_pr_closed`
 //! - Status: `get_setup_status`
+//!
+//! Spec chain cards (`spec_task`, `spec_pr`) follow the same rules as in the
+//! task routes, through the same guard (`routes::tasks::guard_spec_task`).
 
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::error::AppError;
-use crate::models::task::TaskStatus;
+use crate::models::task::{Task, TaskKind, TaskStatus, UpdateTaskInput};
+use crate::routes::tasks::{
+    agent_takes_feedback, guard_spec_task, launch_agent, task_branch_name, user_chat_event, TaskAction,
+};
 use crate::services::task_service::{self, CreateTaskServiceInput};
+use crate::utils::agent_validation;
 use crate::AppState;
 
 // ============================================================================
@@ -101,11 +108,17 @@ pub fn tool_definitions() -> Value {
                         },
                         "agent_type": {
                             "type": "string",
-                            "description": "CLI agent type override (e.g. claude-code, codex, gemini)"
+                            "enum": ["claude-code", "codex", "copilot", "gemini", "minimax"],
+                            "description": "Agent that runs the task. Omit to use the default agent and model of Settings, or Claude Code when Settings has none that can run tasks. OpenRouter can't run tasks."
                         },
                         "agent_model": {
                             "type": "string",
-                            "description": "CLI agent model override"
+                            "description": "CLI agent model override (letters, digits and . _ : / [ ] -, max 128 chars). Omit to use the agent's default model."
+                        },
+                        "agent_effort": {
+                            "type": ["string", "null"],
+                            "enum": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", null],
+                            "description": "Reasoning effort override. Omit or null to use the agent's default. Values the selected model doesn't support are dropped (with a log warning) when the agent starts."
                         }
                     },
                     "required": ["repository_id", "user_input"]
@@ -176,11 +189,17 @@ pub fn tool_definitions() -> Value {
                         },
                         "agent_type": {
                             "type": "string",
-                            "description": "Agent type override"
+                            "enum": ["claude-code", "codex", "copilot", "gemini", "minimax"],
+                            "description": "Agent that runs the task. OpenRouter can't run tasks."
                         },
                         "agent_model": {
                             "type": "string",
-                            "description": "Agent model override"
+                            "description": "Agent model override (letters, digits and . _ : / [ ] -, max 128 chars)"
+                        },
+                        "agent_effort": {
+                            "type": ["string", "null"],
+                            "enum": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", null],
+                            "description": "Reasoning effort override. Pass null to reset to the agent's default; omit to leave unchanged."
                         }
                     },
                     "required": ["task_id"]
@@ -234,7 +253,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "send_feedback",
-                "description": "Send feedback or a message to the agent working on a task. If the agent is running, the message is delivered directly. If the task is in 'plan_review', this approves the plan.",
+                "description": "Send feedback or a message to the agent working on a task. If the agent is running, the message is delivered directly, or refused, with what to do instead, if that agent can't take messages while it works. If the task is in 'plan_review', this approves the plan. It is also the only way to run a 'canceled' task again.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -266,7 +285,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "cancel_task",
-                "description": "Cancel the agent execution for a task. If the agent is running, kills the process. If the agent already exited but the task is stuck in an active status, resets to 'canceled'.",
+                "description": "Cancel the agent execution for a task. If the agent is running, kills the process. If the agent already exited but the task is stuck in an active status, resets to 'canceled'. The task is then 'canceled': start_task and execute_task refuse it, and only send_feedback runs it again.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -280,7 +299,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "get_changes",
-                "description": "Get the files changed by the agent for a task. Returns a list of changed files with their diff content. Falls back to persisted changes data.",
+                "description": "Get the files changed by the agent for a task, with their diff. Returns what the task's runs stored, or what its worktree holds now: while the agent works, and after a run failed or was canceled.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -294,7 +313,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "approve_changes",
-                "description": "Approve the agent's code changes and create a Pull Request. Only valid when the task is in 'awaiting_review' or 'review' status.",
+                "description": "Approve the agent's code changes and create a Pull Request. Only valid when the task is in 'awaiting_review' or 'review' status. When a spec's PR conflicts with its base branch, nothing is pushed and the result has status 'merge_conflicts', the files and what to do next.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -439,6 +458,32 @@ fn tool_error(message: &str) -> Value {
 fn tool_app_error(context: &str, err: AppError) -> Value {
     warn!(%err, context = context, "MCP tool error");
     tool_error(&format!("{context}: {err}"))
+}
+
+/// Loads a task for a tool and checks it with [`guard_spec_task`]: the error
+/// result when it is missing or refused.
+async fn load_guarded(state: &AppState, context: &str, task_id: &str, action: TaskAction) -> Result<Task, Value> {
+    let tid = task_id.to_string();
+    let task = state
+        .db
+        .call(move |conn| task_service::get_task_by_id(conn, &tid))
+        .await
+        .map_err(|e| tool_app_error(context, e))?;
+    guard_spec_task(&task, action).map_err(|e| tool_app_error(context, e))?;
+    Ok(task)
+}
+
+/// Reads an optional, nullable string argument.
+///
+/// Returns `Ok(None)` when absent, `Ok(Some(None))` for an explicit `null`,
+/// `Ok(Some(Some(s)))` for a string, and `Err` for any other JSON type.
+fn parse_nullable_string_arg(args: &Value, key: &str) -> Result<Option<Option<String>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(format!("Invalid parameter {key}: expected a string or null")),
+    }
 }
 
 
@@ -588,6 +633,18 @@ async fn handle_create_task(state: &AppState, args: Value) -> Value {
         return tool_error("Missing required parameters: repository_id, user_input");
     }
 
+    let agent_model = args["agent_model"].as_str().map(String::from);
+    let agent_effort = match parse_nullable_string_arg(&args, "agent_effort") {
+        Ok(v) => v.flatten(),
+        Err(msg) => return tool_error(&msg),
+    };
+    let agent_type = args["agent_type"].as_str().map(String::from);
+    if let Err(e) = agent_validation::task_agent_type(agent_type.as_deref()).and_then(|_| {
+        agent_validation::validate_agent_config(agent_model.as_deref(), agent_effort.as_deref())
+    }) {
+        return tool_app_error("Error creating task", e);
+    }
+
     let input = CreateTaskServiceInput {
         repository_id,
         user_input,
@@ -603,8 +660,10 @@ async fn handle_create_task(state: &AppState, args: Value) -> Value {
                     .collect()
             }),
         build_command: args["build_command"].as_str().map(String::from),
-        agent_type: args["agent_type"].as_str().map(String::from),
-        agent_model: args["agent_model"].as_str().map(String::from),
+        agent_type,
+        agent_model,
+        agent_effort,
+        spec_id: args["spec_id"].as_str().map(String::from),
     };
 
     let result = state
@@ -721,12 +780,30 @@ async fn handle_update_task(state: &AppState, args: Value) -> Value {
     if let Some(model) = args["agent_model"].as_str() {
         update.agent_model = Some(Some(model.to_string()));
     }
+    match parse_nullable_string_arg(&args, "agent_effort") {
+        Ok(Some(effort)) => update.agent_effort = Some(effort),
+        Ok(None) => {}
+        Err(msg) => return tool_error(&msg),
+    }
+    if let Err(e) = agent_validation::task_agent_type(update.agent_type.as_ref().and_then(|a| a.as_deref()))
+        .and_then(|_| {
+            agent_validation::validate_agent_config(
+                update.agent_model.as_ref().and_then(|m| m.as_deref()),
+                update.agent_effort.as_ref().and_then(|e| e.as_deref()),
+            )
+        })
+    {
+        return tool_app_error("Error updating task", e);
+    }
     if let Some(files) = args["context_files"].as_array() {
         let files_vec: Vec<String> = files
             .iter()
             .filter_map(|v| v.as_str().map(String::from))
             .collect();
         update.context_files = Some(files_vec);
+    }
+    if let Err(refused) = load_guarded(state, "Error updating task", &task_id, TaskAction::Update).await {
+        return refused;
     }
 
     let tid = task_id.clone();
@@ -763,10 +840,9 @@ async fn handle_start_task(state: &AppState, args: Value) -> Value {
     };
 
     // Load task
-    let tid = task_id.clone();
-    let task = match state.db.call(move |conn| task_service::get_task_by_id(conn, &tid)).await {
+    let task = match load_guarded(state, "start_task", &task_id, TaskAction::Run).await {
         Ok(t) => t,
-        Err(e) => return tool_app_error("start_task", e),
+        Err(refused) => return refused,
     };
 
     // Validate status
@@ -777,57 +853,14 @@ async fn handle_start_task(state: &AppState, args: Value) -> Value {
         ));
     }
 
-    // Generate branch name
-    let title_slug: String = task.title.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    let title_slug = &title_slug[..title_slug.len().min(40)];
-    let task_suffix = &task_id[..task_id.len().min(8)];
-    let branch_name = format!("feature/{title_slug}-{task_suffix}");
-
-    let is_retry = task.status == TaskStatus::Failed;
-
-    // Update task
-    let tid = task_id.clone();
-    let branch_clone = branch_name.clone();
-    if let Err(e) = state.db.call(move |conn| {
-        task_service::update_task(conn, &tid, &crate::models::task::UpdateTaskInput {
-            branch_name: Some(Some(branch_clone)),
-            status: Some(TaskStatus::Planning),
-            error: if is_retry { Some(None) } else { None },
-            ..Default::default()
-        })
-    }).await {
+    // Update task and start agent in background
+    let update = UpdateTaskInput {
+        branch_name: Some(Some(task_branch_name(&task))),
+        ..Default::default()
+    };
+    if let Err(e) = launch_agent(state, &task, update, None).await {
         return tool_app_error("start_task", e);
     }
-
-    state.sse_emitter.emit_status(&task_id, "planning").await;
-
-    // Start agent in background
-    let state_clone = state.clone();
-    let id_clone = task_id.clone();
-    let task_clone = task.clone();
-    tokio::spawn(async move {
-        if let Err(e) = crate::routes::tasks::start_agent_for_task(&state_clone, &id_clone, &task_clone).await {
-            warn!(task_id = %id_clone, error = %e, "Failed to start agent (MCP)");
-            let tid = id_clone.clone();
-            let err_msg = e.to_string();
-            let _ = state_clone.db.call(move |conn| {
-                task_service::update_task(conn, &tid, &crate::models::task::UpdateTaskInput {
-                    status: Some(TaskStatus::Failed),
-                    error: Some(Some(err_msg)),
-                    ..Default::default()
-                })
-            }).await;
-            state_clone.sse_emitter.emit_status(&id_clone, "failed").await;
-            state_clone.sse_emitter.emit_error(&id_clone, &e.to_string()).await;
-        }
-    });
 
     state.data_emitter.emit_change("task", "updated", Some(&task_id));
     info!(id = %task_id, "start_task (MCP)");
@@ -844,14 +877,9 @@ async fn handle_execute_task(state: &AppState, args: Value) -> Value {
     };
 
     // Load task
-    let tid = task_id.clone();
-    let task = match state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &tid))
-        .await
-    {
+    let task = match load_guarded(state, "execute_task", &task_id, TaskAction::Run).await {
         Ok(t) => t,
-        Err(e) => return tool_app_error("execute_task", e),
+        Err(refused) => return refused,
     };
 
     // Validate status
@@ -868,69 +896,12 @@ async fn handle_execute_task(state: &AppState, args: Value) -> Value {
         ));
     }
 
-    let is_retry = task.status == TaskStatus::Failed;
     let is_resume = task.status == TaskStatus::ChangesRequested;
 
-    // Update status to planning synchronously + clear error on retry
-    let tid = task_id.clone();
-    if let Err(e) = state
-        .db
-        .call(move |conn| {
-            task_service::update_task(
-                conn,
-                &tid,
-                &crate::models::task::UpdateTaskInput {
-                    status: Some(TaskStatus::Planning),
-                    error: if is_retry { Some(None) } else { None },
-                    ..Default::default()
-                },
-            )
-        })
-        .await
-    {
+    // Update status to planning synchronously, and start agent in background
+    if let Err(e) = launch_agent(state, &task, UpdateTaskInput::default(), None).await {
         return tool_app_error("execute_task", e);
     }
-
-    state.sse_emitter.emit_status(&task_id, "planning").await;
-
-    // Start agent in background
-    let state_clone = state.clone();
-    let id_clone = task_id.clone();
-    let task_clone = task.clone();
-    tokio::spawn(async move {
-        if let Err(e) =
-            crate::routes::tasks::start_agent_for_task(&state_clone, &id_clone, &task_clone).await
-        {
-            warn!(task_id = %id_clone, error = %e, "Failed to start agent (MCP execute_task)");
-            let tid = id_clone.clone();
-            let err_msg = e.to_string();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    task_service::update_task(
-                        conn,
-                        &tid,
-                        &crate::models::task::UpdateTaskInput {
-                            status: Some(TaskStatus::Failed),
-                            error: Some(Some(err_msg)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_status(&id_clone, "failed")
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_error(&id_clone, &e.to_string())
-                .await;
-            state_clone
-                .data_emitter
-                .emit_change("task", "updated", Some(&id_clone));
-        }
-    });
 
     state
         .data_emitter
@@ -953,6 +924,9 @@ async fn handle_approve_spec(state: &AppState, args: Value) -> Value {
     };
 
     let final_spec = args["final_spec"].as_str().map(String::from);
+    if let Err(refused) = load_guarded(state, "Error approving spec", &task_id, TaskAction::Run).await {
+        return refused;
+    }
 
     let result = state
         .db
@@ -1004,13 +978,32 @@ async fn handle_send_feedback(state: &AppState, args: Value) -> Value {
     };
 
     // If agent is running, send feedback directly
-    if state.agent_service.is_running(&task_id).await {
+    let running = match agent_takes_feedback(state, &task_id).await {
+        Ok(running) => running,
+        Err(e) => return tool_app_error("send_feedback", e),
+    };
+    if running {
         let _ = state.agent_service.send_feedback(&task_id, &message).await;
         state
             .data_emitter
             .emit_change("task", "updated", Some(&task_id));
         info!(id = %task_id, "send_feedback direct (MCP)");
         return tool_result(&json!({ "status": "feedback_sent" }));
+    }
+
+    // Agent is NOT running: a spec chain card takes it only as the PR card's
+    // change request.
+    if let Err(e) = guard_spec_task(&task, TaskAction::Feedback { running: false }) {
+        return tool_app_error("send_feedback", e);
+    }
+    if task.kind == TaskKind::SpecPr {
+        return match crate::routes::spec_chain::request_pr_changes(state, &task, &message).await {
+            Ok(()) => {
+                info!(id = %task_id, "send_feedback change request (MCP)");
+                tool_result(&crate::routes::tasks::changes_requested_body())
+            }
+            Err(e) => tool_app_error("send_feedback", e),
+        };
     }
 
     // Agent is NOT running — check if task is in a terminal/draft state
@@ -1025,82 +1018,12 @@ async fn handle_send_feedback(state: &AppState, args: Value) -> Value {
     // plan_review: approve the plan
     if task.status == TaskStatus::PlanReview {
         // Store user message in SSE history
-        state
-            .sse_emitter
-            .store_event(
-                &task_id,
-                crate::utils::SSEEvent {
-                    event_type: crate::utils::SSEEventType::ChatMessage,
-                    data: json!({
-                        "id": uuid::Uuid::new_v4().to_string(),
-                        "role": "user",
-                        "message": message,
-                        "timestamp": chrono::Utc::now().to_rfc3339(),
-                    }),
-                },
-            )
-            .await;
+        state.sse_emitter.store_event(&task_id, user_chat_event(&message)).await;
 
         // Approve plan = resume agent
-        let tid = task_id.clone();
-        if let Err(e) = state
-            .db
-            .call(move |conn| {
-                task_service::update_task(
-                    conn,
-                    &tid,
-                    &crate::models::task::UpdateTaskInput {
-                        status: Some(TaskStatus::Planning),
-                        ..Default::default()
-                    },
-                )
-            })
-            .await
-        {
+        if let Err(e) = launch_agent(state, &task, UpdateTaskInput::default(), Some(message)).await {
             return tool_app_error("send_feedback (plan_approve)", e);
         }
-        state
-            .sse_emitter
-            .emit_status(&task_id, "planning")
-            .await;
-
-        // Resume agent in background
-        let state_clone = state.clone();
-        let id_clone = task_id.clone();
-        let task_clone = task.clone();
-        let msg = message.clone();
-        tokio::spawn(async move {
-            if let Err(e) =
-                crate::routes::tasks::resume_agent_for_task(&state_clone, &id_clone, &task_clone, &msg)
-                    .await
-            {
-                warn!(task_id = %id_clone, error = %e, "Failed to resume agent (MCP send_feedback plan)");
-                let tid = id_clone.clone();
-                let err_msg = e.to_string();
-                let _ = state_clone
-                    .db
-                    .call(move |conn| {
-                        task_service::update_task(
-                            conn,
-                            &tid,
-                            &crate::models::task::UpdateTaskInput {
-                                status: Some(TaskStatus::Failed),
-                                error: Some(Some(err_msg)),
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .await;
-                state_clone
-                    .sse_emitter
-                    .emit_status(&id_clone, "failed")
-                    .await;
-                state_clone
-                    .sse_emitter
-                    .emit_error(&id_clone, &e.to_string())
-                    .await;
-            }
-        });
 
         state
             .data_emitter
@@ -1113,78 +1036,11 @@ async fn handle_send_feedback(state: &AppState, args: Value) -> Value {
     }
 
     // Otherwise: store message and resume agent
-    state
-        .sse_emitter
-        .store_event(
-            &task_id,
-            crate::utils::SSEEvent {
-                event_type: crate::utils::SSEEventType::ChatMessage,
-                data: json!({
-                    "id": uuid::Uuid::new_v4().to_string(),
-                    "role": "user",
-                    "message": message,
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
-                }),
-            },
-        )
-        .await;
+    state.sse_emitter.store_event(&task_id, user_chat_event(&message)).await;
 
-    let tid = task_id.clone();
-    let _ = state
-        .db
-        .call(move |conn| {
-            task_service::update_task(
-                conn,
-                &tid,
-                &crate::models::task::UpdateTaskInput {
-                    status: Some(TaskStatus::Planning),
-                    ..Default::default()
-                },
-            )
-        })
-        .await;
-    state
-        .sse_emitter
-        .emit_status(&task_id, "planning")
-        .await;
-
-    // Resume agent in background
-    let state_clone = state.clone();
-    let id_clone = task_id.clone();
-    let task_clone = task.clone();
-    let msg = message.clone();
-    tokio::spawn(async move {
-        if let Err(e) =
-            crate::routes::tasks::resume_agent_for_task(&state_clone, &id_clone, &task_clone, &msg)
-                .await
-        {
-            warn!(task_id = %id_clone, error = %e, "Failed to resume agent (MCP send_feedback)");
-            let tid = id_clone.clone();
-            let err_msg = e.to_string();
-            let _ = state_clone
-                .db
-                .call(move |conn| {
-                    task_service::update_task(
-                        conn,
-                        &tid,
-                        &crate::models::task::UpdateTaskInput {
-                            status: Some(TaskStatus::Failed),
-                            error: Some(Some(err_msg)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_status(&id_clone, "failed")
-                .await;
-            state_clone
-                .sse_emitter
-                .emit_error(&id_clone, &e.to_string())
-                .await;
-        }
-    });
+    if let Err(e) = launch_agent(state, &task, UpdateTaskInput::default(), Some(message)).await {
+        return tool_app_error("send_feedback", e);
+    }
 
     state
         .data_emitter
@@ -1204,13 +1060,8 @@ async fn handle_extend_task_timeout(state: &AppState, args: Value) -> Value {
     };
 
     // Verify task exists
-    let tid = task_id.clone();
-    if let Err(e) = state
-        .db
-        .call(move |conn| task_service::get_task_by_id(conn, &tid))
-        .await
-    {
-        return tool_app_error("extend_task_timeout", e);
+    if let Err(refused) = load_guarded(state, "extend_task_timeout", &task_id, TaskAction::Run).await {
+        return refused;
     }
 
     if !state.agent_service.is_running(&task_id).await {
@@ -1251,17 +1102,18 @@ async fn handle_cancel_task(state: &AppState, args: Value) -> Value {
         Err(e) => return tool_app_error("cancel_task", e),
     };
 
-    // If agent is running, cancel it
-    if state.agent_service.is_running(&task_id).await {
-        let _ = state.agent_service.cancel_agent(&task_id).await;
-        state
-            .data_emitter
-            .emit_change("task", "updated", Some(&task_id));
-        info!(id = %task_id, "cancel_task (MCP)");
-        return tool_result(&json!({ "status": "canceled" }));
+    // A spec chain card only has its running agent stopped.
+    if task.kind != TaskKind::Standard {
+        return match crate::routes::tasks::cancel_chain_run(state, &task).await {
+            Ok(body) => {
+                info!(id = %task_id, "cancel_task spec chain run (MCP)");
+                tool_result(&body)
+            }
+            Err(e) => tool_app_error("cancel_task", e),
+        };
     }
 
-    // Agent not running but task is stuck in an active status
+    // Nothing to cancel unless its agent runs or the task is in an active status
     let active_statuses = [
         "planning",
         "in_progress",
@@ -1271,33 +1123,14 @@ async fn handle_cancel_task(state: &AppState, args: Value) -> Value {
         "awaiting_review",
         "merge_conflicts",
     ];
-    if active_statuses.contains(&task.status.as_str()) {
-        let tid = task_id.clone();
-        let _ = state
-            .db
-            .call(move |conn| {
-                task_service::update_task(
-                    conn,
-                    &tid,
-                    &crate::models::task::UpdateTaskInput {
-                        status: Some(TaskStatus::Canceled),
-                        error: Some(Some(
-                            "Task canceled by user (agent not running)".to_string(),
-                        )),
-                        ..Default::default()
-                    },
-                )
-            })
-            .await;
-        state
-            .sse_emitter
-            .emit_status(&task_id, "canceled")
-            .await;
-        state
-            .data_emitter
-            .emit_change("task", "updated", Some(&task_id));
-        info!(id = %task_id, "cancel_task stuck (MCP)");
-        return tool_result(&json!({ "status": "canceled" }));
+    if state.agent_service.is_running(&task_id).await || active_statuses.contains(&task.status.as_str()) {
+        return match crate::routes::tasks::cancel_standard_task(state, &task_id).await {
+            Ok(body) => {
+                info!(id = %task_id, "cancel_task (MCP)");
+                tool_result(&body)
+            }
+            Err(e) => tool_app_error("cancel_task", e),
+        };
     }
 
     tool_error("No agent is currently running for this task. Use get_task to check current task status.")
@@ -1307,40 +1140,30 @@ async fn handle_cancel_task(state: &AppState, args: Value) -> Value {
 // Review tools
 // ============================================================================
 
-/// `get_changes` - Get persisted changes/diff data for a task.
+/// `get_changes` - The changes of a task, as the dashboard's Changes tab shows
+/// them: what its runs stored, else what its worktree holds now.
 async fn handle_get_changes(state: &AppState, args: Value) -> Value {
     let task_id = match args["task_id"].as_str() {
         Some(id) => id.to_string(),
         None => return tool_error("Missing required parameter: task_id"),
     };
 
-    let result = state
+    let task = match state
         .db
-        .call(move |conn| {
-            let task = task_service::get_task_by_id(conn, &task_id)?;
+        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
+        .await
+    {
+        Ok(task) => task,
+        Err(e) => return tool_app_error("Error getting changes", e),
+    };
 
-            // Try to parse persisted changes_data
-            if let Some(ref changes_json) = task.changes_data {
-                match serde_json::from_str::<Value>(changes_json) {
-                    Ok(data) => return Ok(data),
-                    Err(_) => {
-                        warn!(task_id = %task_id, "Failed to parse persisted changes_data");
-                    }
-                }
-            }
-
-            // No changes available
-            Ok(json!({
-                "error": "no_changes_available",
-                "message": "No worktree or persisted changes found for this task.",
-                "hint": "The agent may still be working. Use get_task to check status."
-            }))
-        })
-        .await;
-
-    match result {
-        Ok(data) => tool_result(&data),
-        Err(e) => tool_app_error("Error getting changes", e),
+    match crate::routes::tasks::task_changes(state, &task).await {
+        Some(changes) => tool_result(&changes),
+        None => tool_result(&json!({
+            "error": "no_changes_available",
+            "message": "The task's worktree has no changes, and no run of it stored any.",
+            "hint": "If the agent is still starting, try again later. Use get_task to check status."
+        })),
     }
 }
 
@@ -1352,11 +1175,19 @@ async fn handle_approve_changes(state: &AppState, args: Value) -> Value {
     };
 
     // Load task
-    let tid = task_id.clone();
-    let task = match state.db.call(move |conn| task_service::get_task_by_id(conn, &tid)).await {
+    let task = match load_guarded(state, "approve_changes", &task_id, TaskAction::Approve).await {
         Ok(t) => t,
-        Err(e) => return tool_app_error("approve_changes", e),
+        Err(refused) => return refused,
     };
+    if task.kind == TaskKind::SpecPr {
+        return match crate::routes::tasks::create_spec_pr(state, task).await {
+            Ok(body) => {
+                info!(id = %task_id, "approve_changes spec PR (MCP)");
+                tool_result(&body.0)
+            }
+            Err(e) => tool_app_error("approve_changes", e),
+        };
+    }
 
     // Validate status
     if task.status != TaskStatus::AwaitingReview && task.status != TaskStatus::Review {
@@ -1399,7 +1230,11 @@ async fn handle_request_changes(state: &AppState, args: Value) -> Value {
         Some(f) if !f.is_empty() => f.to_string(),
         _ => return tool_error("Missing required parameter: feedback"),
     };
+    if let Err(refused) = load_guarded(state, "Error requesting changes", &task_id, TaskAction::RequestChanges).await {
+        return refused;
+    }
 
+    let error = feedback.clone();
     let result = state
         .db
         .call(move |conn| {
@@ -1417,7 +1252,7 @@ async fn handle_request_changes(state: &AppState, args: Value) -> Value {
 
             let update = crate::models::task::UpdateTaskInput {
                 status: Some(TaskStatus::ChangesRequested),
-                error: Some(Some(feedback)),
+                error: Some(Some(error)),
                 ..Default::default()
             };
 
@@ -1431,6 +1266,7 @@ async fn handle_request_changes(state: &AppState, args: Value) -> Value {
     match result {
         Ok(data) => {
             if let Some(id) = data["id"].as_str() {
+                state.sse_emitter.emit_chat_message(id, "user", &feedback).await;
                 state
                     .data_emitter
                     .emit_change("task", "updated", Some(id));
@@ -1461,8 +1297,14 @@ async fn handle_delete_task(state: &AppState, args: Value) -> Value {
         crate::services::task_service::get_task_by_id(conn, &tid)
     }).await;
 
-    if let Err(e) = &task {
-        return tool_app_error("delete_task", AppError::NotFound(format!("Task not found (id: {task_id}): {e}")));
+    let task = match task {
+        Ok(task) => task,
+        Err(e) => {
+            return tool_app_error("delete_task", AppError::NotFound(format!("Task not found (id: {task_id}): {e}")));
+        }
+    };
+    if let Err(e) = crate::routes::tasks::guard_delete(state, &task).await {
+        return tool_app_error("delete_task", e);
     }
 
     // Cancel running agent if any
@@ -1472,21 +1314,22 @@ async fn handle_delete_task(state: &AppState, args: Value) -> Value {
     }
 
     // Delete task
-    let tid = task_id.clone();
-    let delete_result = state.db.call(move |conn| {
-        crate::services::task_service::delete_task(conn, &tid)
-    }).await;
+    match crate::routes::tasks::delete_task_row(state, &task_id).await {
+        Ok(unlinked_specs) => {
+            for spec_id in &unlinked_specs {
+                state.data_emitter.emit_change("spec", "updated", Some(spec_id));
+            }
 
-    match delete_result {
-        Ok(_) => {
-            // Fire-and-forget worktree cleanup
-            let git_service = std::sync::Arc::clone(&state.git_service);
-            let tid = task_id.clone();
-            tokio::spawn(async move {
-                if let Ok(true) = git_service.worktree_exists(&tid).await {
-                    let _ = git_service.cleanup_worktree(&tid, true).await;
-                }
-            });
+            // Fire-and-forget worktree cleanup (spec chain cards never have one)
+            if task.kind == TaskKind::Standard {
+                let git_service = std::sync::Arc::clone(&state.git_service);
+                let tid = task_id.clone();
+                tokio::spawn(async move {
+                    if let Ok(true) = git_service.worktree_exists(&tid).await {
+                        let _ = git_service.cleanup_worktree(&tid, true).await;
+                    }
+                });
+            }
 
             state.data_emitter.emit_change("task", "deleted", Some(&task_id));
             info!(id = %task_id, "delete_task (MCP)");
@@ -1496,32 +1339,24 @@ async fn handle_delete_task(state: &AppState, args: Value) -> Value {
     }
 }
 
-/// `mark_pr_merged` / `mark_pr_closed` - Update task status directly.
+/// `mark_pr_merged` / `mark_pr_closed` - Update task status directly (a spec
+/// PR card also closes its spec), as the pr-merged / pr-closed routes do.
 async fn handle_pr_lifecycle(state: &AppState, args: Value, action: &str) -> Value {
     let task_id = match args.get("task_id").and_then(|v| v.as_str()) {
         Some(id) => id.to_string(),
         None => return tool_error("task_id is required"),
     };
 
-    let (new_status, status_str, message) = match action {
-        "pr-merged" => (TaskStatus::Done, "done", "PR marked as merged."),
-        "pr-closed" => (TaskStatus::Canceled, "canceled", "PR marked as closed."),
+    let merged = match action {
+        "pr-merged" => true,
+        "pr-closed" => false,
         _ => return tool_error(&format!("Unknown action: {action}")),
     };
 
-    let tid = task_id.clone();
-    let result = state.db.call(move |conn| {
-        task_service::update_task(conn, &tid, &crate::models::task::UpdateTaskInput {
-            status: Some(new_status),
-            ..Default::default()
-        })
-    }).await;
-
-    match result {
-        Ok(_) => {
-            state.data_emitter.emit_change("task", "updated", Some(&task_id));
+    match crate::routes::tasks::mark_pr_outcome(state, &task_id, merged).await {
+        Ok(body) => {
             info!(id = %task_id, action = action, "pr_lifecycle (MCP)");
-            tool_result(&json!({ "status": status_str, "message": message }))
+            tool_result(&body)
         }
         Err(e) => tool_app_error(action, e),
     }

@@ -146,8 +146,8 @@ export function PatternSuggestion({ task }: PatternSuggestionProps) {
         <CollapsibleContent>
           <CardContent className="pt-0 space-y-4">
             <p className="text-sm text-muted-foreground">
-              Changes were requested on this PR. Would you like to save a pattern so the
-              PM Agent remembers this for future tasks?
+              Changes were requested on this PR. Would you like to save a pattern
+              for this repository so it is remembered for future tasks?
             </p>
 
             {/* Show PR comments for context */}
@@ -203,7 +203,7 @@ export function PatternSuggestion({ task }: PatternSuggestionProps) {
                 className="min-h-[80px] resize-none"
               />
               <p className="text-xs text-muted-foreground">
-                This pattern will be included in future spec generation prompts for this repository.
+                This pattern is saved with this repository for future tasks.
               </p>
             </div>
 

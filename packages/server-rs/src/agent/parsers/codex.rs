@@ -28,23 +28,7 @@ pub async fn parse(line: &str, emitter: &SSEEmitter, task_id: &str) {
         match item_type {
             // Agent messages -- show text content
             "agent_message" | "message" => {
-                let text = item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .or_else(|| {
-                        item.get("content")
-                            .and_then(Value::as_array)
-                            .map(|blocks| {
-                                blocks
-                                    .iter()
-                                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join("")
-                            })
-                    });
-
-                if let Some(text) = text {
+                if let Some(text) = agent_message_text(item) {
                     if !text.is_empty() {
                         emit_log(emitter, task_id, "info", &format!("Agent: {}", truncate(&text, 1000))).await;
                         emit_chat_message(emitter, task_id, "assistant", &text).await;
@@ -175,6 +159,44 @@ pub async fn parse(line: &str, emitter: &SSEEmitter, task_id: &str) {
     } else if !event_type.is_empty() {
         debug!(task_id, "Codex event ({event_type}): {}", truncate(line, 200));
     }
+}
+
+/// Text of an agent message item (`item.type` `agent_message` or `message`):
+/// its `text`, or the `text` of its `content` blocks joined.
+fn agent_message_text(item: &Value) -> Option<String> {
+    item.get("text")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| {
+            item.get("content").and_then(Value::as_array).map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+        })
+}
+
+/// The agent's final text in Codex `exec --json` output: the text of the last
+/// `item.started` / `item.completed` event whose item is an agent message
+/// (the events [`parse`] shows as agent text), as a plain string, so a block
+/// the agent wrote inside it is no longer JSON-escaped. `None` if there is no
+/// non-blank agent message.
+pub fn final_agent_message(output: &str) -> Option<String> {
+    output.lines().rev().find_map(|line| {
+        let event: Value = serde_json::from_str(line.trim()).ok()?;
+        let event_type = event.get("type").and_then(Value::as_str)?;
+        if event_type != "item.completed" && event_type != "item.started" {
+            return None;
+        }
+        let item = event.get("item")?;
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if !matches!(item_type, "agent_message" | "message") {
+            return None;
+        }
+        agent_message_text(item).filter(|text| !text.trim().is_empty())
+    })
 }
 
 /// Extracts a key parameter value from tool arguments for display.

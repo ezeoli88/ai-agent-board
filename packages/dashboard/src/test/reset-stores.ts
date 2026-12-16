@@ -2,9 +2,11 @@ import { useRepoStore } from '../features/repos/stores/repo-store';
 import { usePreferencesStore } from '../features/settings/stores/preferences-store';
 import { useSetupStore } from '../features/setup/stores/setup-store';
 import { useTaskUIStore } from '../features/tasks/stores/task-ui-store';
+import { useDraftStore } from '../stores/draft-store';
 import { useLayoutStore } from '../stores/layout-store';
 
 const PERSISTED_STORAGE_KEYS = [
+  'dash-agent-repo',
   'dash-agent-preferences',
   'dash-agent-task-ui',
   'layout-storage',
@@ -22,7 +24,13 @@ export function resetAllStores() {
   }
   window.sessionStorage.clear();
 
-  useRepoStore.getState().reset();
+  useRepoStore.setState({
+    selectedRepoId: null,
+    selectedRepo: null,
+    isAddDialogOpen: false,
+    isConfigDialogOpen: false,
+    configRepoId: null,
+  });
   usePreferencesStore.getState().resetPreferences();
   useSetupStore.getState().resetSetup();
 
@@ -37,7 +45,11 @@ export function resetAllStores() {
     drawerTaskId: null,
     lastAgentType: null,
     lastAgentModel: null,
+    lastAgentEffort: null,
+    lastAgentChoices: {},
   });
+
+  useDraftStore.setState({ texts: {}, files: {} });
 
   useLayoutStore.setState({
     isSidebarCollapsed: false,

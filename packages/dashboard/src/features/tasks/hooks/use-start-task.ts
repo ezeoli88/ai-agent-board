@@ -1,7 +1,7 @@
 'use client'
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { taskKeys } from './query-keys'
+import { invalidateTask } from './invalidate-task'
 import { apiClient } from '@/lib/api-client'
 import { toast } from 'sonner'
 
@@ -14,8 +14,7 @@ export function useStartTask() {
     },
     onSuccess: (_, taskId) => {
       toast.success('Task started')
-      queryClient.invalidateQueries({ queryKey: taskKeys.detail(taskId) })
-      queryClient.invalidateQueries({ queryKey: taskKeys.lists() })
+      void invalidateTask(queryClient, taskId)
     },
     onError: (error: Error) => {
       toast.error(`Failed to start task: ${error.message}`)

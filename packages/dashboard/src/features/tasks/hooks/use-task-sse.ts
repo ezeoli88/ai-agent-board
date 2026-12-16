@@ -4,8 +4,11 @@ import { useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'r
 import { useQueryClient } from '@tanstack/react-query'
 import { generateId } from '@/lib/utils'
 import { getAuthToken } from '@/lib/auth'
-import { taskKeys } from './query-keys'
+import { refreshTaskChange } from './invalidate-task'
+import { setStreamLost } from './stream-connection'
 import { useTaskUIStore } from '../stores/task-ui-store'
+import { isCancelMessage } from '../utils/cancellation'
+import { isTerminalStatus } from '../types'
 import type {
   LogEntry,
   TaskStatus,
@@ -30,10 +33,24 @@ interface UseTaskSSEOptions {
   onStatusChange?: (status: TaskStatus) => void;
   onComplete?: (prUrl: string) => void;
   onError?: (message: string) => void;
+  /** Every error the stream tells of, the user's cancellations too: where a run stopped. */
+  onErrorEvent?: (error: SSEErrorNotice) => void;
   onTimeoutWarning?: (message: string, expiresAt: string) => void;
   onPRComment?: (comment: PRComment) => void;
   onChatMessage?: (event: ChatMessageEvent) => void;
   onToolActivity?: (event: ToolActivityEvent) => void;
+  /** A stream opened: it replays the task's history before anything new. */
+  onOpen?: () => void;
+}
+
+/** An `error` event: why a run stopped, and whether the user stopped it. */
+export interface SSEErrorNotice {
+  message: string;
+  canceled: boolean;
+  /** From the history the connection replays: an earlier run's stop, already told. */
+  replayed: boolean;
+  /** What the task became, when the replayed history has it. */
+  status?: TaskStatus;
 }
 
 interface ConnectOptions {
@@ -43,10 +60,12 @@ interface ConnectOptions {
   onStatusChange?: (status: TaskStatus) => void;
   onComplete?: (prUrl: string) => void;
   onError?: (message: string) => void;
+  onErrorEvent?: (error: SSEErrorNotice) => void;
   onTimeoutWarning?: (message: string, expiresAt: string) => void;
   onPRComment?: (comment: PRComment) => void;
   onChatMessage?: (event: ChatMessageEvent) => void;
   onToolActivity?: (event: ToolActivityEvent) => void;
+  onOpen?: () => void;
   invalidateQueries: () => void;
 }
 
@@ -55,15 +74,26 @@ function createSSEConnectionManager() {
   let eventSource: EventSource | null = null;
   let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
   let status: ConnectionStatus = 'disconnected';
-  let receivedTerminalEvent = false;
+  // The task whose stream lost the server and tries again, from the drop until a stream opens.
+  // The tries in between are 'connecting' and 'error' in turn: it stays lost through them.
+  let lostTaskId: string | null = null;
   const listeners = new Set<() => void>();
+  // The key of this stream in the registry the task's views read
+  const stream = {};
 
   function setStatus(newStatus: ConnectionStatus) {
     status = newStatus;
     listeners.forEach(listener => listener());
   }
 
-  function disconnect() {
+  function setLost(taskId: string | null) {
+    if (lostTaskId === taskId) return;
+    lostTaskId = taskId;
+    setStreamLost(stream, taskId);
+    listeners.forEach(listener => listener());
+  }
+
+  function closeStream() {
     if (reconnectTimeout) {
       clearTimeout(reconnectTimeout);
       reconnectTimeout = null;
@@ -72,18 +102,24 @@ function createSSEConnectionManager() {
       eventSource.close();
       eventSource = null;
     }
+  }
+
+  function disconnect() {
+    closeStream();
+    setLost(null);
     setStatus('disconnected');
   }
 
   function connect(options: ConnectOptions) {
-    const { taskId, enabled, onLog, onStatusChange, onComplete, onError, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, invalidateQueries } = options;
+    const { taskId, enabled, onLog, onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, onOpen, invalidateQueries } = options;
 
     if (!enabled || !taskId) return;
 
-    // Close existing connection
-    disconnect();
+    // Close the existing connection. A stream that lost the server is still lost until this one opens.
+    closeStream();
 
-    receivedTerminalEvent = false;
+    // The last one this connection reported
+    let taskStatus: TaskStatus | null = null;
     setStatus('connecting');
 
     const baseUrl = import.meta.env.VITE_API_BASE_URL || window.location.origin;
@@ -96,7 +132,9 @@ function createSSEConnectionManager() {
       eventSource = es;
 
       es.onopen = () => {
+        setLost(null);
         setStatus('connected');
+        onOpen?.();
       };
 
       // Handle 'log' event - new log entry from agent execution
@@ -119,6 +157,7 @@ function createSSEConnectionManager() {
       es.addEventListener('status', (event) => {
         try {
           const parsed = JSON.parse(event.data) as SSEStatusEvent['data'];
+          taskStatus = parsed.status;
           onStatusChange?.(parsed.status);
           invalidateQueries();
         } catch (e) {
@@ -153,29 +192,37 @@ function createSSEConnectionManager() {
         }
       });
 
-      // Handle 'complete' event - task execution completed successfully
+      // Handle 'complete' event - task execution completed successfully. The stream goes on:
+      // a task with a PR can run again.
       es.addEventListener('complete', (event) => {
         try {
           const parsed = JSON.parse(event.data) as SSECompleteEvent['data'];
-          receivedTerminalEvent = true;
           onComplete?.(parsed.pr_url ?? '');
           invalidateQueries();
-          es.close();
-          setStatus('disconnected');
         } catch (e) {
           console.error('Failed to parse complete event:', e);
         }
       });
 
-      // Handle 'error' event - task execution failed
+      // Handle 'error' event - task execution failed, or the user canceled it
       es.addEventListener('error', (event) => {
         try {
           const parsed = JSON.parse((event as MessageEvent).data) as SSEErrorEvent['data'];
-          receivedTerminalEvent = true;
-          // Don't trigger onError for cancelled tasks - the cancel action already shows a toast
-          if (parsed.code !== 'CANCELLED') {
+          // Where an earlier run stopped, from the history: shown in its place, not reported again
+          if (parsed.replayed) {
+            const canceled = parsed.status === 'canceled' || isCancelMessage(parsed.message);
+            onErrorEvent?.({ message: parsed.message, canceled, replayed: true, status: parsed.status });
+            return;
+          }
+          // Don't trigger onError for canceled tasks - the cancel action already shows a toast.
+          // Live, the error comes before the status, so its message tells. The history of a
+          // canceled task has the status first, and any message (why it had failed before).
+          const isCanceled =
+            parsed.code === 'CANCELLED' || taskStatus === 'canceled' || isCancelMessage(parsed.message);
+          if (!isCanceled) {
             onError?.(parsed.message);
           }
+          onErrorEvent?.({ message: parsed.message, canceled: isCanceled, replayed: false });
           // Invalidate queries so task.error is fetched and displayed in the UI
           invalidateQueries();
         } catch {
@@ -218,14 +265,20 @@ function createSSEConnectionManager() {
         } catch { /* ignore */ }
       });
 
-      es.onerror = () => {
+      es.onerror = (event) => {
+        // The server's own 'error' events come here too. They end a run, not the stream,
+        // which also carries the next run.
+        if (event instanceof MessageEvent) return;
         es.close();
-        // Don't reconnect if we received a terminal event (complete/error data)
-        // — the server closed the connection intentionally after sending final data
-        if (receivedTerminalEvent) {
+        // The server ends the stream of a finished task once it has replayed its history.
+        // Connecting again would only replay it again, with its toast.
+        if (taskStatus && isTerminalStatus(taskStatus)) {
+          setLost(null);
           setStatus('disconnected');
           return;
         }
+        // Lost the server: what the task's views show may be out of date until it is back
+        setLost(taskId);
         setStatus('error');
         // Auto-reconnect after 3 seconds
         reconnectTimeout = setTimeout(() => {
@@ -246,11 +299,12 @@ function createSSEConnectionManager() {
       return () => listeners.delete(listener);
     },
     getSnapshot: () => status,
+    isLost: () => lostTaskId !== null,
   };
 }
 
 export function useTaskSSE(options: UseTaskSSEOptions) {
-  const { taskId, enabled = true, onStatusChange, onComplete, onError, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity } = options;
+  const { taskId, enabled = true, onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, onOpen } = options;
   const queryClient = useQueryClient();
 
   // Use Zustand store for logs persistence across tab switches
@@ -259,8 +313,8 @@ export function useTaskSSE(options: UseTaskSSEOptions) {
 
   // Store callbacks in a ref so SSE event handlers always call the latest version
   // without causing the connectOptions memo (and thus the effect) to re-run.
-  const callbacksRef = useRef({ onStatusChange, onComplete, onError, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity });
-  callbacksRef.current = { onStatusChange, onComplete, onError, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity };
+  const callbacksRef = useRef({ onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, onOpen });
+  callbacksRef.current = { onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, onOpen };
 
   // Create stable manager instance using useMemo
   const manager = useMemo(() => createSSEConnectionManager(), []);
@@ -272,6 +326,9 @@ export function useTaskSSE(options: UseTaskSSEOptions) {
     () => 'disconnected' as ConnectionStatus
   );
 
+  // True from a dropped connection until a stream opens again: the server may not get an action
+  const connectionLost = useSyncExternalStore(manager.subscribe, manager.isLost, () => false);
+
   // Memoize connect options — only depends on stable values (taskId, enabled,
   // queryClient, addTaskLog). Callbacks are accessed via callbacksRef so they
   // never trigger a reconnection when callers pass new arrow functions.
@@ -282,15 +339,14 @@ export function useTaskSSE(options: UseTaskSSEOptions) {
     onStatusChange: (status) => callbacksRef.current.onStatusChange?.(status),
     onComplete: (prUrl) => callbacksRef.current.onComplete?.(prUrl),
     onError: (message) => callbacksRef.current.onError?.(message),
+    onErrorEvent: (error) => callbacksRef.current.onErrorEvent?.(error),
     onTimeoutWarning: (message, expiresAt) => callbacksRef.current.onTimeoutWarning?.(message, expiresAt),
     onPRComment: (comment) => callbacksRef.current.onPRComment?.(comment),
     onChatMessage: (event) => callbacksRef.current.onChatMessage?.(event),
     onToolActivity: (event) => callbacksRef.current.onToolActivity?.(event),
-    invalidateQueries: () => {
-      queryClient.invalidateQueries({ queryKey: taskKeys.detail(taskId) });
-      queryClient.invalidateQueries({ queryKey: taskKeys.lists() });
-      queryClient.invalidateQueries({ queryKey: taskKeys.changes(taskId) });
-    },
+    onOpen: () => callbacksRef.current.onOpen?.(),
+    // One refetch for all the news of a change: the server tells of it in several events
+    invalidateQueries: () => void refreshTaskChange(queryClient, taskId),
   }), [taskId, enabled, queryClient, addTaskLog]);
 
   // Keep a ref to connectOptions so reconnect() always uses the latest value
@@ -333,6 +389,7 @@ export function useTaskSSE(options: UseTaskSSEOptions) {
   return {
     logs,
     connectionStatus,
+    connectionLost,
     clearLogs,
     addLog,
     reconnect,

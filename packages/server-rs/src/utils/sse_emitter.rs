@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,9 @@ use crate::services::task_event_service::{self, PersistEvent};
 /// Channel capacity for per-task SSE broadcast channels.
 const CHANNEL_CAPACITY: usize = 256;
 
-/// Maximum number of events to keep in history per task to prevent memory leaks.
+/// Maximum number of events to keep in history per entity to prevent memory
+/// leaks. Once full, the oldest event is dropped for each new one, so a replay
+/// always ends with the latest events (the current run's output and errors).
 const MAX_HISTORY_PER_TASK: usize = 1500;
 
 /// Types of SSE events that can be emitted to clients.
@@ -66,7 +68,8 @@ pub struct SSEEvent {
 /// This struct is cheaply cloneable (inner state is behind `Arc<RwLock<_>>`).
 /// Message sent to the persistence background task.
 struct PersistMsg {
-    task_id: String,
+    entity_id: String,
+    entity_type: String,
     event: SSEEvent,
     timestamp: String,
 }
@@ -74,8 +77,9 @@ struct PersistMsg {
 #[derive(Clone)]
 pub struct SSEEmitter {
     channels: Arc<RwLock<HashMap<String, broadcast::Sender<SSEEvent>>>>,
-    /// Per-task event history for replay on new SSE connections.
-    event_history: Arc<RwLock<HashMap<String, Vec<SSEEvent>>>>,
+    /// Per-entity event history for replay on new SSE connections, oldest
+    /// first, capped at [`MAX_HISTORY_PER_TASK`] (see [`push_capped`]).
+    event_history: Arc<RwLock<HashMap<String, VecDeque<SSEEvent>>>>,
     /// Optional channel to the persistence background loop.
     persist_tx: Option<mpsc::UnboundedSender<PersistMsg>>,
 }
@@ -129,14 +133,16 @@ impl SSEEmitter {
     /// (e.g., user chat messages added by the frontend before calling the API).
     /// Broadcasting these would cause duplicate entries in the UI.
     pub async fn store_event(&self, task_id: &str, event: SSEEvent) {
+        self.store_event_for_entity(task_id, "task", event).await;
+    }
+
+    /// Stores an event in the history for replay on new SSE connections for any entity type.
+    pub async fn store_event_for_entity(&self, entity_id: &str, entity_type: &str, event: SSEEvent) {
         // Send to persistence channel
-        self.send_to_persist(task_id, &event);
+        self.send_to_persist(entity_id, entity_type, &event);
 
         let mut history = self.event_history.write().await;
-        let task_history = history.entry(task_id.to_string()).or_default();
-        if task_history.len() < MAX_HISTORY_PER_TASK {
-            task_history.push(event);
-        }
+        push_capped(history.entry(entity_id.to_string()).or_default(), event);
     }
 
     /// Stores an event in the in-memory history only, without persisting to DB.
@@ -144,10 +150,7 @@ impl SSEEmitter {
     /// Used when warming the cache from DB on first SSE connection after restart.
     pub async fn store_event_no_persist(&self, task_id: &str, event: SSEEvent) {
         let mut history = self.event_history.write().await;
-        let task_history = history.entry(task_id.to_string()).or_default();
-        if task_history.len() < MAX_HISTORY_PER_TASK {
-            task_history.push(event);
-        }
+        push_capped(history.entry(task_id.to_string()).or_default(), event);
     }
 
     /// Emits an arbitrary SSE event to all subscribers of a task.
@@ -155,25 +158,27 @@ impl SSEEmitter {
     /// If no channel exists for the task (i.e., nobody has subscribed),
     /// the event is silently dropped.
     pub async fn emit(&self, task_id: &str, event: SSEEvent) {
+        self.emit_for_entity(task_id, "task", event).await;
+    }
+
+    /// Emits an SSE event for any entity type (task or spec).
+    pub async fn emit_for_entity(&self, entity_id: &str, entity_type: &str, event: SSEEvent) {
         // Send to persistence channel
-        self.send_to_persist(task_id, &event);
+        self.send_to_persist(entity_id, entity_type, &event);
 
         // Store in history for replay on new connections
         {
             let mut history = self.event_history.write().await;
-            let task_history = history.entry(task_id.to_string()).or_default();
-            if task_history.len() < MAX_HISTORY_PER_TASK {
-                task_history.push(event.clone());
-            }
+            push_capped(history.entry(entity_id.to_string()).or_default(), event.clone());
         }
 
         // Broadcast to live subscribers
         let channels = self.channels.read().await;
-        if let Some(sender) = channels.get(task_id) {
+        if let Some(sender) = channels.get(entity_id) {
             let receiver_count = sender.receiver_count();
             if receiver_count == 0 {
                 debug!(
-                    task_id,
+                    entity_id,
                     event_type = %event.event_type.as_event_name(),
                     "SSE broadcast skipped: 0 receivers"
                 );
@@ -182,21 +187,21 @@ impl SSEEmitter {
             match sender.send(event) {
                 Ok(_) => {
                     debug!(
-                        task_id,
+                        entity_id,
                         event_type = ?&"emit",
                         receivers = receiver_count,
                         "SSE event broadcast"
                     );
                 }
                 Err(_) => {
-                    warn!(task_id, "SSE send failed: no active receivers");
+                    warn!(entity_id, "SSE send failed: no active receivers");
                 }
             }
         } else {
             debug!(
-                task_id,
+                entity_id,
                 event_type = %event.event_type.as_event_name(),
-                "SSE broadcast skipped: no channel exists for task"
+                "SSE broadcast skipped: no channel exists for entity"
             );
         }
     }
@@ -348,7 +353,10 @@ impl SSEEmitter {
     /// Returns the event history for a task (for replay on new SSE connections).
     pub async fn get_history(&self, task_id: &str) -> Vec<SSEEvent> {
         let history = self.event_history.read().await;
-        history.get(task_id).cloned().unwrap_or_default()
+        history
+            .get(task_id)
+            .map(|events| events.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Removes the broadcast channel for a task, causing all receivers to see
@@ -379,15 +387,25 @@ impl SSEEmitter {
     }
 
     /// Sends an event to the persistence background loop (if enabled).
-    fn send_to_persist(&self, task_id: &str, event: &SSEEvent) {
+    fn send_to_persist(&self, entity_id: &str, entity_type: &str, event: &SSEEvent) {
         if let Some(ref tx) = self.persist_tx {
             let _ = tx.send(PersistMsg {
-                task_id: task_id.to_string(),
+                entity_id: entity_id.to_string(),
+                entity_type: entity_type.to_string(),
                 event: event.clone(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
             });
         }
     }
+}
+
+/// Appends `event` to an entity's history; when the history is full, drops the
+/// oldest event first.
+fn push_capped(history: &mut VecDeque<SSEEvent>, event: SSEEvent) {
+    while history.len() >= MAX_HISTORY_PER_TASK {
+        history.pop_front();
+    }
+    history.push_back(event);
 }
 
 /// Background loop that batches incoming events and flushes them to SQLite.
@@ -409,7 +427,8 @@ async fn persist_loop(db: Database, mut rx: mpsc::UnboundedReceiver<PersistMsg>)
         match msg {
             Some(msg) => {
                 buffer.push(PersistEvent {
-                    task_id: msg.task_id,
+                    entity_id: msg.entity_id,
+                    entity_type: msg.entity_type,
                     event: msg.event,
                     timestamp: msg.timestamp,
                 });
@@ -421,7 +440,8 @@ async fn persist_loop(db: Database, mut rx: mpsc::UnboundedReceiver<PersistMsg>)
                     match timeout.await {
                         Ok(Some(msg)) => {
                             buffer.push(PersistEvent {
-                                task_id: msg.task_id,
+                                entity_id: msg.entity_id,
+                                entity_type: msg.entity_type,
                                 event: msg.event,
                                 timestamp: msg.timestamp,
                             });
@@ -538,6 +558,40 @@ mod tests {
 
         emitter.close_task("task-2").await;
         assert_eq!(emitter.get_client_count("task-2").await, 0);
+    }
+
+    fn numbered(n: usize) -> SSEEvent {
+        SSEEvent {
+            event_type: SSEEventType::Log,
+            data: serde_json::json!({ "n": n }),
+        }
+    }
+
+    fn numbers(history: &[SSEEvent]) -> Vec<usize> {
+        history
+            .iter()
+            .map(|e| e.data["n"].as_u64().unwrap() as usize)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_full_history_drops_the_oldest_events_and_keeps_the_newest() {
+        let emitter = SSEEmitter::new();
+        let extra = 7;
+        let total = MAX_HISTORY_PER_TASK + extra;
+        // Every way an event enters the history.
+        for n in 0..total {
+            emitter.emit("emitted", numbered(n)).await;
+            emitter.store_event("stored", numbered(n)).await;
+            emitter.store_event_no_persist("warmed", numbered(n)).await;
+        }
+
+        let newest: Vec<usize> = (extra..total).collect();
+        for id in ["emitted", "stored", "warmed"] {
+            let history = emitter.get_history(id).await;
+            assert_eq!(history.len(), MAX_HISTORY_PER_TASK, "{id}");
+            assert_eq!(numbers(&history), newest, "{id}");
+        }
     }
 
     #[tokio::test]

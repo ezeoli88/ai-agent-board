@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AgentTypeSchema } from './agent.schema.js';
+import { AgentEffortSchema, AgentTypeSchema } from './agent.schema.js';
 
 /**
  * Valid task statuses representing the lifecycle of a task in the two-agent system.
@@ -55,6 +55,53 @@ export const TaskStatusSchema = z.enum(TASK_STATUSES);
  */
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 
+/** Task kinds: a normal task, a task generated from a spec, or a spec's PR card. */
+export const TASK_KINDS = ['standard', 'spec_task', 'spec_pr'] as const;
+export const TaskKindSchema = z.enum(TASK_KINDS);
+export type TaskKind = z.infer<typeof TaskKindSchema>;
+
+/** Verdict of the verification run behind a spec's PR card. */
+export const SpecPrVerificationSchema = z.object({
+  result: z.string(),
+  tests: z.string(),
+  notes: z.string(),
+  dirty_files: z.array(z.string()),
+  /** Commit the checks ran on; missing on verifications recorded before it was stored. */
+  commit_sha: z.string().nullable().optional(),
+});
+export type SpecPrVerification = z.infer<typeof SpecPrVerificationSchema>;
+
+/** Severity of one finding from an adversarial code review. */
+export const REVIEW_SEVERITIES = ['blocker', 'warning', 'nit'] as const;
+export const ReviewSeveritySchema = z.enum(REVIEW_SEVERITIES);
+export type ReviewSeverity = z.infer<typeof ReviewSeveritySchema>;
+
+/** One concrete finding produced by the read-only adversarial code reviewer. */
+export const AdversarialFindingSchema = z.object({
+  id: z.string(),
+  severity: ReviewSeveritySchema,
+  title: z.string(),
+  file: z.string(),
+  line: z.number().int().positive().nullable().optional(),
+  detail: z.string(),
+  suggestion: z.string(),
+  resolved: z.boolean().default(false),
+});
+export type AdversarialFinding = z.infer<typeof AdversarialFindingSchema>;
+
+/** Result (or running state) of an adversarial code review on a spec PR card. */
+export const AdversarialReviewSchema = z.object({
+  status: z.enum(['running', 'completed', 'failed', 'canceled']),
+  summary: z.string().default(''),
+  findings: z.array(AdversarialFindingSchema).default([]),
+  agent_type: z.string().nullable().optional(),
+  agent_model: z.string().nullable().optional(),
+  commit_sha: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+  reviewed_at: z.string().nullable().optional(),
+});
+export type AdversarialReview = z.infer<typeof AdversarialReviewSchema>;
+
 /**
  * Complete Task entity schema with two-agent workflow fields
  */
@@ -92,9 +139,24 @@ export const TaskSchema = z.object({
   // CLI Agent configuration (optional override per task)
   agent_type: AgentTypeSchema.nullable().optional(),
   agent_model: z.string().nullable().optional(),
+  agent_effort: AgentEffortSchema.nullable().optional(),  // null = provider default
 
   // Merge conflict data
   conflict_files: z.string().nullable().optional(),  // JSON array of conflicting file paths
+
+  // Spec traceability
+  spec_id: z.string().nullable().optional(),
+
+  // Spec chain fields (old payloads omit them: defaults apply)
+  kind: TaskKindSchema.default('standard'),
+  spec_order: z.number().nullable().default(null),
+  touches: z.array(z.string()).default([]),
+  commit_sha: z.string().nullable().default(null),
+  extra_files: z.array(z.string()).default([]),
+  verification: SpecPrVerificationSchema.nullable().default(null),
+  adversarial_review: AdversarialReviewSchema.nullable().default(null),
+  run_note: z.string().nullable().default(null),
+  base_commit: z.string().nullable().optional(),
 
   // Status and metadata
   status: TaskStatusSchema,
@@ -128,6 +190,7 @@ export const CreateTaskSchema = z.object({
   build_command: z.string().optional(),
   agent_type: AgentTypeSchema.optional(),
   agent_model: z.string().optional(),
+  agent_effort: AgentEffortSchema.nullable().optional(),
 });
 
 /**
@@ -160,6 +223,7 @@ export const UpdateTaskSchema = z.object({
   repository_id: z.string().uuid().nullable().optional(),
   agent_type: AgentTypeSchema.nullable().optional(),
   agent_model: z.string().nullable().optional(),
+  agent_effort: AgentEffortSchema.nullable().optional(),
   changes_data: z.string().nullable().optional(),
   conflict_files: z.string().nullable().optional(),  // JSON array of conflicting file paths
 });

@@ -30,18 +30,39 @@ const STATUS_CONFIG: Record<
   failed: { label: 'Failed', variant: 'destructive' },
   // Legacy statuses (for backward compatibility)
   backlog: { label: 'Backlog', variant: 'secondary' },
-  planning: { label: 'Planning', variant: 'default' },
+  planning: { label: 'In Progress', variant: 'default' },
   in_progress: { label: 'In Progress', variant: 'warning' },
-  awaiting_review: { label: 'Awaiting Review', variant: 'purple' },
+  awaiting_review: { label: 'In Review', variant: 'purple' },
   pr_created: { label: 'PR Created', variant: 'indigo' },
+  canceled: { label: 'Canceled', variant: 'secondary' },
+  merge_conflicts: { label: 'Merge Conflicts', variant: 'orange' },
 }
 
 interface StatusBadgeProps {
   status: TaskStatus
   className?: string
+  /** Optional override when an internal status (e.g. `coding`) represents a distinct activity like AI Review. */
+  label?: string
+  variant?:
+    | 'default'
+    | 'secondary'
+    | 'destructive'
+    | 'outline'
+    | 'warning'
+    | 'success'
+    | 'purple'
+    | 'indigo'
+    | 'orange'
 }
 
-export function StatusBadge({ status, className }: StatusBadgeProps) {
+export function StatusBadge({ status, className, label, variant }: StatusBadgeProps) {
+  if (label && variant) {
+    return (
+      <Badge variant={variant} className={className}>
+        {label}
+      </Badge>
+    )
+  }
   // Defensive check for invalid status values
   const config = STATUS_CONFIG[status]
   if (!config) {
@@ -53,8 +74,8 @@ export function StatusBadge({ status, className }: StatusBadgeProps) {
     )
   }
   return (
-    <Badge variant={config.variant} className={className}>
-      {config.label}
+    <Badge variant={variant ?? config.variant} className={className}>
+      {label ?? config.label}
     </Badge>
   )
 }

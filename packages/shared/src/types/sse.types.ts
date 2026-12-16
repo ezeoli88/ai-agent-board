@@ -92,6 +92,10 @@ export interface SSEErrorEvent {
   data: {
     message: string;
     code?: string;
+    /** From the history a new connection replays: where an earlier run stopped, not news. */
+    replayed?: boolean;
+    /** What the task became when that run stopped, if the history has it. Replayed errors only. */
+    status?: TaskStatus;
   };
 }
 
