@@ -66,14 +66,20 @@ export function useTaskChat(options: UseTaskChatOptions) {
     return false
   }, [])
 
-  // Where the stream is, to place each stop: the stop status it told last, if nothing came after
-  // it, and whether a run started since the last stop it told
+  // Where the stream is, to place each stop: the stop status it told last, if nothing came after it
   const stopStatusRef = useRef<TaskStatus | null>(null)
-  const runStartedRef = useRef(false)
   // A stop the stream told before the status it ended in
   const stopWithoutStatusRef = useRef<string | null>(null)
-  // Why the run stopped, while that stop is the last entry
-  const lastStopRef = useRef<string | null>(null)
+
+  // Each connection replays every stop of the task's history, in order, and a finished task's
+  // ends with why it stopped. A stop is known by its text and how many stops with that text came
+  // before it on its connection, so a new connection adds only the stops not on screen yet.
+  const stopCountsRef = useRef(new Map<string, number>())
+  const shownStopsRef = useRef(new Set<string>())
+
+  const handleOpen = useCallback(() => {
+    stopCountsRef.current.clear()
+  }, [])
 
   const handleStatus = useCallback((status: TaskStatus) => {
     const stopsRun = STOP_STATUSES.includes(status)
@@ -81,7 +87,6 @@ export function useTaskChat(options: UseTaskChatOptions) {
     stopWithoutStatusRef.current = null
     if (!stopsRun) {
       stopStatusRef.current = null
-      runStartedRef.current = true
       return
     }
     if (stopId) {
@@ -91,16 +96,17 @@ export function useTaskChat(options: UseTaskChatOptions) {
     stopStatusRef.current = status
   }, [])
 
-  const handleStop = useCallback(({ message, canceled }: SSEErrorNotice) => {
-    const status = stopStatusRef.current ?? undefined
-    // Each new connection to a finished task tells again why it stopped, after its history
-    const toldAgain = !runStartedRef.current && lastStopRef.current === message
+  const handleStop = useCallback(({ message, canceled, replayed, status: storedStatus }: SSEErrorNotice) => {
+    const status = storedStatus ?? stopStatusRef.current ?? undefined
     stopStatusRef.current = null
-    runStartedRef.current = false
-    if (toldAgain) return
+    const nth = stopCountsRef.current.get(message) ?? 0
+    stopCountsRef.current.set(message, nth + 1)
+    const key = `${nth} ${message}`
+    if (shownStopsRef.current.has(key)) return
+    shownStopsRef.current.add(key)
     const stop: RunStop = { id: generateId(), message, canceled, status }
-    stopWithoutStatusRef.current = status ? null : stop.id
-    lastStopRef.current = message
+    // A live stop can come before the status it ended in. A replayed one has it, if the history does.
+    stopWithoutStatusRef.current = status || replayed ? null : stop.id
     setEntries(prev => [...prev, { type: 'stop', data: stop }])
   }, [])
 
@@ -108,7 +114,6 @@ export function useTaskChat(options: UseTaskChatOptions) {
   const afterStop = useCallback(() => {
     stopStatusRef.current = null
     stopWithoutStatusRef.current = null
-    lastStopRef.current = null
   }, [])
 
   const handleChatMessage = useCallback((event: ChatMessageEvent) => {
@@ -165,6 +170,7 @@ export function useTaskChat(options: UseTaskChatOptions) {
     onComplete: options.onComplete,
     onError: options.onError,
     onErrorEvent: handleStop,
+    onOpen: handleOpen,
   })
 
   // Reconnect SSE when task transitions from terminal → active (e.g., retry), if the server ended
@@ -201,6 +207,7 @@ export function useTaskChat(options: UseTaskChatOptions) {
     connectionLost: sse.connectionLost,
     clearEntries: () => {
       receivedRef.current.clear()
+      shownStopsRef.current.clear()
       afterStop()
       setEntries([])
     },

@@ -1664,8 +1664,9 @@ async fn approve_plan_stub(
 /// GET /api/tasks/:id/logs - SSE stream of task log events.
 ///
 /// On connect:
-/// 1. Replays historical events (logs, chat messages, tool activity) — excluding
-///    terminal events (status, complete, error) which are handled separately.
+/// 1. Replays historical events (logs, chat messages, tool activity, and the
+///    errors where earlier runs stopped, see [`replayed_error`]), excluding
+///    status, complete and awaiting_review, which are handled separately.
 /// 2. Sends the current task status.
 /// 3. If the task is in a terminal state, sends the appropriate terminal event
 ///    so the client knows to stop reconnecting.
@@ -1720,26 +1721,32 @@ async fn task_logs_stream(
     // 3. Subscribe to new events (after fetching history to avoid gaps)
     let rx = state.sse_emitter.subscribe(&id).await;
 
-    // Build replay events: filter OUT terminal events (Status, Complete, Error)
-    // to match the TS server behavior. The TS server replays logs + chat history
-    // separately from status/terminal events. If we replay Complete/Error events,
-    // the frontend closes the SSE connection immediately, potentially before
-    // processing the chat messages that precede them.
+    // The stored error that the error ending a failed or canceled task's
+    // replay (below) tells again
+    let told_at_the_end = task_opt
+        .as_ref()
+        .filter(|t| matches!(t.status, TaskStatus::Failed | TaskStatus::Canceled))
+        .and_then(|t| error_told_at_the_end(&history, t.error.as_deref()));
+
+    // Build replay events: the current status and what the task ended in come
+    // after the history (below), so the stored status, complete and
+    // awaiting_review events are left out. Stored errors are sent as
+    // `replayed`: each one is where an earlier run stopped.
     let mut replay_events: Vec<Result<Event, Infallible>> = history
-        .into_iter()
-        .filter(|event| {
-            !matches!(
-                event.event_type,
-                SSEEventType::Status
-                    | SSEEventType::Complete
-                    | SSEEventType::Error
-                    | SSEEventType::AwaitingReview
-            )
-        })
-        .map(|event| {
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            let data = match event.event_type {
+                SSEEventType::Status | SSEEventType::Complete | SSEEventType::AwaitingReview => {
+                    return None
+                }
+                SSEEventType::Error if Some(index) == told_at_the_end => return None,
+                SSEEventType::Error => replayed_error(&history, index),
+                _ => event.data.clone(),
+            };
             let event_name = event.event_type.as_event_name();
-            let data = serde_json::to_string(&event.data).unwrap_or_default();
-            Ok(Event::default().event(event_name).data(data))
+            let data = serde_json::to_string(&data).unwrap_or_default();
+            Some(Ok(Event::default().event(event_name).data(data)))
         })
         .collect();
 
@@ -1832,6 +1839,48 @@ async fn task_logs_stream(
             .interval(Duration::from_secs(30))
             .text("heartbeat"),
     )
+}
+
+/// The statuses a run stops in. The server stores one next to the error that
+/// says why: after it, or before it for merge conflicts.
+const RUN_STOP_STATUSES: [&str; 4] = ["failed", "canceled", "merge_conflicts", "awaiting_review"];
+
+/// Whether a stored event says that a run started: a status a run does not stop in.
+fn is_run_start(event: &SSEEvent) -> bool {
+    event.event_type == SSEEventType::Status
+        && event.data["status"].as_str().is_some_and(|s| !RUN_STOP_STATUSES.contains(&s))
+}
+
+/// The stored error at `index` as the log stream replays it: marked
+/// `replayed`, so the dashboard shows where that run stopped without reporting
+/// the failure again, and with the status the run stopped in when the history
+/// stores one next to it.
+fn replayed_error(history: &[SSEEvent], index: usize) -> serde_json::Value {
+    let stopped_in = [index.checked_add(1), index.checked_sub(1)]
+        .into_iter()
+        .flatten()
+        .filter_map(|i| history.get(i))
+        .filter(|event| event.event_type == SSEEventType::Status)
+        .filter_map(|event| event.data["status"].as_str())
+        .find(|status| RUN_STOP_STATUSES.contains(status));
+    let mut data = history[index].data.clone();
+    if let Some(fields) = data.as_object_mut() {
+        fields.insert("replayed".into(), json!(true));
+        if let Some(status) = stopped_in {
+            fields.insert("status".into(), json!(status));
+        }
+    }
+    data
+}
+
+/// The index of the stored error that the `error` ending a failed or canceled
+/// task's replay tells again: the last one, if no run started after it and it
+/// says what the task's error says. Without one, every stored error is replayed.
+fn error_told_at_the_end(history: &[SSEEvent], task_error: Option<&str>) -> Option<usize> {
+    let last = history.iter().rposition(|e| e.event_type == SSEEventType::Error)?;
+    let same_message = history[last].data["message"].as_str() == Some(task_error.unwrap_or("Task failed"));
+    let run_started_after = history[last + 1..].iter().any(is_run_start);
+    (same_message && !run_started_after).then_some(last)
 }
 
 /// GET /api/tasks/:id/changes - Return changes data for a task.

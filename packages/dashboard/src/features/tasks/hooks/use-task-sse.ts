@@ -39,12 +39,18 @@ interface UseTaskSSEOptions {
   onPRComment?: (comment: PRComment) => void;
   onChatMessage?: (event: ChatMessageEvent) => void;
   onToolActivity?: (event: ToolActivityEvent) => void;
+  /** A stream opened: it replays the task's history before anything new. */
+  onOpen?: () => void;
 }
 
 /** An `error` event: why a run stopped, and whether the user stopped it. */
 export interface SSEErrorNotice {
   message: string;
   canceled: boolean;
+  /** From the history the connection replays: an earlier run's stop, already told. */
+  replayed: boolean;
+  /** What the task became, when the replayed history has it. */
+  status?: TaskStatus;
 }
 
 interface ConnectOptions {
@@ -59,6 +65,7 @@ interface ConnectOptions {
   onPRComment?: (comment: PRComment) => void;
   onChatMessage?: (event: ChatMessageEvent) => void;
   onToolActivity?: (event: ToolActivityEvent) => void;
+  onOpen?: () => void;
   invalidateQueries: () => void;
 }
 
@@ -104,7 +111,7 @@ function createSSEConnectionManager() {
   }
 
   function connect(options: ConnectOptions) {
-    const { taskId, enabled, onLog, onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, invalidateQueries } = options;
+    const { taskId, enabled, onLog, onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, onOpen, invalidateQueries } = options;
 
     if (!enabled || !taskId) return;
 
@@ -127,6 +134,7 @@ function createSSEConnectionManager() {
       es.onopen = () => {
         setLost(null);
         setStatus('connected');
+        onOpen?.();
       };
 
       // Handle 'log' event - new log entry from agent execution
@@ -200,6 +208,12 @@ function createSSEConnectionManager() {
       es.addEventListener('error', (event) => {
         try {
           const parsed = JSON.parse((event as MessageEvent).data) as SSEErrorEvent['data'];
+          // Where an earlier run stopped, from the history: shown in its place, not reported again
+          if (parsed.replayed) {
+            const canceled = parsed.status === 'canceled' || isCancelMessage(parsed.message);
+            onErrorEvent?.({ message: parsed.message, canceled, replayed: true, status: parsed.status });
+            return;
+          }
           // Don't trigger onError for canceled tasks - the cancel action already shows a toast.
           // Live, the error comes before the status, so its message tells. The history of a
           // canceled task has the status first, and any message (why it had failed before).
@@ -208,7 +222,7 @@ function createSSEConnectionManager() {
           if (!isCanceled) {
             onError?.(parsed.message);
           }
-          onErrorEvent?.({ message: parsed.message, canceled: isCanceled });
+          onErrorEvent?.({ message: parsed.message, canceled: isCanceled, replayed: false });
           // Invalidate queries so task.error is fetched and displayed in the UI
           invalidateQueries();
         } catch {
@@ -290,7 +304,7 @@ function createSSEConnectionManager() {
 }
 
 export function useTaskSSE(options: UseTaskSSEOptions) {
-  const { taskId, enabled = true, onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity } = options;
+  const { taskId, enabled = true, onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, onOpen } = options;
   const queryClient = useQueryClient();
 
   // Use Zustand store for logs persistence across tab switches
@@ -299,8 +313,8 @@ export function useTaskSSE(options: UseTaskSSEOptions) {
 
   // Store callbacks in a ref so SSE event handlers always call the latest version
   // without causing the connectOptions memo (and thus the effect) to re-run.
-  const callbacksRef = useRef({ onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity });
-  callbacksRef.current = { onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity };
+  const callbacksRef = useRef({ onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, onOpen });
+  callbacksRef.current = { onStatusChange, onComplete, onError, onErrorEvent, onTimeoutWarning, onPRComment, onChatMessage, onToolActivity, onOpen };
 
   // Create stable manager instance using useMemo
   const manager = useMemo(() => createSSEConnectionManager(), []);
@@ -330,6 +344,7 @@ export function useTaskSSE(options: UseTaskSSEOptions) {
     onPRComment: (comment) => callbacksRef.current.onPRComment?.(comment),
     onChatMessage: (event) => callbacksRef.current.onChatMessage?.(event),
     onToolActivity: (event) => callbacksRef.current.onToolActivity?.(event),
+    onOpen: () => callbacksRef.current.onOpen?.(),
     // One refetch for all the news of a change: the server tells of it in several events
     invalidateQueries: () => void refreshTaskChange(queryClient, taskId),
   }), [taskId, enabled, queryClient, addTaskLog]);

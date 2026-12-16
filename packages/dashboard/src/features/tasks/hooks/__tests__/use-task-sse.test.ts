@@ -542,10 +542,36 @@ describe('useTaskSSE', () => {
       ['error', { message: 'tests broke' }],
     )
     expect(onErrorEvent.mock.calls.flat()).toEqual([
-      { message: 'Task canceled by user', canceled: true },
-      { message: 'tests broke', canceled: true },
-      { message: 'tests broke', canceled: false },
+      { message: 'Task canceled by user', canceled: true, replayed: false },
+      { message: 'tests broke', canceled: true, replayed: false },
+      { message: 'tests broke', canceled: false, replayed: false },
     ])
+  })
+
+  // Where earlier runs stopped, replayed when the task is opened: news to the chat, not a failure
+  it('tells onErrorEvent of a replayed error, with its status, and does not report it', () => {
+    const onError = vi.fn()
+    const onErrorEvent = vi.fn()
+    const onOpen = vi.fn()
+    renderHook(() => useTaskSSE({ taskId: 'task-1', enabled: true, onError, onErrorEvent, onOpen }), {
+      wrapper: createWrapper(queryClient),
+    })
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+    serverSends(
+      ['error', { message: 'Task canceled by user', replayed: true, status: 'canceled' }],
+      ['error', { message: 'tests broke', replayed: true, status: 'failed' }],
+      ['error', { message: 'no status stored', replayed: true }],
+    )
+    act(() => void vi.advanceTimersByTime(1000))
+    expect(onOpen).toHaveBeenCalledTimes(1)
+    expect(onErrorEvent.mock.calls.flat()).toEqual([
+      { message: 'Task canceled by user', canceled: true, replayed: true, status: 'canceled' },
+      { message: 'tests broke', canceled: false, replayed: true, status: 'failed' },
+      { message: 'no status stored', canceled: false, replayed: true, status: undefined },
+    ])
+    expect(onError).not.toHaveBeenCalled()
+    // Nothing changed: no refetch
+    expect(invalidate).not.toHaveBeenCalled()
   })
 
   describe('connectionLost', () => {

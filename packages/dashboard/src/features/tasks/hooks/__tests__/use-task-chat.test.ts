@@ -22,7 +22,8 @@ let sseCallbacks: {
   onStatusChange?: (status: string) => void
   onComplete?: (prUrl: string) => void
   onError?: (message: string) => void
-  onErrorEvent?: (error: { message: string; canceled: boolean }) => void
+  onErrorEvent?: (error: { message: string; canceled: boolean; replayed?: boolean; status?: string }) => void
+  onOpen?: () => void
 }
 
 let connectionStatus = 'connected'
@@ -40,6 +41,7 @@ vi.mock('../use-task-sse', () => ({
       onComplete: opts.onComplete as typeof sseCallbacks.onComplete,
       onError: opts.onError as typeof sseCallbacks.onError,
       onErrorEvent: opts.onErrorEvent as typeof sseCallbacks.onErrorEvent,
+      onOpen: opts.onOpen as typeof sseCallbacks.onOpen,
     }
     return {
       connectionStatus,
@@ -442,6 +444,11 @@ describe('useTaskChat', () => {
       return {
         status: (name: string) => act(() => sseCallbacks.onStatusChange?.(name)),
         error: (message: string, canceled = false) => act(() => sseCallbacks.onErrorEvent?.({ message, canceled })),
+        /** An earlier run's stop, from the history a new connection replays. */
+        replayed: (message: string, status?: string, canceled = false) =>
+          act(() => sseCallbacks.onErrorEvent?.({ message, canceled, replayed: true, status })),
+        /** A new connection: it replays the history. */
+        open: () => act(() => sseCallbacks.onOpen?.()),
         say: (id: string, content: string) =>
           act(() => sseCallbacks.onChatMessage?.({ id, role: 'assistant', content, timestamp: `t-${id}` })),
         run: (...events: ToolActivityEvent[]) => act(() => events.forEach((e) => sseCallbacks.onToolActivity?.(e))),
@@ -478,14 +485,75 @@ describe('useTaskChat', () => {
 
     it('shows once the stop that a new connection to the finished task tells again', () => {
       const chat = renderStops()
+      chat.open()
       chat.say('m1', 'Reading')
       chat.status('failed')
       chat.error('tests broke')
       // The replay
+      chat.open()
       chat.say('m1', 'Reading')
       chat.status('failed')
       chat.error('tests broke')
       expect(chat.shown()).toEqual(['Reading', '[stopped failed: tests broke]'])
+    })
+
+    it('shows where each earlier run stopped, in its place, when a task is opened again', () => {
+      const chat = renderStops()
+      chat.open()
+      chat.say('m1', 'First run')
+      chat.replayed(CANCELED, 'canceled', true)
+      chat.say('m2', 'Second run')
+      chat.replayed('2 files conflict', 'merge_conflicts')
+      chat.say('m3', 'Third run')
+      // The end of a failed task's replay
+      chat.status('failed')
+      chat.error('tests broke')
+      expect(chat.shown()).toEqual([
+        'First run',
+        `[canceled canceled: ${CANCELED}]`,
+        'Second run',
+        '[stopped merge_conflicts: 2 files conflict]',
+        'Third run',
+        '[stopped failed: tests broke]',
+      ])
+    })
+
+    it('adds no stop already on screen when a new connection replays the history', () => {
+      const chat = renderStops()
+      chat.open()
+      chat.status('coding')
+      chat.say('m1', 'Reading')
+      chat.error('tests broke')
+      chat.status('failed')
+      chat.status('coding')
+      chat.say('m2', 'Retrying')
+      chat.error('tests broke')
+      chat.status('failed')
+      // The server came back: the new connection replays both stops, then tells the last one
+      chat.open()
+      chat.say('m1', 'Reading')
+      chat.replayed('tests broke', 'failed')
+      chat.say('m2', 'Retrying')
+      chat.status('failed')
+      chat.error('tests broke')
+      chat.status('coding')
+      chat.say('m3', 'Third try')
+      expect(chat.shown()).toEqual([
+        'Reading',
+        '[stopped failed: tests broke]',
+        'Retrying',
+        '[stopped failed: tests broke]',
+        'Third try',
+      ])
+    })
+
+    it('does not give a replayed stop the status of what came after it', () => {
+      const chat = renderStops()
+      chat.open()
+      chat.replayed('tests broke')
+      chat.status('canceled')
+      chat.error(CANCELED, true)
+      expect(chat.shown()).toEqual(['[stopped: tests broke]', `[canceled canceled: ${CANCELED}]`])
     })
 
     it('shows a new run that stops the same way', () => {

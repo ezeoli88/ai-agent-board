@@ -1378,6 +1378,117 @@ mod router_tests {
     }
 
     // ------------------------------------------------------------------------
+    // Task log stream replay: where each earlier run stopped
+    // ------------------------------------------------------------------------
+
+    use crate::models::task::{TaskStatus, UpdateTaskInput};
+    use crate::services::task_service;
+
+    /// A standard task in `status`, with `error` as its error.
+    async fn seed_task(state: &AppState, status: TaskStatus, error: &str) -> String {
+        let error = error.to_string();
+        state
+            .db
+            .call(move |conn| {
+                let input = task_service::CreateTaskServiceInput {
+                    repository_id: Some("repo-1".into()),
+                    user_input: Some("Add a health check".into()),
+                    ..Default::default()
+                };
+                let task = task_service::create_task(conn, &input)?;
+                let update = UpdateTaskInput {
+                    status: Some(status),
+                    error: Some(Some(error)),
+                    ..Default::default()
+                };
+                task_service::update_task(conn, &task.id, &update)?;
+                Ok(task.id)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// What the log stream of a finished task sends after `history`: each
+    /// event with its data, a chat message with its text only.
+    async fn task_replay(state: &AppState, id: &str, history: Vec<SSEEvent>) -> Vec<(String, serde_json::Value)> {
+        for event in history {
+            state.sse_emitter.store_event_no_persist(id, event).await;
+        }
+        let router = build_router(state.clone(), None);
+        let (status, body) = fetch(&router, &format!("/api/tasks/{id}/logs")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        sse_events(&body)
+            .into_iter()
+            .map(|(event, data)| match event.as_str() {
+                "chat_message" => (event, data["content"].clone()),
+                _ => (event, data),
+            })
+            .collect()
+    }
+
+    fn sent(event: &str, data: serde_json::Value) -> (String, serde_json::Value) {
+        (event.to_string(), data)
+    }
+
+    #[tokio::test]
+    async fn task_log_stream_replays_where_each_earlier_run_stopped() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        let id = seed_task(&state, TaskStatus::Failed, "tests broke").await;
+        let history = vec![
+            status_event("coding"),
+            chat_event("FIRST RUN"),
+            error_event("Task canceled by user"),
+            status_event("canceled"),
+            status_event("coding"),
+            chat_event("SECOND RUN"),
+            status_event("merge_conflicts"),
+            error_event("2 files conflict"),
+            status_event("coding"),
+            chat_event("THIRD RUN"),
+            error_event("tests broke"),
+            status_event("failed"),
+        ];
+
+        assert_eq!(
+            task_replay(&state, &id, history).await,
+            vec![
+                sent("chat_message", json!("FIRST RUN")),
+                sent("error", json!({ "message": "Task canceled by user", "replayed": true, "status": "canceled" })),
+                sent("chat_message", json!("SECOND RUN")),
+                sent("error", json!({ "message": "2 files conflict", "replayed": true, "status": "merge_conflicts" })),
+                sent("chat_message", json!("THIRD RUN")),
+                // The last run's error once: as the end of the replay tells it
+                sent("status", json!({ "status": "failed" })),
+                sent("error", json!({ "message": "tests broke" })),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn task_log_stream_keeps_an_earlier_runs_error_that_the_last_run_did_not_store() {
+        let state = migrated_test_state(&unique_data_dir()).await;
+        // The last run failed the same way, but stored no error (the server stopped in it)
+        let id = seed_task(&state, TaskStatus::Failed, "tests broke").await;
+        let history = vec![
+            status_event("coding"),
+            error_event("tests broke"),
+            status_event("failed"),
+            status_event("coding"),
+            chat_event("RETRY"),
+        ];
+
+        assert_eq!(
+            task_replay(&state, &id, history).await,
+            vec![
+                sent("error", json!({ "message": "tests broke", "replayed": true, "status": "failed" })),
+                sent("chat_message", json!("RETRY")),
+                sent("status", json!({ "status": "failed" })),
+                sent("error", json!({ "message": "tests broke" })),
+            ]
+        );
+    }
+
+    // ------------------------------------------------------------------------
     // Send to Tasks, the chain driver and the startup reset
     // ------------------------------------------------------------------------
 
