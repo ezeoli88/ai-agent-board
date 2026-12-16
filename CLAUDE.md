@@ -71,9 +71,9 @@ This instance uses the user's real database and real registered repositories. Be
 
 ### Overview
 Releases are automated via GitHub Actions (`.github/workflows/release.yml`). Pushing a semver tag triggers:
-1. **build** - Compiles 4 platform binaries, bundles frontend assets + sql-wasm.wasm, creates ZIPs, generates manifest.json with SHA256 checksums
-2. **upload-r2** - Uploads ZIPs + manifest to Cloudflare R2 (`agent-board` bucket)
-3. **publish-npm** - Publishes `ai-agent-board` to npm via OIDC trusted publishing (no tokens needed)
+1. **build** - Compiles 4 platform binaries, bundles frontend assets + sql-wasm.wasm, creates ZIPs
+2. **github-release** - Generates manifest.json with SHA256 checksums and publishes a GitHub release for the tag with the 4 ZIPs + manifest. `npx ai-agent-board` downloads the binaries from there
+3. **publish-npm** - Publishes `ai-agent-board` to npm via trusted publishing (OIDC, no token needed)
 
 ### How to Release
 When the user asks to release or deploy to npm, follow these steps:
@@ -103,13 +103,13 @@ When the user asks to release or deploy to npm, follow these steps:
 
 ### If a Release Fails
 - **build fails**: Check compilation errors, fix, commit, delete tag, re-tag and push
-- **upload-r2 fails**: Check R2 secrets in GitHub repo settings
+- **github-release fails**: Re-run it with `gh run rerun {RUN_ID} --failed`; it is safe when the release already exists. The ZIPs passed between jobs are kept for 1 day: after that, re-run everything with `gh run rerun {RUN_ID}`
 - **publish-npm fails**:
   - "already published": Version was already published - bump version and re-release
-  - OIDC errors: Check trusted publisher config at npmjs.com/package/ai-agent-board/access
+  - Authentication errors (ENEEDAUTH, 401, 403, or a 404 on publish): check the trusted publisher at npmjs.com/package/ai-agent-board/access. It must be GitHub Actions, user `ezeoli88`, repository `ai-agent-board`, workflow `release.yml`, no environment, with direct `npm publish` allowed. npm doesn't validate it when saving, and renaming the repo or the workflow file breaks it. A new publisher expires if it doesn't publish successfully within 2 days, and an existing one can't be edited: delete it and create it again. Then re-run only the failed job with `gh run rerun {RUN_ID} --failed`
 
 ### Deleting and Re-creating a Tag
-If you need to re-release the same version (e.g., after fixing a build issue):
+If you need to re-release the same version (e.g., after fixing a build issue). Deleting the tag turns its GitHub release into a draft, so `npx` installs of that version fail until the new tag's workflow publishes it again:
 ```bash
 git push origin --delete v{VERSION}   # delete remote tag
 git tag -d v{VERSION}                 # delete local tag

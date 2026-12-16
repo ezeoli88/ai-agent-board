@@ -9,8 +9,20 @@ import { get as httpsGet } from 'node:https';
 import { createWriteStream, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
-// Will be replaced with the real Cloudflare R2 public bucket URL
-export const R2_BASE_URL = 'https://pub-3e8e5cea43b3427fa24870c7a04e46dd.r2.dev';
+const RELEASES_URL = 'https://github.com/ezeoli88/ai-agent-board/releases';
+
+/** Manifest of the latest published release. */
+export const LATEST_MANIFEST_URL = `${RELEASES_URL}/latest/download/manifest.json`;
+
+/**
+ * URL of a file attached to the GitHub release of a version.
+ * @param {string} version  Without the "v" prefix
+ * @param {string} asset    File name, e.g. "manifest.json"
+ * @returns {string}
+ */
+export function releaseAssetUrl(version, asset) {
+  return `${RELEASES_URL}/download/v${version}/${asset}`;
+}
 
 /**
  * Fetch JSON from a URL. Follows redirects (up to 5).

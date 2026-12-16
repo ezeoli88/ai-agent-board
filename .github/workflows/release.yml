@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   build-frontend:
@@ -32,6 +31,7 @@ jobs:
         with:
           name: frontend-assets
           path: packages/dashboard/dist
+          retention-days: 1
 
   build-binary:
     needs: build-frontend
@@ -107,10 +107,15 @@ jobs:
         with:
           name: zip-${{ matrix.platform }}
           path: dist/${{ matrix.platform }}.zip
+          retention-days: 1
 
-  upload-r2:
+  github-release:
     needs: build-binary
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
     steps:
       - name: Download all platform ZIPs
         uses: actions/download-artifact@v4
@@ -119,75 +124,66 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Extract version from tag
-        id: version
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Generate manifest.json
+      - name: Rename ZIPs to their release asset names
+        working-directory: dist
         run: |
-          VERSION="${{ steps.version.outputs.VERSION }}"
-          LINUX_X64_SHA=$(sha256sum dist/linux-x64.zip | awk '{print $1}')
-          MACOS_X64_SHA=$(sha256sum dist/macos-x64.zip | awk '{print $1}')
-          MACOS_ARM64_SHA=$(sha256sum dist/macos-arm64.zip | awk '{print $1}')
-          WIN_X64_SHA=$(sha256sum dist/win-x64.zip | awk '{print $1}')
+          for platform in linux-x64 macos-x64 macos-arm64 win-x64; do
+            mv "${platform}.zip" "agent-board-${platform}.zip"
+          done
+
+      # The CLI reads the ZIP names from here, so assets are named only in this job
+      - name: Generate manifest.json
+        working-directory: dist
+        run: |
+          LINUX_X64_SHA=$(sha256sum agent-board-linux-x64.zip | awk '{print $1}')
+          MACOS_X64_SHA=$(sha256sum agent-board-macos-x64.zip | awk '{print $1}')
+          MACOS_ARM64_SHA=$(sha256sum agent-board-macos-arm64.zip | awk '{print $1}')
+          WIN_X64_SHA=$(sha256sum agent-board-win-x64.zip | awk '{print $1}')
           printf '%s\n' \
             '{' \
-            "  \"version\": \"${VERSION}\"," \
+            "  \"version\": \"${TAG#v}\"," \
             '  "platforms": {' \
-            "    \"linux-x64\": { \"zip\": \"linux-x64/agent-board.zip\", \"sha256\": \"${LINUX_X64_SHA}\" }," \
-            "    \"macos-x64\": { \"zip\": \"macos-x64/agent-board.zip\", \"sha256\": \"${MACOS_X64_SHA}\" }," \
-            "    \"macos-arm64\": { \"zip\": \"macos-arm64/agent-board.zip\", \"sha256\": \"${MACOS_ARM64_SHA}\" }," \
-            "    \"win-x64\": { \"zip\": \"win-x64/agent-board.zip\", \"sha256\": \"${WIN_X64_SHA}\" }" \
+            "    \"linux-x64\": { \"zip\": \"agent-board-linux-x64.zip\", \"sha256\": \"${LINUX_X64_SHA}\" }," \
+            "    \"macos-x64\": { \"zip\": \"agent-board-macos-x64.zip\", \"sha256\": \"${MACOS_X64_SHA}\" }," \
+            "    \"macos-arm64\": { \"zip\": \"agent-board-macos-arm64.zip\", \"sha256\": \"${MACOS_ARM64_SHA}\" }," \
+            "    \"win-x64\": { \"zip\": \"agent-board-win-x64.zip\", \"sha256\": \"${WIN_X64_SHA}\" }" \
             '  }' \
-            '}' > dist/manifest.json
+            '}' > manifest.json
 
-      - name: Install rclone
-        run: |
-          curl -O https://downloads.rclone.org/rclone-current-linux-amd64.deb
-          sudo dpkg -i rclone-current-linux-amd64.deb
-
-      - name: Configure rclone for R2
-        run: |
-          rclone config create r2 s3 \
-            provider=Cloudflare \
-            access_key_id=${{ secrets.R2_ACCESS_KEY_ID }} \
-            secret_access_key=${{ secrets.R2_SECRET_ACCESS_KEY }} \
-            endpoint=https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com \
-            acl=private
-
-      - name: Upload binaries to R2
+      # A re-run finds the release it made before. Deleting a tag turns its release
+      # into a draft, so re-pushing the tag finds that draft and publishes it again.
+      - name: Publish GitHub release
+        working-directory: dist
         env:
-          VERSION: ${{ steps.version.outputs.VERSION }}
-          BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          rclone copy dist/manifest.json "r2:${BUCKET}/binaries/v${VERSION}/"
-          rclone copyto dist/linux-x64.zip "r2:${BUCKET}/binaries/v${VERSION}/linux-x64/agent-board.zip"
-          rclone copyto dist/macos-x64.zip "r2:${BUCKET}/binaries/v${VERSION}/macos-x64/agent-board.zip"
-          rclone copyto dist/macos-arm64.zip "r2:${BUCKET}/binaries/v${VERSION}/macos-arm64/agent-board.zip"
-          rclone copyto dist/win-x64.zip "r2:${BUCKET}/binaries/v${VERSION}/win-x64/agent-board.zip"
+          # Stop if the tag was deleted: publishing its draft would recreate the tag on main
+          gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" > /dev/null
 
-      - name: Upload latest.json
-        env:
-          VERSION: ${{ steps.version.outputs.VERSION }}
-          BUCKET: ${{ secrets.R2_BUCKET_NAME }}
-        run: |
-          echo "{\"tag\":\"v${VERSION}\",\"version\":\"${VERSION}\"}" > latest.json
-          rclone copyto latest.json "r2:${BUCKET}/latest.json"
+          if gh release view "$TAG" > /dev/null; then
+            gh release upload "$TAG" agent-board-*.zip manifest.json --clobber
+            gh release edit "$TAG" --draft=false
+          else
+            gh release create "$TAG" agent-board-*.zip manifest.json --verify-tag --title "$TAG" --generate-notes
+          fi
 
   publish-npm:
-    needs: upload-r2
+    needs: github-release
     runs-on: ubuntu-latest
+    # npm trusted publishing: no token, npm authenticates this job through OIDC
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Node 20
+      - name: Setup Node 24 (OIDC requires npm >= 11.5.1)
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Publish CLI package
         run: cd packages/cli && npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

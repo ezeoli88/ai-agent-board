@@ -9,6 +9,9 @@
   "files": [
     "bin/"
   ],
+  "scripts": {
+    "test": "node --test test/cli.test.js"
+  },
   "keywords": [
     "ai",
     "agent",

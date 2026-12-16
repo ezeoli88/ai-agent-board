@@ -173,7 +173,7 @@ All data is stored in a local SQLite database. Nothing leaves your machine excep
 | **Frontend** | React 19, Vite 7, TypeScript, Tailwind CSS 4, shadcn/ui, TanStack Router & Query, Zustand |
 | **Backend** | Rust, Axum, Tokio, rusqlite (bundled SQLite), SSE, MCP |
 | **Shared** | Zod schemas, TypeScript types, npm workspaces |
-| **CLI** | Lightweight npx wrapper, platform-specific native binary distribution via Cloudflare R2 |
+| **CLI** | Lightweight npx wrapper, platform-specific native binary distribution via GitHub Releases |
 
 ### Key Design Decisions
 
