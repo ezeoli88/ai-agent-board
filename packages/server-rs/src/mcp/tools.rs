@@ -299,7 +299,7 @@ pub fn tool_definitions() -> Value {
             },
             {
                 "name": "get_changes",
-                "description": "Get the files changed by the agent for a task. Returns a list of changed files with their diff content. Falls back to persisted changes data.",
+                "description": "Get the files changed by the agent for a task, with their diff. Returns what the task's runs stored, or what its worktree holds now: while the agent works, and after a run failed or was canceled.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1140,43 +1140,30 @@ async fn handle_cancel_task(state: &AppState, args: Value) -> Value {
 // Review tools
 // ============================================================================
 
-/// `get_changes` - Get persisted changes/diff data for a task.
+/// `get_changes` - The changes of a task, as the dashboard's Changes tab shows
+/// them: what its runs stored, else what its worktree holds now.
 async fn handle_get_changes(state: &AppState, args: Value) -> Value {
     let task_id = match args["task_id"].as_str() {
         Some(id) => id.to_string(),
         None => return tool_error("Missing required parameter: task_id"),
     };
 
-    let result = state
+    let task = match state
         .db
-        .call(move |conn| {
-            let task = task_service::get_task_by_id(conn, &task_id)?;
-            if task.kind != TaskKind::Standard {
-                return Ok(crate::routes::tasks::spec_changes(&task));
-            }
+        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
+        .await
+    {
+        Ok(task) => task,
+        Err(e) => return tool_app_error("Error getting changes", e),
+    };
 
-            // Try to parse persisted changes_data
-            if let Some(ref changes_json) = task.changes_data {
-                match serde_json::from_str::<Value>(changes_json) {
-                    Ok(data) => return Ok(data),
-                    Err(_) => {
-                        warn!(task_id = %task_id, "Failed to parse persisted changes_data");
-                    }
-                }
-            }
-
-            // No changes available
-            Ok(json!({
-                "error": "no_changes_available",
-                "message": "No worktree or persisted changes found for this task.",
-                "hint": "The agent may still be working. Use get_task to check status."
-            }))
-        })
-        .await;
-
-    match result {
-        Ok(data) => tool_result(&data),
-        Err(e) => tool_app_error("Error getting changes", e),
+    match crate::routes::tasks::task_changes(state, &task).await {
+        Some(changes) => tool_result(&changes),
+        None => tool_result(&json!({
+            "error": "no_changes_available",
+            "message": "The task's worktree has no changes, and no run of it stored any.",
+            "hint": "If the agent is still starting, try again later. Use get_task to check status."
+        })),
     }
 }
 

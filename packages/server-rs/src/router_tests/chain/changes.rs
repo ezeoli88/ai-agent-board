@@ -235,3 +235,44 @@ async fn a_task_without_a_worktree_never_lists_the_checkout() {
         assert_eq!(listed(&state, &id).await.keys().collect::<Vec<_>>(), ["stored.txt"], "{status}");
     }
 }
+
+/// What the MCP `get_changes` tool and the `changes` resource answer for task
+/// `id`: the JSON they hold.
+async fn mcp_changes(state: &AppState, id: &str) -> (serde_json::Value, serde_json::Value) {
+    let tool = crate::mcp::tools::call_tool(state, "get_changes", json!({ "task_id": id })).await;
+    assert_ne!(tool["isError"], true, "{tool}");
+    let uri = format!("agentboard://tasks/{id}/changes");
+    let resource = crate::mcp::resources::read_resource(state, &uri).await;
+    let text = |value: &serde_json::Value| serde_json::from_str(value.as_str().unwrap()).unwrap();
+    (text(&tool["content"][0]["text"]), text(&resource["contents"][0]["text"]))
+}
+
+/// MCP clients see what the dashboard shows: while the agent works, what the
+/// task's worktree holds, not only what a finished run stored.
+#[tokio::test]
+async fn mcp_lists_what_the_worktree_of_a_running_task_holds() {
+    let repo = TestRepo::new();
+    let state = chain_state(&repo).await;
+    let base = head(&repo);
+    let id = task_from(&state, &base, "planning").await;
+    let worktree = Worktree::add(&state, &repo, &id, &base);
+    worktree.write("README.md", "# Test repo\nMore.\n");
+
+    let (tool, resource) = mcp_changes(&state, &id).await;
+    assert_eq!(tool, changes(&state, &id).await);
+    assert_eq!(resource, tool);
+    let paths: Vec<&str> = tool["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["README.md"]);
+}
+
+/// With no worktree and nothing stored, both say there is nothing yet.
+#[tokio::test]
+async fn mcp_says_when_a_task_has_no_changes() {
+    let repo = TestRepo::new();
+    let state = chain_state(&repo).await;
+    let id = task_from(&state, &head(&repo), "planning").await;
+
+    let (tool, resource) = mcp_changes(&state, &id).await;
+    assert_eq!(tool["error"], "no_changes_available", "{tool}");
+    assert_eq!(resource["error"], "No changes available", "{resource}");
+}

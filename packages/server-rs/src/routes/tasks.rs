@@ -1897,8 +1897,19 @@ async fn get_changes(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     let task = load_task(&state, &id).await?;
+    let changes = task_changes(&state, &task)
+        .await
+        .unwrap_or_else(|| json!({ "files": [], "diff": "" }));
+    Ok(Json(changes).into_response())
+}
+
+/// The changes of `task` as `{files, diff}`, for the route above and the MCP
+/// `get_changes` tool and `changes` resource: what its runs stored, else what
+/// its worktree holds now (first for a canceled or failed task). `None` when a
+/// standard task has neither.
+pub(crate) async fn task_changes(state: &AppState, task: &Task) -> Option<serde_json::Value> {
     if task.kind != TaskKind::Standard {
-        return Ok(Json(spec_changes(&task)).into_response());
+        return Some(spec_changes(task));
     }
 
     let worktree = state
@@ -1906,24 +1917,21 @@ async fn get_changes(
         .get_worktree_path(&task.id)
         .await
         .filter(|path| path.is_dir());
-    let mut stored = stored_changes(&task);
+    let mut stored = stored_changes(task);
 
     // Stored changes come first, but not for a canceled or failed task.
     if !matches!(task.status, TaskStatus::Canceled | TaskStatus::Failed) {
         if let Some(stored) = stored.take() {
-            return Ok(Json(stored).into_response());
+            return Some(stored);
         }
     }
     if let Some(worktree) = worktree {
-        info!(task_id = %id, path = %worktree.display(), "Reading the task's worktree for changes");
-        if let Some(live) = worktree_changes(&worktree, &task).await {
-            return Ok(Json(live).into_response());
+        info!(task_id = %task.id, path = %worktree.display(), "Reading the task's worktree for changes");
+        if let Some(live) = worktree_changes(&worktree, task).await {
+            return Some(live);
         }
     }
-    if let Some(stored) = stored {
-        return Ok(Json(stored).into_response());
-    }
-    Ok(Json(json!({ "files": [], "diff": "" })).into_response())
+    stored
 }
 
 /// The changes a run of `task` stored, when they list a file or a diff.

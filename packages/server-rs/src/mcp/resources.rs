@@ -9,7 +9,7 @@
 //! - `agentboard://status`              - Board setup status
 
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::error::AppError;
 use crate::services::{secrets_service, task_service};
@@ -143,27 +143,21 @@ async fn read_task_changes(state: &AppState, uri: &str, task_id: &str) -> Value 
 
     let result = state
         .db
-        .call(move |conn| {
-            let task = task_service::get_task_by_id(conn, &task_id)?;
-
-            // Try to parse persisted changes_data
-            if let Some(ref changes_json) = task.changes_data {
-                if let Ok(data) = serde_json::from_str::<Value>(changes_json) {
-                    return Ok(data);
-                }
-                warn!(task_id = %task_id, "Failed to parse persisted changes_data");
-            }
-
-            // No changes available
-            Ok(json!({
-                "error": "No changes available",
-                "message": "No worktree or persisted changes found for this task."
-            }))
-        })
+        .call(move |conn| task_service::get_task_by_id(conn, &task_id))
         .await;
 
     match result {
-        Ok(data) => resource_contents(&uri, &data),
+        // What the dashboard's Changes tab shows: stored, or in the task's worktree now
+        Ok(task) => match crate::routes::tasks::task_changes(state, &task).await {
+            Some(changes) => resource_contents(&uri, &changes),
+            None => resource_contents(
+                &uri,
+                &json!({
+                    "error": "No changes available",
+                    "message": "The task's worktree has no changes, and no run of it stored any."
+                }),
+            ),
+        },
         Err(AppError::NotFound(_)) => resource_contents(
             &uri,
             &json!({ "error": "Task not found", "id": task_id_for_error }),
