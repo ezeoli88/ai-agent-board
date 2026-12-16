@@ -35,6 +35,7 @@ import { SpecTaskInfo } from './spec-task-info'
 import { SpecCommitsTab } from './spec-commits-tab'
 import { AdversarialReviewTab } from './adversarial-review-tab'
 import {
+  getChainStatusBadgeOverride,
   isAdversarialReviewRunning,
   openAdversarialIssuesCount,
 } from '../utils/spec-chain'
@@ -104,6 +105,7 @@ export function TaskDrawer() {
 
   const openAiIssues = task?.kind === 'spec_pr' ? openAdversarialIssuesCount(task.adversarial_review) : 0
   const reviewRunning = task ? isAdversarialReviewRunning(task) : false
+  const statusOverride = task ? getChainStatusBadgeOverride(task) : null
   const committedCount = specTasks.filter((t) => t.status === 'done').length
 
   // Resizable drawer width
@@ -176,7 +178,11 @@ export function TaskDrawer() {
             <SheetHeader className="px-4 pt-4 pb-3 border-b space-y-3 flex-shrink-0">
               <div className="flex items-center justify-between gap-2 pr-8">
                 <div className="flex items-center gap-2 min-w-0">
-                  <StatusBadge status={task.status} />
+                  <StatusBadge
+                    status={task.status}
+                    label={statusOverride?.label}
+                    variant={statusOverride?.variant}
+                  />
                   {task.kind === 'spec_task' && prTask && (
                     <Button
                       type="button"

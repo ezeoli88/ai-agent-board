@@ -318,6 +318,28 @@ describe('useBoardTasks', () => {
     expect(result.current.columns.done).toHaveLength(0)
     expect(result.current.columns.todo).toHaveLength(0)
   })
+
+  it('keeps a Spec PR in In Review while a read-only adversarial review is running', async () => {
+    const tasks = [
+      createMockChainTask({ id: 'st-1', spec_id: 'spec-py', spec_order: 1, status: 'done', commit_sha: '111aaaa' }),
+      createMockChainTask({
+        id: 'pr-1',
+        kind: 'spec_pr',
+        spec_id: 'spec-py',
+        status: 'coding',
+        verification: { result: 'done', tests: 'pass', notes: '', dirty_files: [] },
+        adversarial_review: { status: 'running', summary: '', findings: [] },
+      }),
+    ]
+    mockTasksEndpoint(tasks)
+    const { wrapper } = createWrapper()
+
+    const { result } = renderHook(() => useBoardTasks(), { wrapper })
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+
+    expect(result.current.columns.inReview.map((t) => t.id)).toEqual(['pr-1'])
+    expect(result.current.columns.inProgress).toHaveLength(0)
+  })
 })
 
 describe('getColumnConfig', () => {

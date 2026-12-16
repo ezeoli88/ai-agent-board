@@ -102,4 +102,24 @@ describe('SpecMasterCard', () => {
     renderWithProviders(<SpecMasterCard task={pr} specTasks={[]} />)
     expect(screen.getByText('1 hallazgo AI')).toBeInTheDocument()
   })
+
+  it('shows AI Review badge instead of Coding while adversarial review is running', () => {
+    mockSpec()
+    const pr = createMockChainTask({
+      id: 'pr-3',
+      kind: 'spec_pr',
+      status: 'coding',
+      verification: { result: 'done', tests: 'pass', notes: '', dirty_files: [] },
+      adversarial_review: {
+        status: 'running',
+        summary: '',
+        findings: [],
+        agent_type: 'codex',
+      },
+    })
+
+    renderWithProviders(<SpecMasterCard task={pr} specTasks={[]} />)
+    expect(screen.getByText('AI Review')).toBeInTheDocument()
+    expect(screen.queryByText('Coding')).not.toBeInTheDocument()
+  })
 })

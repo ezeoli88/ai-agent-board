@@ -108,3 +108,19 @@ export function areChecksRunning(
     !isAdversarialReviewRunning(task)
   )
 }
+
+/**
+ * Display badge override for `spec_pr` runs that share the internal `coding`
+ * checkout lock (read-only adversarial review or verification checks).
+ */
+export function getChainStatusBadgeOverride(
+  task: Pick<Task, 'kind' | 'status' | 'verification' | 'adversarial_review'>,
+): { label: string; variant: 'purple' | 'default' } | null {
+  if (isAdversarialReviewRunning(task)) {
+    return { label: 'AI Review', variant: 'purple' }
+  }
+  if (areChecksRunning(task)) {
+    return { label: 'Verifying', variant: 'default' }
+  }
+  return null
+}

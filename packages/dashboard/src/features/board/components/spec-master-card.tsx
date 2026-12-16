@@ -19,6 +19,7 @@ import { useTaskUIStore } from '@/features/tasks/stores/task-ui-store'
 import { areChecksCanceled } from '@/features/tasks/utils/cancellation'
 import {
   areChecksRunning,
+  getChainStatusBadgeOverride,
   isAdversarialReviewRunning,
   isAdversarialReviewStale,
   isVerificationClean,
@@ -66,6 +67,7 @@ export function SpecMasterCard({ task, specTasks }: SpecMasterCardProps) {
 
   const checksRunning = areChecksRunning(task)
   const reviewRunning = isAdversarialReviewRunning(task)
+  const statusOverride = getChainStatusBadgeOverride(task)
   const checksAreStale = isVerificationStale(task)
   const reviewIsStale = isAdversarialReviewStale(task)
   const openAiIssues = openAdversarialIssuesCount(task.adversarial_review)
@@ -78,19 +80,21 @@ export function SpecMasterCard({ task, specTasks }: SpecMasterCardProps) {
     ? 'border-l-red-500'
     : isDone
       ? 'border-l-emerald-500'
-      : isWorking
-        ? 'border-l-blue-500'
-        : isReview
-          ? 'border-l-purple-500'
+      : reviewRunning || isReview
+        ? 'border-l-purple-500'
+        : isWorking
+          ? 'border-l-blue-500'
           : 'border-l-slate-400'
 
   const progressBarClass = isFailed
     ? 'bg-destructive'
     : isDone
       ? 'bg-emerald-500'
-      : isWorking
-        ? 'bg-blue-500'
-        : 'bg-purple-500'
+      : reviewRunning || isReview
+        ? 'bg-purple-500'
+        : isWorking
+          ? 'bg-blue-500'
+          : 'bg-purple-500'
 
   const handleOpenCard = () => {
     openDrawer(task.id)
@@ -159,18 +163,28 @@ export function SpecMasterCard({ task, specTasks }: SpecMasterCardProps) {
         {branchName && (
           <div
             title={targetBranch ? `${branchName} → ${targetBranch}` : branchName}
-            className="flex items-center gap-1.5 rounded border bg-muted/40 px-2 py-1 font-mono text-xs text-muted-foreground min-w-0 overflow-hidden"
+            className="flex items-center gap-1 rounded border bg-muted/40 px-2 py-1 font-mono text-xs text-muted-foreground min-w-0 overflow-hidden"
           >
             <GitBranch className="h-3 w-3 shrink-0" aria-hidden />
             <span className="truncate min-w-0 flex-1">{branchName}</span>
-            {targetBranch && <span className="shrink-0 opacity-75">→ {targetBranch}</span>}
+            {targetBranch && (
+              <>
+                <span className="shrink-0 opacity-60">→</span>
+                <span className="truncate min-w-0 max-w-[42%] opacity-80">{targetBranch}</span>
+              </>
+            )}
           </div>
         )}
 
         {/* Status + progress bar */}
         <div className="space-y-1.5 min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
-            <StatusBadge status={task.status} className="text-xs" />
+            <StatusBadge
+              status={task.status}
+              label={statusOverride?.label}
+              variant={statusOverride?.variant}
+              className="text-xs"
+            />
 
             {isWorking && <Loader2 className="h-3 w-3 animate-spin text-primary shrink-0" />}
             {isFailed && <AlertCircle className="h-3 w-3 text-destructive shrink-0" />}
@@ -203,17 +217,6 @@ export function SpecMasterCard({ task, specTasks }: SpecMasterCardProps) {
         {/* Verification & Adversarial Review badges on Spec PR */}
         {isPrCard && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {checksRunning && (
-              <span className="rounded bg-blue-500/10 px-1.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-400">
-                Running checks…
-              </span>
-            )}
-            {reviewRunning && (
-              <span className="rounded bg-purple-500/10 px-1.5 py-0.5 text-xs font-medium text-purple-700 dark:text-purple-400">
-                Running AI review…
-              </span>
-            )}
-
             {checksAreStale && task.status === 'awaiting_review' && (
               <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400">
                 Checks out of date

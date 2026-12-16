@@ -2,7 +2,7 @@
 
 import { useMemo } from 'react'
 import { useTasks } from '@/features/tasks/hooks/use-tasks'
-import { isChainTask } from '@/features/tasks/utils/spec-chain'
+import { isAdversarialReviewRunning, isChainTask } from '@/features/tasks/utils/spec-chain'
 import type { Task } from '@/features/tasks/types'
 import { BOARD_COLUMNS, STATUS_TO_COLUMN, type BoardState, type BoardColumnId } from '../types'
 
@@ -46,9 +46,13 @@ function resolveSpecGroup(groupTasks: Task[]): {
   }, 0)
 
   if (prTask) {
+    // Keep the spec in In Review while a read-only adversarial review runs
+    const columnId: BoardColumnId = isAdversarialReviewRunning(prTask)
+      ? 'inReview'
+      : (STATUS_TO_COLUMN[prTask.status] ?? 'inReview')
     return {
       primary: prTask,
-      columnId: STATUS_TO_COLUMN[prTask.status] ?? 'inReview',
+      columnId,
       specTasks,
       latestUpdatedAt,
     }
