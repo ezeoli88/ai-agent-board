@@ -92,7 +92,7 @@ const TASK_COLUMNS: &str = "\
     repository_id, user_input, generated_spec, generated_spec_at, \
     final_spec, spec_approved_at, was_spec_edited, branch_name, pr_number, \
     agent_type, agent_model, changes_data, conflict_files, base_commit, spec_id, agent_effort, \
-    kind, spec_order, touches, commit_sha, extra_files, verification, run_note";
+    kind, spec_order, touches, commit_sha, extra_files, verification, run_note, adversarial_review";
 
 /// Whitelist of columns allowed in UPDATE operations (matches TS ALLOWED_UPDATE_COLUMNS).
 const ALLOWED_UPDATE_COLUMNS: &[&str] = &[
@@ -126,6 +126,7 @@ const ALLOWED_UPDATE_COLUMNS: &[&str] = &[
     "extra_files",
     "verification",
     "run_note",
+    "adversarial_review",
 ];
 
 // ============================================================================
@@ -160,7 +161,7 @@ fn safe_parse_json<T: serde::de::DeserializeOwned>(value: Option<String>) -> Opt
 ///   16:final_spec, 17:spec_approved_at, 18:was_spec_edited, 19:branch_name,
 ///   20:pr_number, 21:agent_type, 22:agent_model, 23:changes_data, 24:conflict_files,
 ///   25:base_commit, 26:spec_id, 27:agent_effort, 28:kind, 29:spec_order, 30:touches,
-///   31:commit_sha, 32:extra_files, 33:verification, 34:run_note
+///   31:commit_sha, 32:extra_files, 33:verification, 34:run_note, 35:adversarial_review
 pub fn row_to_task(row: &Row) -> Result<Task, rusqlite::Error> {
     let status_str: String = row.get(7)?;
     let status: TaskStatus = status_str.parse().map_err(|e: String| {
@@ -214,6 +215,7 @@ pub fn row_to_task(row: &Row) -> Result<Task, rusqlite::Error> {
         extra_files: safe_parse_json_array(row.get(32)?),
         verification: safe_parse_json(row.get(33)?),
         run_note: row.get(34)?,
+        adversarial_review: safe_parse_json(row.get(35)?),
     })
 }
 
@@ -601,6 +603,20 @@ pub fn update_task(
         }
     }
 
+    // adversarial_review: Option<Option<AdversarialReview>> -> JSON or NULL
+    if let Some(ref val) = input.adversarial_review {
+        if ALLOWED_UPDATE_COLUMNS.contains(&"adversarial_review") {
+            let json = val
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize adversarial_review: {e}")))?;
+            sets.push(format!("adversarial_review = ?{}", idx));
+            values.push(Box::new(json));
+            idx += 1;
+        }
+    }
+
     // pr_number: Option<Option<i64>>
     if let Some(ref val) = input.pr_number {
         if ALLOWED_UPDATE_COLUMNS.contains(&"pr_number") {
@@ -974,7 +990,8 @@ mod tests {
                 commit_sha TEXT,
                 extra_files TEXT,
                 verification TEXT,
-                run_note TEXT
+                run_note TEXT,
+                adversarial_review TEXT
             );
             CREATE INDEX idx_tasks_status ON tasks(status);
             CREATE INDEX idx_tasks_created_at ON tasks(created_at);

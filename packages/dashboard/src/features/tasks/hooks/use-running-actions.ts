@@ -13,6 +13,7 @@ type TrackedAction =
   | 'back_to_review'
   | 'mark_done'
   | 'run_checks'
+  | 'adversarial_review'
 
 /** `mutationKey` of an action of a task's card, for `useRunningActions` to find it. */
 export function taskActionKey(taskId: string, action: TrackedAction) {

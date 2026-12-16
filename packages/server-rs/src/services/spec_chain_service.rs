@@ -12,7 +12,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 use crate::models::sdd::SpecStage;
 use crate::models::spec::{Spec, SpecStatus, UpdateSpecInput};
-use crate::models::task::{SpecPrVerification, Task, TaskKind, TaskStatus};
+use crate::models::task::{AdversarialReview, SpecPrVerification, Task, TaskKind, TaskStatus};
 use crate::services::task_event_service::{self, PersistEvent};
 use crate::services::task_service::{self, ChainTaskInput};
 use crate::services::spec_service;
@@ -30,6 +30,10 @@ pub(crate) const CHANGES_RESTART_NOTE: &str =
 /// again by itself.
 pub(crate) const CHECKS_RESTART_NOTE: &str =
     "The checks were interrupted by a server restart and did not finish. Click Run checks again, or create the PR without them.";
+
+/// What a PR card says when a restart cut its adversarial code review.
+pub(crate) const REVIEW_RESTART_NOTE: &str =
+    "The adversarial review was interrupted by a server restart and did not finish. Run it again when ready.";
 
 /// Why a PR card is back in review after a restart cut its Create PR.
 pub(crate) const PR_RESTART_NOTE: &str =
@@ -693,6 +697,108 @@ pub fn begin_pr_checks(conn: &Connection, task_id: &str, commits: Option<&PrTip>
     begin_pr_run(conn, task_id, None, commits)
 }
 
+/// The user runs an adversarial code review on the PR card: card and spec run
+/// in read-only mode (`status = 'coding'`, `adversarial_review.status = 'running'`),
+/// preserving `verification` and `run_note`.
+pub fn begin_pr_review(
+    conn: &Connection,
+    task_id: &str,
+    review: &AdversarialReview,
+    commits: Option<&PrTip>,
+) -> Result<Task, AppError> {
+    let tx = conn.unchecked_transaction().map_err(db)?;
+    let task = task_service::get_task_by_id(&tx, task_id)?;
+    require_kind(&task, TaskKind::SpecPr)?;
+    let spec_id = task_spec_id(&task)?.to_string();
+    let spec = spec_service::get_spec_by_id(&tx, &spec_id)?;
+    ensure_no_other_chain_running(&tx, &spec.repository_id, &spec_id)?;
+    let spec_changed = tx
+        .execute(
+            "UPDATE specs SET status = 'generating', updated_at = ?2
+             WHERE id = ?1 AND stage = 'sent' AND status = 'ready'",
+            rusqlite::params![spec_id, now()],
+        )
+        .map_err(db)?;
+    if spec_changed == 0 {
+        return Err(AppError::Conflict("The spec is not ready for an adversarial review.".to_string()));
+    }
+    let changed = tx
+        .execute(
+            "UPDATE tasks SET status = 'coding', error = NULL, adversarial_review = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'awaiting_review'",
+            rusqlite::params![task_id, json(review)?, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(not_awaiting_review(&task));
+    }
+    if let Some(tip) = commits {
+        store_tip(&tx, &task, tip)?;
+    }
+    tx.commit().map_err(db)?;
+    task_service::get_task_by_id(conn, task_id)
+}
+
+/// Adversarial review finished (completed, failed or canceled): the card returns
+/// to `awaiting_review`, its `verification` stays untouched, and the spec is `ready`.
+pub fn record_adversarial_review(
+    conn: &Connection,
+    task_id: &str,
+    review: &AdversarialReview,
+) -> Result<(), AppError> {
+    let tx = conn.unchecked_transaction().map_err(db)?;
+    let task = task_service::get_task_by_id(&tx, task_id)?;
+    require_kind(&task, TaskKind::SpecPr)?;
+    let changed = tx
+        .execute(
+            "UPDATE tasks SET status = 'awaiting_review', adversarial_review = ?2,
+                              error = NULL, updated_at = ?3
+             WHERE id = ?1 AND status = 'coding'",
+            rusqlite::params![task_id, json(review)?, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(AppError::Conflict(format!(
+            "The PR card is not running an adversarial review (status: {}).",
+            task.status
+        )));
+    }
+    release_spec(&tx, task_spec_id(&task)?)?;
+    tx.commit().map_err(db)?;
+    Ok(())
+}
+
+/// Toggles `resolved` on one finding of a spec PR card's adversarial review.
+pub fn update_adversarial_finding_resolved(
+    conn: &Connection,
+    task_id: &str,
+    finding_id: &str,
+    resolved: bool,
+) -> Result<Task, AppError> {
+    let tx = conn.unchecked_transaction().map_err(db)?;
+    let task = task_service::get_task_by_id(&tx, task_id)?;
+    require_kind(&task, TaskKind::SpecPr)?;
+    let mut review = task
+        .adversarial_review
+        .ok_or_else(|| AppError::NotFound("This card has no adversarial review yet.".to_string()))?;
+    if review.is_running() {
+        return Err(AppError::Conflict(
+            "Cannot update findings while an adversarial review is running.".to_string(),
+        ));
+    }
+    let Some(finding) = review.findings.iter_mut().find(|f| f.id == finding_id) else {
+        return Err(AppError::NotFound(format!("Finding not found: {finding_id}")));
+    };
+    finding.resolved = resolved;
+    tx.execute(
+        "UPDATE tasks SET adversarial_review = ?2, updated_at = ?3 WHERE id = ?1",
+        rusqlite::params![task_id, json(&review)?, now()],
+    )
+    .map_err(db)?;
+    tx.commit().map_err(db)?;
+    task_service::get_task_by_id(conn, task_id)
+}
+
 /// Runs the PR card again: on the user's `request`, or on its checks without one.
 fn begin_pr_run(
     conn: &Connection,
@@ -1075,6 +1181,28 @@ pub fn record_pr_outcome(conn: &Connection, task_id: &str, merged: bool) -> Resu
     Ok(())
 }
 
+/// The PR card was merged locally: `approved` → `done`, closing its spec as
+/// `ready` in the same transaction. Returns `false` if the card was no longer
+/// `approved`.
+pub fn finish_spec_local_merge(conn: &Connection, task_id: &str) -> Result<bool, AppError> {
+    let tx = conn.unchecked_transaction().map_err(db)?;
+    let task = task_service::get_task_by_id(&tx, task_id)?;
+    require_kind(&task, TaskKind::SpecPr)?;
+    let changed = tx
+        .execute(
+            "UPDATE tasks SET status = 'done', conflict_files = NULL, error = NULL, updated_at = ?2
+             WHERE id = ?1 AND status = 'approved'",
+            rusqlite::params![task_id, now()],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    close_spec_for_pr(&tx, task_id, true)?;
+    tx.commit().map_err(db)?;
+    Ok(true)
+}
+
 /// The user finished the PR card without a PR (card `done`, spec closed
 /// `ready`), in one transaction. Only a card awaiting review; the reason its
 /// last action failed is cleared. Never while a run holds the card.
@@ -1196,13 +1324,22 @@ pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppErr
     }
 
     for id in ids("SELECT id FROM tasks WHERE kind = 'spec_pr' AND status = 'coding'")? {
-        let has_verification: bool = tx
-            .query_row(
-                "SELECT verification IS NOT NULL FROM tasks WHERE id = ?1",
-                [&id],
-                |row| row.get(0),
+        let current = task_service::get_task_by_id(&tx, &id)?;
+        if current.is_adversarial_review_running() {
+            let mut failed_review = current.adversarial_review.unwrap();
+            failed_review.status = "failed".to_string();
+            failed_review.error = Some(REVIEW_RESTART_NOTE.to_string());
+            failed_review.reviewed_at = Some(now());
+            tx.execute(
+                "UPDATE tasks SET status = 'awaiting_review', adversarial_review = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                rusqlite::params![id, json(&failed_review)?, now()],
             )
             .map_err(db)?;
+            cut.push((id, REVIEW_RESTART_NOTE));
+            continue;
+        }
+        let has_verification = current.verification.is_some();
         let note = if has_verification { CHANGES_RESTART_NOTE } else { CHECKS_RESTART_NOTE };
         if has_verification {
             tx.execute(
@@ -1212,7 +1349,7 @@ pub fn reset_interrupted_chains(conn: &Connection) -> Result<Vec<String>, AppErr
             )
             .map_err(db)?;
         } else {
-            let spec_id = task_service::get_task_by_id(&tx, &id)?.spec_id;
+            let spec_id = current.spec_id;
             let blocked = SpecPrVerification {
                 result: "blocked".to_string(),
                 tests: "n/a".to_string(),

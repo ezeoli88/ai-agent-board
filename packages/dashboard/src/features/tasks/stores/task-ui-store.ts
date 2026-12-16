@@ -27,6 +27,8 @@ export function setDrawerNavigator(navigator: DrawerNavigator | null) {
   drawerNavigator = navigator
 }
 
+export type DrawerTab = 'chat' | 'commits' | 'review'
+
 interface TaskUIState {
   // Filter state
   statusFilter: TaskStatus[];
@@ -67,7 +69,10 @@ interface TaskUIState {
 
   // Drawer state (ephemeral, not persisted)
   drawerTaskId: string | null;
+  drawerInitialTab: DrawerTab | null;
   openDrawer: (taskId: string) => void;
+  openDrawerWithTab: (taskId: string, tab: DrawerTab) => void;
+  clearDrawerTabIntent: () => void;
   closeDrawer: () => void;
 
   // Last used agent preferences (persisted)
@@ -154,11 +159,20 @@ export const useTaskUIStore = create<TaskUIState>()(
 
       // Drawer state (ephemeral, not persisted)
       drawerTaskId: null,
+      drawerInitialTab: null,
       openDrawer: (taskId) => {
+        set({ drawerInitialTab: null })
         if (drawerNavigator) drawerNavigator(taskId)
         else set({ drawerTaskId: taskId })
       },
+      openDrawerWithTab: (taskId, tab) => {
+        set({ drawerInitialTab: tab })
+        if (drawerNavigator) drawerNavigator(taskId)
+        else set({ drawerTaskId: taskId })
+      },
+      clearDrawerTabIntent: () => set({ drawerInitialTab: null }),
       closeDrawer: () => {
+        set({ drawerInitialTab: null })
         if (drawerNavigator) drawerNavigator(null)
         else set({ drawerTaskId: null })
       },

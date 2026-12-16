@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::models::sdd::{BriefCategories, GeneratedTask, SecurityFinding, ValidationGap};
+use crate::models::task::{AdversarialFinding, ReviewSeverity};
 
 /// Text between the **last** `---{name}_START---` and the `---{name}_END---`
 /// that follows it, trimmed. `None` if either marker is missing or the block
@@ -283,6 +284,78 @@ pub fn verdict_failure_message(v: &TaskVerdict) -> String {
     } else {
         format!("The agent reported failing tests: {}", v.notes)
     }
+}
+
+/// Most findings one adversarial review run may return.
+pub const MAX_REVIEW_FINDINGS: usize = 50;
+
+/// Parsed result of an `ADVERSARIAL_REVIEW` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdversarialReviewOutput {
+    pub summary: String,
+    pub findings: Vec<AdversarialFinding>,
+}
+
+#[derive(Deserialize)]
+struct RawAdversarialReview {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    findings: Vec<RawAdversarialFinding>,
+}
+
+#[derive(Deserialize)]
+struct RawAdversarialFinding {
+    severity: ReviewSeverity,
+    title: String,
+    file: String,
+    #[serde(default)]
+    line: Option<u32>,
+    detail: String,
+    #[serde(default)]
+    suggestion: String,
+}
+
+/// Parses the `ADVERSARIAL_REVIEW` block a read-only code review run ends with
+/// (last block wins). Assigns deterministic IDs (`F001`, `F002`, ...).
+pub fn parse_adversarial_review(output: &str) -> Result<AdversarialReviewOutput, String> {
+    let block = extract_block(output, "ADVERSARIAL_REVIEW")
+        .ok_or("missing ADVERSARIAL_REVIEW block")?;
+    let raw: RawAdversarialReview = parse_block_json(block, "ADVERSARIAL_REVIEW")?;
+    if raw.findings.len() > MAX_REVIEW_FINDINGS {
+        return Err(format!(
+            "the adversarial review returned {} findings; the limit is {MAX_REVIEW_FINDINGS}",
+            raw.findings.len()
+        ));
+    }
+    let mut findings = Vec::with_capacity(raw.findings.len());
+    for (idx, item) in raw.findings.into_iter().enumerate() {
+        let title = item.title.trim().to_string();
+        let file = item.file.trim().to_string();
+        let detail = item.detail.trim().to_string();
+        let suggestion = item.suggestion.trim().to_string();
+        if title.is_empty() {
+            return Err(format!("finding {} has no title", idx + 1));
+        }
+        if file.is_empty() {
+            return Err(format!("finding {} has no file", idx + 1));
+        }
+        if detail.is_empty() {
+            return Err(format!("finding {} has no detail", idx + 1));
+        }
+        findings.push(AdversarialFinding {
+            id: format!("F{:03}", idx + 1),
+            severity: item.severity,
+            title,
+            file,
+            line: item.line.filter(|&l| l > 0),
+            detail,
+            suggestion,
+            resolved: false,
+        });
+    }
+    let summary = raw.summary.trim().to_string();
+    Ok(AdversarialReviewOutput { summary, findings })
 }
 
 /// Parses a block's JSON. An agent may write a key twice, which serde refuses;
@@ -932,5 +1005,57 @@ mod tests {
     fn a_repeated_key_the_server_does_not_read_is_ignored() {
         let s = verdict_block(r#"{"result":"done","tests":"pass","notes":"x","extra":1,"extra":2}"#);
         assert!(parse_task_verdict(&s).unwrap().is_success());
+    }
+
+    #[test]
+    fn parses_adversarial_review_clean_and_with_findings() {
+        let clean = "Looks good.\n---ADVERSARIAL_REVIEW_START---\n{\"summary\":\"No issues found.\",\"findings\":[]}\n---ADVERSARIAL_REVIEW_END---";
+        let out = parse_adversarial_review(clean).unwrap();
+        assert_eq!(out.summary, "No issues found.");
+        assert!(out.findings.is_empty());
+
+        let with_findings = r#"
+---ADVERSARIAL_REVIEW_START---
+```json
+{
+  "summary": "Found one blocker and one nit.",
+  "findings": [
+    {
+      "severity": "blocker",
+      "title": "Orphaned child process",
+      "file": "backend/runner.py",
+      "line": 84,
+      "detail": "Does not kill process tree on Windows.",
+      "suggestion": "Use CREATE_NEW_PROCESS_GROUP."
+    },
+    {
+      "severity": "nit",
+      "title": "Leftover config",
+      "file": "tsconfig.old.json",
+      "line": 0,
+      "detail": "Unused config file.",
+      "suggestion": "Delete it."
+    }
+  ]
+}
+```
+---ADVERSARIAL_REVIEW_END---
+"#;
+        let out = parse_adversarial_review(with_findings).unwrap();
+        assert_eq!(out.findings.len(), 2);
+        assert_eq!(out.findings[0].id, "F001");
+        assert_eq!(out.findings[0].severity, ReviewSeverity::Blocker);
+        assert_eq!(out.findings[0].line, Some(84));
+        assert!(!out.findings[0].resolved);
+        assert_eq!(out.findings[1].id, "F002");
+        assert_eq!(out.findings[1].severity, ReviewSeverity::Nit);
+        assert_eq!(out.findings[1].line, None);
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_adversarial_review() {
+        assert!(parse_adversarial_review("no block").unwrap_err().contains("missing ADVERSARIAL_REVIEW"));
+        let bad = "---ADVERSARIAL_REVIEW_START---\n{\"summary\":\"x\",\"findings\":[{\"severity\":\"critical\",\"title\":\"t\",\"file\":\"f\",\"detail\":\"d\"}]}\n---ADVERSARIAL_REVIEW_END---";
+        assert!(parse_adversarial_review(bad).unwrap_err().contains("invalid ADVERSARIAL_REVIEW JSON"));
     }
 }

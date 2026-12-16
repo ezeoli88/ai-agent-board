@@ -169,6 +169,58 @@ impl SpecPrVerification {
     }
 }
 
+/// Severity of one finding reported by an adversarial code review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSeverity {
+    Blocker,
+    Warning,
+    Nit,
+}
+
+/// One concrete issue found during an adversarial code review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdversarialFinding {
+    pub id: String,
+    pub severity: ReviewSeverity,
+    pub title: String,
+    pub file: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+    pub detail: String,
+    pub suggestion: String,
+    #[serde(default)]
+    pub resolved: bool,
+}
+
+/// Persisted state and findings of an adversarial code review on a spec PR card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdversarialReview {
+    /// `"running"`, `"completed"`, `"failed"`, or `"canceled"`.
+    pub status: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<AdversarialFinding>,
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    #[serde(default)]
+    pub agent_model: Option<String>,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub reviewed_at: Option<String>,
+}
+
+impl AdversarialReview {
+    /// True while a read-only adversarial review run holds the card.
+    pub fn is_running(&self) -> bool {
+        self.status == "running"
+    }
+}
+
 /// Complete Task entity with all fields from the two-agent workflow.
 ///
 /// Maps 1:1 to the `tasks` SQLite table. JSON fields (context_files,
@@ -240,6 +292,8 @@ pub struct Task {
     pub extra_files: Vec<String>,
     /// Verification result of a spec PR card (JSON object in DB).
     pub verification: Option<SpecPrVerification>,
+    /// Adversarial code review result or running state of a spec PR card (JSON object in DB).
+    pub adversarial_review: Option<AdversarialReview>,
     /// Note about the last run (why it stopped, what the agent said).
     pub run_note: Option<String>,
 
@@ -255,6 +309,18 @@ pub struct Task {
     pub created_at: String,
     /// ISO timestamp when the task was last updated.
     pub updated_at: String,
+}
+
+impl Task {
+    /// True while this spec PR card is running a read-only adversarial review.
+    pub fn is_adversarial_review_running(&self) -> bool {
+        self.kind == TaskKind::SpecPr
+            && self.status == TaskStatus::Coding
+            && self
+                .adversarial_review
+                .as_ref()
+                .is_some_and(AdversarialReview::is_running)
+    }
 }
 
 /// Input for creating a new task in the two-agent workflow.
@@ -360,6 +426,9 @@ pub struct UpdateTaskInput {
     /// Nullable: `Some(None)` means explicitly set to NULL.
     #[serde(skip_deserializing)]
     pub verification: Option<Option<SpecPrVerification>>,
+    /// Nullable: `Some(None)` means explicitly set to NULL.
+    #[serde(skip_deserializing)]
+    pub adversarial_review: Option<Option<AdversarialReview>>,
     /// Nullable: `Some(None)` means explicitly set to NULL.
     #[serde(skip_deserializing)]
     pub run_note: Option<Option<String>>,

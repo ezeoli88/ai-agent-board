@@ -81,6 +81,24 @@ struct FeedbackBody {
     message: Option<String>,
 }
 
+/// Optional body for `POST /:id/adversarial-review` to pick a reviewer agent/model.
+#[derive(Debug, Default, Deserialize)]
+struct AdversarialReviewBody {
+    #[serde(default)]
+    agent_type: Option<String>,
+    #[serde(default)]
+    agent_model: Option<String>,
+    #[serde(default)]
+    agent_effort: Option<String>,
+}
+
+/// Body for `PATCH /:id/adversarial-review` to toggle one finding's `resolved` flag.
+#[derive(Debug, Deserialize)]
+struct PatchAdversarialFindingBody {
+    finding_id: String,
+    resolved: bool,
+}
+
 // ============================================================================
 // Router
 // ============================================================================
@@ -100,6 +118,10 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/execute", post(execute_task))
         .route("/{id}/feedback", post(send_feedback))
         .route("/{id}/verify", post(verify_spec_pr))
+        .route(
+            "/{id}/adversarial-review",
+            post(run_adversarial_review).patch(patch_adversarial_review_finding),
+        )
         .route("/{id}/cancel", post(cancel_task))
         .route("/{id}/approve", post(approve_task))
         .route("/{id}/merge-local", get(task_merge::merge_local_info).post(task_merge::merge_locally))
@@ -142,6 +164,7 @@ const TASK_TAKES_NO_MESSAGE: &str =
     "The agent can't take messages while it works. Once the spec's tasks are done, ask for changes on its PR card.";
 const NO_RUN_TO_CANCEL: &str = "No agent is running for this task.";
 const NO_CHECKS: &str = "Only the PR card of a spec has checks to run.";
+const NO_ADVERSARIAL_REVIEW: &str = "Only the PR card of a spec supports adversarial code review.";
 const NOT_STARTED: &str = "This task has not started yet, so it has no code to open.";
 const NO_OWN_CONFLICTS: &str =
     "A spec's tasks have no conflicts of their own. They are resolved on the spec's PR card.";
@@ -175,6 +198,8 @@ pub(crate) enum TaskAction {
     Cancel { running: bool },
     /// verify: run the PR card's checks again.
     Verify,
+    /// adversarial-review: run a read-only adversarial code review on the PR card.
+    AdversarialReview,
     /// approve: create the PR (MCP `approve_changes`).
     Approve,
     /// pr-merged and pr-closed (MCP `mark_pr_merged`, `mark_pr_closed`).
@@ -221,19 +246,20 @@ pub(crate) fn guard_spec_task(task: &Task, action: TaskAction) -> Result<(), App
         (_, A::Cancel { running: false }) => refuse(NO_RUN_TO_CANCEL),
         (TaskKind::SpecTask, A::Feedback { running: false }) => refuse(RETRY_ON_SPEC),
         (TaskKind::SpecTask, A::Verify) => refuse(NO_CHECKS),
+        (TaskKind::SpecTask, A::AdversarialReview) => refuse(NO_ADVERSARIAL_REVIEW),
         (TaskKind::SpecTask, A::RequestChanges | A::Approve | A::PrOutcome | A::MarkDone) => refuse(CHAIN_OWNED),
         (TaskKind::SpecPr, A::RequestChanges) => refuse(CHANGES_IN_CHAT),
-        (TaskKind::SpecPr, A::Feedback { running: false } | A::Verify | A::Approve)
+        (TaskKind::SpecPr, A::Feedback { running: false } | A::Verify | A::AdversarialReview | A::Approve)
             if task.status == TaskStatus::MergeConflicts =>
         {
             refuse(RESOLVE_FIRST)
         }
-        (TaskKind::SpecPr, A::Feedback { running: false } | A::Verify | A::Approve)
+        (TaskKind::SpecPr, A::Feedback { running: false } | A::Verify | A::AdversarialReview | A::Approve)
             if task.status != TaskStatus::AwaitingReview =>
         {
             Err(spec_chain_service::not_awaiting_review(task))
         }
-        (TaskKind::SpecPr, A::Feedback { running: false } | A::Verify | A::Approve | A::PrOutcome | A::MarkDone) => {
+        (TaskKind::SpecPr, A::Feedback { running: false } | A::Verify | A::AdversarialReview | A::Approve | A::PrOutcome | A::MarkDone) => {
             Ok(())
         }
     }
@@ -702,6 +728,62 @@ async fn verify_spec_pr(
         "status": "verification_started",
         "message": "Agent started on the checks",
     })))
+}
+
+/// POST /api/tasks/:id/adversarial-review - Runs a read-only adversarial code
+/// review on a spec's PR card awaiting review.
+async fn run_adversarial_review(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<AdversarialReviewBody>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    info!(id = %id, "POST /tasks/:id/adversarial-review");
+
+    let task = load_task(&state, &id).await?;
+    guard_spec_task(&task, TaskAction::AdversarialReview)?;
+    if task.kind != TaskKind::SpecPr {
+        return Err(AppError::Conflict(NO_ADVERSARIAL_REVIEW.to_string()));
+    }
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let updated = spec_chain::run_adversarial_review(
+        &state,
+        &task,
+        body.agent_type,
+        body.agent_model,
+        body.agent_effort,
+    )
+    .await?;
+    Ok(Json(json!({
+        "status": "review_started",
+        "message": "Adversarial code review started",
+        "adversarial_review": updated.adversarial_review,
+    })))
+}
+
+/// PATCH /api/tasks/:id/adversarial-review - Toggles `resolved` on one finding.
+async fn patch_adversarial_review_finding(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PatchAdversarialFindingBody>,
+) -> Result<Json<Task>, AppError> {
+    info!(id = %id, finding_id = %body.finding_id, resolved = body.resolved, "PATCH /tasks/:id/adversarial-review");
+
+    let task = load_task(&state, &id).await?;
+    if task.kind != TaskKind::SpecPr {
+        return Err(AppError::Conflict(NO_ADVERSARIAL_REVIEW.to_string()));
+    }
+    let task_id = id.clone();
+    let finding_id = body.finding_id;
+    let resolved = body.resolved;
+    let updated = state
+        .db
+        .call(move |conn| spec_chain_service::update_adversarial_finding_resolved(conn, &task_id, &finding_id, resolved))
+        .await?;
+    state.data_emitter.emit_change("task", "updated", Some(&id));
+    if let Some(spec_id) = updated.spec_id.as_deref() {
+        state.data_emitter.emit_change("spec", "updated", Some(spec_id));
+    }
+    Ok(Json(updated))
 }
 
 /// POST /api/tasks/:id/cancel - Cancel task execution.
@@ -2890,6 +2972,7 @@ mod tests {
             TaskAction::Cancel { running: true },
             TaskAction::Cancel { running: false },
             TaskAction::Verify,
+            TaskAction::AdversarialReview,
             TaskAction::Approve,
             TaskAction::PrOutcome,
             TaskAction::MarkDone,

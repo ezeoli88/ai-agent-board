@@ -5,7 +5,14 @@ import { cn } from '@/lib/utils'
 import { useSpecs } from '@/features/specs/hooks/use-specs'
 import { areChecksCanceled, isCancelMessage } from '../utils/cancellation'
 import { parseConflictFiles } from '../utils/conflict-files'
-import { areChecksRunning, isMergeRunning, isVerificationStale, shortSha, staleChecksText } from '../utils/spec-chain'
+import {
+  areChecksRunning,
+  isAdversarialReviewRunning,
+  isMergeRunning,
+  isVerificationStale,
+  shortSha,
+  staleChecksText,
+} from '../utils/spec-chain'
 import type { Task } from '../types'
 
 interface SpecTaskInfoProps {
@@ -64,6 +71,11 @@ function SpecPrDetails({ task }: SpecTaskInfoProps) {
       {areChecksRunning(task) && (
         <p role="status" className="text-muted-foreground">
           Running the checks...
+        </p>
+      )}
+      {isAdversarialReviewRunning(task) && (
+        <p role="status" className="text-muted-foreground">
+          Running adversarial review...
         </p>
       )}
       {verification && (

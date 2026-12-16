@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { renderHook, waitFor } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { server } from '@/test/msw-server'
-import { createMockTask, resetTaskCounter } from '@/test/fixtures'
+import { createMockChainTask, createMockTask, resetTaskCounter } from '@/test/fixtures'
 import { createTestQueryClient } from '@/test/test-utils'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { createElement, type ReactNode } from 'react'
@@ -264,6 +264,59 @@ describe('useBoardTasks', () => {
     expect(result.current.totalTasks).toBe(2)
     expect(result.current.columns.todo).toHaveLength(1)
     expect(result.current.columns.inProgress).toHaveLength(1)
+  })
+
+  it('collapses a spec chain into one master card in In Review when Spec PR awaits review (nothing in Done)', async () => {
+    const tasks = [
+      createMockChainTask({ id: 'st-1', spec_id: 'spec-py', spec_order: 1, status: 'done', commit_sha: '111aaaa' }),
+      createMockChainTask({ id: 'st-2', spec_id: 'spec-py', spec_order: 2, status: 'done', commit_sha: '222bbbb' }),
+      createMockChainTask({ id: 'pr-1', kind: 'spec_pr', spec_id: 'spec-py', status: 'awaiting_review' }),
+      createMockTask({ id: 'std-1', status: 'done' }),
+    ]
+    mockTasksEndpoint(tasks)
+    const { wrapper } = createWrapper()
+
+    const { result } = renderHook(() => useBoardTasks(), { wrapper })
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+
+    expect(result.current.columns.inReview.map((t) => t.id)).toEqual(['pr-1'])
+    expect(result.current.columns.done.map((t) => t.id)).toEqual(['std-1'])
+    expect(result.current.specTasksBySpecId['spec-py'].map((t) => t.id)).toEqual(['st-1', 'st-2'])
+  })
+
+  it('keeps an implementing spec as one card in In Progress without putting committed steps in Done', async () => {
+    const tasks = [
+      createMockChainTask({ id: 'st-1', spec_id: 'spec-py', spec_order: 1, status: 'done', commit_sha: '111aaaa' }),
+      createMockChainTask({ id: 'st-2', spec_id: 'spec-py', spec_order: 2, status: 'coding' }),
+      createMockChainTask({ id: 'st-3', spec_id: 'spec-py', spec_order: 3, status: 'draft' }),
+    ]
+    mockTasksEndpoint(tasks)
+    const { wrapper } = createWrapper()
+
+    const { result } = renderHook(() => useBoardTasks(), { wrapper })
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+
+    expect(result.current.columns.inProgress.map((t) => t.id)).toEqual(['st-2'])
+    expect(result.current.columns.todo).toHaveLength(0)
+    expect(result.current.columns.done).toHaveLength(0)
+    expect(result.current.specTasksBySpecId['spec-py']).toHaveLength(3)
+  })
+
+  it('moves a spec with a failed step as one master card in Failed', async () => {
+    const tasks = [
+      createMockChainTask({ id: 'st-1', spec_id: 'spec-py', spec_order: 1, status: 'done', commit_sha: '111aaaa' }),
+      createMockChainTask({ id: 'st-2', spec_id: 'spec-py', spec_order: 2, status: 'failed' }),
+      createMockChainTask({ id: 'st-3', spec_id: 'spec-py', spec_order: 3, status: 'draft' }),
+    ]
+    mockTasksEndpoint(tasks)
+    const { wrapper } = createWrapper()
+
+    const { result } = renderHook(() => useBoardTasks(), { wrapper })
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+
+    expect(result.current.columns.failed.map((t) => t.id)).toEqual(['st-2'])
+    expect(result.current.columns.done).toHaveLength(0)
+    expect(result.current.columns.todo).toHaveLength(0)
   })
 })
 

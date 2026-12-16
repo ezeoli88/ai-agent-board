@@ -758,6 +758,44 @@ pub(crate) async fn changed_files(
     Ok(split_z(&output.stdout))
 }
 
+/// Unified diff between two commits `from` and `to`, safely truncated to
+/// `max_bytes` on a UTF-8 boundary. Returns `(diff_text, was_truncated)`.
+pub(crate) async fn unified_diff(
+    repo: &Path,
+    from: &str,
+    to: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), AppError> {
+    reject_option_like("commit", from)?;
+    reject_option_like("commit", to)?;
+    let output = run_git_ok(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-color",
+            "--no-renames",
+            from,
+            to,
+            "--",
+        ],
+        "Could not read the diff",
+    )
+    .await?;
+    let full = String::from_utf8_lossy(&output.stdout);
+    if full.len() <= max_bytes {
+        return Ok((full.into_owned(), false));
+    }
+    let mut end = max_bytes;
+    while end > 0 && !full.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok((full[..end].to_string(), true))
+}
+
 /// The `{files, diff}` JSON that `agent_service::extract_changes_data` stores,
 /// computed only between two commits, never from the working tree.
 ///

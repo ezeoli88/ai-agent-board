@@ -1502,6 +1502,7 @@ mod router_tests {
         mod conflicts;
         mod merge_local;
         mod planning;
+        mod review;
         mod stop;
         mod user_commits;
 

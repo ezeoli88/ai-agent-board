@@ -12,9 +12,11 @@ import type { FileChange } from '../types'
 
 interface TaskDiffProps {
   taskId: string
+  /** Stacked layout for narrow containers such as the side drawer (ignores viewport `lg:` breakpoints). */
+  compact?: boolean
 }
 
-export function TaskDiff({ taskId }: TaskDiffProps) {
+export function TaskDiff({ taskId, compact = false }: TaskDiffProps) {
   const { data, isLoading, isError, error } = useTaskChanges(taskId)
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
 
@@ -83,9 +85,21 @@ export function TaskDiff({ taskId }: TaskDiffProps) {
 
       {/* Main diff view */}
       <Card className="overflow-hidden">
-        <div className="flex flex-col lg:flex-row h-[600px]">
+        <div
+          className={
+            compact
+              ? 'flex flex-col h-[480px]'
+              : 'flex flex-col lg:flex-row h-[600px]'
+          }
+        >
           {/* File list sidebar */}
-          <div className="w-full lg:w-64 xl:w-72 border-b lg:border-b-0 lg:border-r flex-shrink-0 h-40 lg:h-full">
+          <div
+            className={
+              compact
+                ? 'w-full border-b flex-shrink-0 h-36'
+                : 'w-full lg:w-64 xl:w-72 border-b lg:border-b-0 lg:border-r flex-shrink-0 h-40 lg:h-full'
+            }
+          >
             <div className="px-3 py-2 border-b bg-muted/30">
               <h3 className="text-sm font-medium">Changed Files</h3>
               <p className="text-xs text-muted-foreground">
@@ -102,7 +116,13 @@ export function TaskDiff({ taskId }: TaskDiffProps) {
           </div>
 
           {/* Diff viewer */}
-          <div className="flex-1 min-w-0 h-[calc(100%-160px)] lg:h-full">
+          <div
+            className={
+              compact
+                ? 'flex-1 min-w-0 h-[calc(100%-144px)]'
+                : 'flex-1 min-w-0 h-[calc(100%-160px)] lg:h-full'
+            }
+          >
             <DiffViewer file={currentFile} />
           </div>
         </div>

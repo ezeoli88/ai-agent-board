@@ -162,11 +162,18 @@ const CONFIRM_DIALOGS: Record<ConfirmedAction, ConfirmDialog> = {
 }
 
 /** Merge locally's dialog, naming what it merges into what, and where. */
-function mergeLocallyDialog(info: Extract<MergeLocalInfo, { available: true }>): ConfirmDialog {
+function mergeLocallyDialog(
+  info: Extract<MergeLocalInfo, { available: true }>,
+  kind: Task['kind'],
+): ConfirmDialog {
   const { task_branch, target_branch, repo_path } = info
+  const description =
+    kind === 'spec_pr'
+      ? `This merges ${task_branch} into ${target_branch} of ${repo_path} and closes the spec. Nothing is pushed. If ${target_branch} is checked out there, its files are updated; otherwise switch to ${target_branch} with git when ready.`
+      : `This merges ${task_branch} into ${target_branch} of ${repo_path}. If ${target_branch} is checked out there, its files are updated, so it must have no uncommitted changes. Nothing is pushed, and the task is marked as done.`
   return {
     ...CONFIRM_DIALOGS.merge_locally,
-    description: `This merges ${task_branch} into ${target_branch} of ${repo_path}. If ${target_branch} is checked out there, its files are updated, so it must have no uncommitted changes. Nothing is pushed, and the task is marked as done.`,
+    description,
   }
 }
 
@@ -212,8 +219,23 @@ const MERGE_LOCALLY_ACTION: ActionConfig = {
   variant: 'default',
 }
 
-function withMergeLocally(actions: ActionConfig[], offered: boolean): ActionConfig[] {
-  if (!offered) return actions
+function withMergeLocally(
+  actions: ActionConfig[],
+  kind: Task['kind'],
+  info: Extract<MergeLocalInfo, { available: true }> | undefined,
+): ActionConfig[] {
+  if (!info) return actions
+  if (kind === 'spec_pr' && info.has_hosted_remote) {
+    // Hosted repo on Spec PR: keep Create PR primary and offer Merge locally right beside it
+    const next: ActionConfig[] = []
+    for (const action of actions) {
+      next.push(action)
+      if (action.type === 'approve') {
+        next.push({ ...MERGE_LOCALLY_ACTION, variant: 'outline' })
+      }
+    }
+    return next
+  }
   return actions.map((action) => (action.type === 'approve' ? MERGE_LOCALLY_ACTION : action))
 }
 
@@ -699,7 +721,7 @@ function RequestChangesDialog({
 export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
   const isCompact = variant === 'compact'
   const mergeLocally = useMergeLocally(task)
-  const actions = withMergeLocally(getActionsForStatus(task), mergeLocally.info !== undefined)
+  const actions = withMergeLocally(getActionsForStatus(task), task.kind, mergeLocally.info)
   const { execute, approve, approvePlan, cancel, extend, requestChanges, markPRMerged, markPRClosed, retry, deleteTask } =
     useTaskActions(task.id, task.kind)
   const startTaskMutation = useStartTask()
@@ -930,7 +952,7 @@ export function TaskActions({ task, variant = 'full' }: TaskActionsProps) {
       if (asksFirst(action)) {
         const dialog =
           action.type === 'merge_locally' && mergeLocally.info
-            ? mergeLocallyDialog(mergeLocally.info)
+            ? mergeLocallyDialog(mergeLocally.info, task.kind)
             : confirmDialogFor(action.type, task.kind)
         return (
           <AlertDialog key={action.label}>

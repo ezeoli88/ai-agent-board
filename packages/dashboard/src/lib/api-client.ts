@@ -242,8 +242,26 @@ export const apiClient = {
  * from this computer and has no GitHub or GitLab remote, where Create PR can't work.
  */
 export type MergeLocalInfo =
-  | { available: true; task_branch: string; target_branch: string; repo_path: string }
+  | {
+      available: true;
+      task_branch: string;
+      target_branch: string;
+      repo_path: string;
+      has_hosted_remote?: boolean;
+    }
   | { available: false; reason: string };
+
+export interface RunAdversarialReviewRequest {
+  agent_type?: string;
+  agent_model?: string;
+  agent_effort?: string;
+}
+
+export interface RunAdversarialReviewResponse {
+  status: string;
+  message: string;
+  adversarial_review?: Task["adversarial_review"];
+}
 
 /** POST /tasks/:id/merge-local. A refusal is a 409 whose message says why and what to do. */
 export interface MergeLocallyResponse {
@@ -327,6 +345,14 @@ export const tasksApi = {
 
   /** Run the spec PR's checks again on its last commit (status: awaiting_review -> coding) */
   verify: (id: string) => apiClient.post<ActionResponse>(`/tasks/${id}/verify`),
+
+  /** Run a read-only adversarial code review on a spec PR card */
+  runAdversarialReview: (id: string, body?: RunAdversarialReviewRequest) =>
+    apiClient.post<RunAdversarialReviewResponse>(`/tasks/${id}/adversarial-review`, body ?? {}),
+
+  /** Mark one finding from an adversarial review as resolved or unresolved */
+  patchAdversarialFinding: (id: string, finding_id: string, resolved: boolean) =>
+    apiClient.patch<Task>(`/tasks/${id}/adversarial-review`, { finding_id, resolved }),
 
   /** Cancel running agent */
   cancel: (id: string) => apiClient.post<ActionResponse>(`/tasks/${id}/cancel`),

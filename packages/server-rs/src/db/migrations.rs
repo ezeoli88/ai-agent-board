@@ -338,6 +338,13 @@ fn migrations() -> Vec<Migration> {
                 ALTER TABLE specs ADD COLUMN pr_task_id TEXT;
             ",
         },
+        Migration {
+            version: 18,
+            description: "Add adversarial_review column to tasks table",
+            sql: "
+                ALTER TABLE tasks ADD COLUMN adversarial_review TEXT;
+            ",
+        },
     ]
 }
 
@@ -413,12 +420,12 @@ mod tests {
         )
         .unwrap();
 
-        for m in migrations().into_iter().filter(|m| m.version == 17) {
+        for m in migrations().into_iter().filter(|m| m.version >= 17) {
             conn.execute_batch(m.sql).unwrap();
         }
 
         let tasks = column_names(&conn, "tasks");
-        for c in ["kind", "spec_order", "touches", "commit_sha", "extra_files", "verification", "run_note"] {
+        for c in ["kind", "spec_order", "touches", "commit_sha", "extra_files", "verification", "run_note", "adversarial_review"] {
             assert!(tasks.contains(&c.to_string()), "missing tasks.{c}");
         }
         let specs = column_names(&conn, "specs");
@@ -432,11 +439,12 @@ mod tests {
         assert!(old.extra_files.is_empty());
         assert_eq!(old.spec_order, None);
         assert_eq!(old.verification, None);
+        assert_eq!(old.adversarial_review, None);
 
-        // The full run reaches 17.
+        // The full run reaches 18.
         let full = Connection::open_in_memory().unwrap();
         run_migrations(&full).unwrap();
-        assert!(get_current_schema_version(&full).unwrap() >= 17);
+        assert!(get_current_schema_version(&full).unwrap() >= 18);
     }
 
     #[test]

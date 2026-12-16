@@ -40,13 +40,15 @@ export function mergeLocalKey(taskId: string) {
 }
 
 /**
- * Merge locally: for a standard task in review whose repository has no GitHub or GitLab remote,
- * where Create PR can't work. `info` is what it merges into what, and only set while the server
- * offers it, so Create PR stays until then.
+ * Merge locally: for a standard task in review (local repo without GitHub/GitLab remote)
+ * or a `spec_pr` card in review (local checkout). `info` is what it merges into what,
+ * and only set while the server offers it.
  */
 export function useMergeLocally(task: Pick<Task, 'id' | 'kind' | 'status'>) {
   const queryClient = useQueryClient()
-  const inReview = task.kind === 'standard' && task.status === 'awaiting_review'
+  const inReview =
+    (task.kind === 'standard' || task.kind === 'spec_pr') &&
+    task.status === 'awaiting_review'
 
   const offer = useQuery({
     queryKey: mergeLocalKey(task.id),

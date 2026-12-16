@@ -14,6 +14,10 @@ export {
   TASK_STATUSES,
   type TaskStatus,
   type Task,
+  type SpecPrVerification,
+  type ReviewSeverity,
+  type AdversarialFinding,
+  type AdversarialReview,
   type CreateTaskInput,
   type UpdateTaskInput,
   // Two-agent workflow types

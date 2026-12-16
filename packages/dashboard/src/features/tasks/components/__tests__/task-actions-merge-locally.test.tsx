@@ -3,7 +3,7 @@ import { http, HttpResponse } from 'msw'
 import { toast } from 'sonner'
 import { server } from '@/test/msw-server'
 import { renderWithProviders, screen, userEvent, waitFor, within } from '@/test/test-utils'
-import { createMockTask, resetTaskCounter } from '@/test/fixtures'
+import { createMockChainTask, createMockTask, resetTaskCounter } from '@/test/fixtures'
 import { TaskActions } from '../task-actions'
 import type { Task } from '../../types'
 
@@ -160,5 +160,37 @@ describe('Merge locally', () => {
       expect(toast.error).toHaveBeenCalledWith(reason, expect.objectContaining({ description: 'README.md' })),
     )
     expect(toast.success).not.toHaveBeenCalled()
+  })
+
+  it('offers both Create PR and Merge locally on a Spec PR when the repo has a hosted remote', async () => {
+    const task = createMockChainTask({ kind: 'spec_pr', status: 'awaiting_review' })
+    answerInfo(task, {
+      available: true,
+      task_branch: 'spec/migrate-py',
+      target_branch: 'main',
+      repo_path: 'C:/repos/app',
+      has_hosted_remote: true,
+    })
+
+    renderWithProviders(<TaskActions task={task} variant="compact" />)
+
+    expect(await screen.findByRole('button', { name: /Merge locally/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Create PR/i })).toBeInTheDocument()
+  })
+
+  it('replaces Create PR with Merge locally on a Spec PR when the repo has no hosted remote', async () => {
+    const task = createMockChainTask({ kind: 'spec_pr', status: 'awaiting_review' })
+    answerInfo(task, {
+      available: true,
+      task_branch: 'spec/migrate-py',
+      target_branch: 'main',
+      repo_path: 'C:/repos/app',
+      has_hosted_remote: false,
+    })
+
+    renderWithProviders(<TaskActions task={task} variant="compact" />)
+
+    expect(await screen.findByRole('button', { name: /Merge locally/i })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Create PR/i })).not.toBeInTheDocument()
   })
 })

@@ -106,6 +106,44 @@ pub(crate) async fn merge_task_branch(repo: &Path, target: &str, task: &TaskBran
     }
 
     let theirs = fetch_task_branch(repo, task).await?;
+    merge_theirs_into_target(repo, target, old, checkout, theirs, task.branch, task.title).await
+}
+
+/// Merges a local branch `branch` that already lives in `repo` (such as a spec
+/// branch) into `target` in the same repository. Uses the same in-memory merge
+/// and compare-and-swap / clean fast-forward rules as [`merge_task_branch`].
+pub(crate) async fn merge_local_branch(
+    repo: &Path,
+    target: &str,
+    branch: &str,
+    title: &str,
+) -> Result<Merged, AppError> {
+    ensure_git_can_merge(repo).await?;
+    reject_option_like("branch", branch)?;
+    if branch == target {
+        return Err(AppError::Conflict(format!(
+            "Cannot merge {branch} into itself."
+        )));
+    }
+    let old = target_tip(repo, target).await?;
+    let checkout = checkout_of(repo, target).await?;
+    if let Some(checkout) = &checkout {
+        ensure_clean(checkout, target).await?;
+    }
+
+    let theirs = local_branch_tip(repo, branch).await?;
+    merge_theirs_into_target(repo, target, old, checkout, theirs, branch, title).await
+}
+
+async fn merge_theirs_into_target(
+    repo: &Path,
+    target: &str,
+    old: String,
+    checkout: Option<PathBuf>,
+    theirs: String,
+    branch: &str,
+    title: &str,
+) -> Result<Merged, AppError> {
     if is_ancestor(repo, &theirs, &old).await? {
         return Ok(Merged { kind: MergeKind::AlreadyMerged, commit: old, checkout });
     }
@@ -116,7 +154,7 @@ pub(crate) async fn merge_task_branch(repo: &Path, target: &str, task: &TaskBran
         if !preview.clean {
             return Err(conflicts_error(target, preview.conflicts));
         }
-        let message = merge_message(task.branch, target, task.title);
+        let message = merge_message(branch, target, title);
         (MergeKind::MergeCommit, commit_tree(repo, &preview.tree, &old, &theirs, &message).await?)
     };
 
@@ -131,6 +169,19 @@ pub(crate) async fn merge_task_branch(repo: &Path, target: &str, task: &TaskBran
         Some(checkout) => fast_forward_checkout(checkout, target, &old, &new).await?,
     }
     Ok(Merged { kind, commit: new, checkout })
+}
+
+/// Tip commit of a local branch `refs/heads/<branch>` in `repo`.
+async fn local_branch_tip(repo: &Path, branch: &str) -> Result<String, AppError> {
+    let full_ref = format!("refs/heads/{branch}");
+    let tip = run_git(repo, &["rev-parse", "-q", "--verify", &format!("{full_ref}^{{commit}}")]).await?;
+    if !tip.ok() {
+        return Err(AppError::Conflict(format!(
+            "The branch {branch} no longer exists in {}. Nothing was merged.",
+            repo.display()
+        )));
+    }
+    Ok(tip.line())
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +798,46 @@ mod tests {
 
         assert_eq!((merged.kind, merged.commit), (MergeKind::AlreadyMerged, main));
         assert_eq!(state(&user), before);
+    }
+
+    #[tokio::test]
+    async fn merge_local_branch_fast_forwards_target_while_checked_out_on_spec_branch() {
+        let user = user_repo();
+        user.git(&["switch", "-q", "-c", "spec/python-1"]);
+        user.write("migrated.py", "print('ok')\n");
+        let spec_tip = user.commit("Migrate");
+
+        let merged = merge_local_branch(user.path(), "main", "spec/python-1", "Migrate to Python")
+            .await
+            .unwrap();
+
+        assert_eq!((merged.kind, merged.commit, merged.checkout), (MergeKind::FastForward, spec_tip.clone(), None));
+        assert_eq!(tip(&user, "main"), spec_tip);
+        assert_eq!(read(&user, ".git/HEAD"), "ref: refs/heads/spec/python-1\n");
+        assert_eq!(status(&user), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn merge_local_branch_creates_merge_commit_and_updates_checked_out_target() {
+        let user = user_repo();
+        user.git(&["switch", "-q", "-c", "spec/python-2"]);
+        user.write("spec_file.py", "x = 1\n");
+        let spec_tip = user.commit("Spec work");
+        user.git(&["switch", "-q", "main"]);
+        user.write("main_file.txt", "main\n");
+        user.commit("Main work");
+
+        let merged = merge_local_branch(user.path(), "main", "spec/python-2", "Migrate to Python")
+            .await
+            .unwrap();
+
+        assert_eq!(merged.kind, MergeKind::MergeCommit);
+        assert!(merged.checkout.is_some());
+        assert_eq!(tip(&user, "main"), merged.commit);
+        assert_eq!(read(&user, "spec_file.py"), "x = 1\n");
+        assert_eq!(read(&user, "main_file.txt"), "main\n");
+        assert!(message_of(&user, &merged.commit).contains("Merge branch 'spec/python-2' into main"));
+        assert!(is_ancestor(user.path(), &spec_tip, &merged.commit).await.unwrap());
     }
 
     // ------------------------------------------------- git version

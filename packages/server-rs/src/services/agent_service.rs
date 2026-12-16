@@ -9,8 +9,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::agent::sdd_output::{
-    parse_generate_result, parse_refine_result, parse_task_verdict, parse_validate_result, verdict_failure_message,
-    GenerateResult, RefineResult, TaskVerdict, ValidateResult, VerdictResult, VerdictTests,
+    parse_adversarial_review, parse_generate_result, parse_refine_result, parse_task_verdict,
+    parse_validate_result, verdict_failure_message, GenerateResult, RefineResult, TaskVerdict,
+    ValidateResult, VerdictResult, VerdictTests,
 };
 use crate::agent::{
     AgentEntityContext, AgentType, APIAgentRunner, APIRunnerOptions, CLIAgentRunner, CLIRunnerOptions,
@@ -18,7 +19,7 @@ use crate::agent::{
 use crate::db::Database;
 use crate::error::AppError;
 use crate::models::sdd::SpecStage;
-use crate::models::task::{SpecPrVerification, Task, TaskKind, TaskStatus};
+use crate::models::task::{AdversarialReview, SpecPrVerification, Task, TaskKind, TaskStatus};
 use crate::models::spec::{Spec, SpecStatus};
 use crate::services::git_service::{
     committed_changes, committed_diff_args, committed_line_counts, normalize_line_endings,
@@ -986,6 +987,9 @@ async fn handle_chain_completion(
     let recorded = match task.kind {
         TaskKind::SpecTask if canceled => cancel_spec_task(&run, sse, db).await,
         TaskKind::SpecTask => finish_spec_task(result, &run, sse, db).await,
+        TaskKind::SpecPr if task.is_adversarial_review_running() => {
+            finish_adversarial_review(result, &run, canceled, sse, db).await
+        }
         TaskKind::SpecPr if task.verification.is_none() => {
             finish_verification(result, &run, canceled, sse, db).await
         }
@@ -1205,6 +1209,95 @@ async fn checks_result(
         None => NO_CHANGES.to_string(),
     };
     (verification, changes_data)
+}
+
+/// Records a read-only adversarial code review run on the PR card and returns
+/// the card to `awaiting_review`, leaving `verification` untouched. Never
+/// commits anything. Returns whether the card changed.
+async fn finish_adversarial_review(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+    run: &ChainRun,
+    canceled: bool,
+    sse: &Arc<SSEEmitter>,
+    db: &Database,
+) -> bool {
+    let task_id = run.task.id.as_str();
+    let started = run.task.adversarial_review.as_ref();
+    let agent_type = started.and_then(|r| r.agent_type.clone());
+    let agent_model = started.and_then(|r| r.agent_model.clone());
+    let commit_sha = started
+        .and_then(|r| r.commit_sha.clone())
+        .or_else(|| run.context.as_ref().ok().and_then(|ctx| ctx.card_tip.clone()));
+    let reviewed_at = Some(chrono::Utc::now().to_rfc3339());
+
+    let review = if canceled {
+        AdversarialReview {
+            status: "canceled".to_string(),
+            summary: String::new(),
+            findings: vec![],
+            agent_type,
+            agent_model,
+            commit_sha,
+            error: Some(spec_chain_service::RUN_CANCELED.to_string()),
+            reviewed_at,
+        }
+    } else {
+        match parse_adversarial_review_outcome(result) {
+            Ok(parsed) => AdversarialReview {
+                status: "completed".to_string(),
+                summary: parsed.summary,
+                findings: parsed.findings,
+                agent_type,
+                agent_model,
+                commit_sha,
+                error: None,
+                reviewed_at,
+            },
+            Err(reason) => AdversarialReview {
+                status: "failed".to_string(),
+                summary: String::new(),
+                findings: vec![],
+                agent_type,
+                agent_model,
+                commit_sha,
+                error: Some(reason),
+                reviewed_at,
+            },
+        }
+    };
+
+    let id = task_id.to_string();
+    let err_log = review.error.clone();
+    match db
+        .call(move |conn| spec_chain_service::record_adversarial_review(conn, &id, &review))
+        .await
+    {
+        Ok(()) => {
+            if let Some(reason) = err_log {
+                sse.emit_log(task_id, "warn", &reason, None).await;
+            }
+            sse.emit_status(task_id, "awaiting_review").await;
+            true
+        }
+        Err(e) => {
+            log_dropped_pr_outcome(task_id, &e);
+            false
+        }
+    }
+}
+
+fn parse_adversarial_review_outcome(
+    result: &Result<crate::agent::AgentRunResult, AppError>,
+) -> Result<crate::agent::sdd_output::AdversarialReviewOutput, String> {
+    match result {
+        Err(e) => Err(e.to_string()),
+        Ok(res) if !res.success => Err(res.error.clone().unwrap_or_else(|| "Unknown error".to_string())),
+        Ok(res) => parse_adversarial_review(final_output(res).unwrap_or_default()).map_err(|e| {
+            format!(
+                "The reviewer finished, but the app could not read its report. Run it again. Details: {e}"
+            )
+        }),
+    }
 }
 
 /// Records a change request's run on the PR card: committed as `Review

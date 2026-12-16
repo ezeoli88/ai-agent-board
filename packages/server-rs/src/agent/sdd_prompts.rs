@@ -791,6 +791,92 @@ pub fn build_changes_prompt(input: &ChangesPromptInput) -> String {
     .join("\n\n")
 }
 
+/// Everything one adversarial code review run needs.
+#[derive(Debug, Clone, Copy)]
+pub struct AdversarialReviewPromptInput<'a> {
+    pub brief: &'a str,
+    pub spec_doc: &'a str,
+    pub done: &'a [DoneTask],
+    pub changed_files: &'a [String],
+    pub diff: &'a str,
+    pub diff_truncated: bool,
+}
+
+const ADVERSARIAL_REVIEW_ROLE: &str = r#"You are the adversarial code reviewer of agent-board. Another agent implemented a spec on this branch. Your job is to critically audit the implementation with a skeptical, security- and reliability-focused eye and report concrete defects before the branch is merged.
+
+Focus on REAL defects:
+- Logic bugs, wrong edge-case handling, off-by-one errors, nil/null panics, unhandled error paths
+- Security vulnerabilities (injection, path traversal, auth bypass, secret leakage, unsafe shell/git usage)
+- Race conditions, deadlocks, resource/process leaks, Windows/cross-platform portability issues
+- Acceptance criteria from the spec that were missed, partially implemented, or contradict the brief
+- Regressions or broken contracts with existing callers
+
+Do NOT pad the review with cosmetic style opinions or speculative issues. Every finding must cite a concrete file (and line number when known) that you verified directly in the diff or repository. If the implementation is genuinely solid, return an empty `findings` array."#;
+
+const ADVERSARIAL_REVIEW_CONTRACT: &str = r#"## Output contract
+End your reply with this exact block (valid JSON inside, no trailing commas):
+
+---ADVERSARIAL_REVIEW_START---
+{
+  "summary": "One to three concise sentences summarizing overall quality and the main risk (or confirming the branch looks clean).",
+  "findings": [
+    {
+      "severity": "blocker" | "warning" | "nit",
+      "title": "Short, specific issue title",
+      "file": "repo-relative/path/to/file.ext",
+      "line": 42,
+      "detail": "Concrete explanation of the defect and how it fails or violates the spec.",
+      "suggestion": "Specific, actionable fix recommendation."
+    }
+  ]
+}
+---ADVERSARIAL_REVIEW_END---
+
+Severity guide:
+- `blocker`: must fix before merging (bug, crash, data loss, security flaw, broken acceptance criterion).
+- `warning`: should fix (edge case, subtle maintainability hazard, missing test for risky path).
+- `nit`: minor cleanup worth noting only if concrete (e.g., dead file/code left behind).
+- Use `null` for `line` only if the issue spans an entire file or deleted file.
+- Write `summary`, `title`, `detail`, and `suggestion` in the same language as the spec/brief."#;
+
+/// Builds the prompt for a read-only adversarial code review run on a spec PR
+/// card. Includes the brief, spec, committed tasks, changed files, and unified
+/// diff so CLIs whose read-only mode disables shell/git can inspect everything.
+pub fn build_adversarial_review_prompt(input: &AdversarialReviewPromptInput) -> String {
+    let [brief, spec] = brief_and_spec_sections(input.brief, input.spec_doc);
+    let files_body = if input.changed_files.is_empty() {
+        "(No changed files between base commit and branch tip.)".to_string()
+    } else {
+        input
+            .changed_files
+            .iter()
+            .map(|f| format!("- `{f}`"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let diff_note = if input.diff_truncated {
+        "The unified diff below was truncated for length. Use your file-reading and search tools to inspect the full contents of changed files in the repository."
+    } else {
+        "Full unified diff between the spec's base commit and the current branch tip. Use your file-reading tools when you need surrounding context."
+    };
+    let diff_body = if input.diff.trim().is_empty() {
+        "(Empty diff.)".to_string()
+    } else {
+        fenced(input.diff, "diff")
+    };
+    [
+        ADVERSARIAL_REVIEW_ROLE.to_string(),
+        READ_ONLY_RULES.to_string(),
+        brief,
+        spec,
+        done_tasks_section(input.done),
+        format!("## Changed files ({})\n{files_body}", input.changed_files.len()),
+        format!("## Branch diff\n{diff_note}\n\n{diff_body}"),
+        ADVERSARIAL_REVIEW_CONTRACT.to_string(),
+    ]
+    .join("\n\n")
+}
+
 /// Wraps `content` in a backtick fence longer than any backtick run inside it,
 /// so untrusted text cannot close the fence and pose as prompt instructions.
 fn fenced(content: &str, info: &str) -> String {
@@ -1294,5 +1380,29 @@ mod tests {
             // The output contract comes last, after all untrusted text.
             assert!(p.rfind("---TASK_RESULT_START---") > p.rfind(&hostile));
         }
+    }
+
+    #[test]
+    fn adversarial_review_prompt_includes_read_only_rules_diff_and_contract() {
+        let done = [DoneTask {
+            id: "T001".into(),
+            title: "Migrate".into(),
+            commit_sha: "abc1234".into(),
+        }];
+        let files = ["app.py".to_string()];
+        let prompt = build_adversarial_review_prompt(&AdversarialReviewPromptInput {
+            brief: BRIEF,
+            spec_doc: SPEC,
+            done: &done,
+            changed_files: &files,
+            diff: "+print('hi')",
+            diff_truncated: true,
+        });
+        assert!(prompt.contains("Read-only rules (MUST OBEY)"));
+        assert!(prompt.contains("truncated for length"));
+        assert!(prompt.contains("- `app.py`"));
+        assert!(prompt.contains("+print('hi')"));
+        assert!(prompt.contains("---ADVERSARIAL_REVIEW_START---"));
+        assert!(crate::agent::sdd_output::parse_adversarial_review(&prompt).is_err());
     }
 }

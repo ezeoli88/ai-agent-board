@@ -20,11 +20,16 @@ export interface TaskFilters {
 
 const ACTIVE_STATUSES = ['refining', 'approved', 'planning', 'in_progress', 'coding'] as const
 
-export function useTasks(filters: TaskFilters = {}) {
+export interface UseTasksOptions {
+  enabled?: boolean
+}
+
+export function useTasks(filters: TaskFilters = {}, options: UseTasksOptions = {}) {
   const channelOpen = useDataChannelOpen()
   return useQuery({
     queryKey: taskKeys.list(filters),
     queryFn: () => tasksApi.getAll(filters),
+    enabled: options.enabled ?? true,
     staleTime: 30_000, // 30 seconds
     // The global /api/events channel (useDataInvalidation) tells of each change, the end of a
     // run included. While a task runs, the list still asks now and then, in case an event is

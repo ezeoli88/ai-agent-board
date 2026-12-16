@@ -38,6 +38,7 @@ export function createMockTask(overrides: Partial<Task> & { status?: TaskStatus 
     kind: 'standard',
     touches: [],
     extra_files: [],
+    adversarial_review: null,
     ...overrides,
   } as Task
 }

@@ -34,7 +34,7 @@ export function BoardView() {
   const startTask = useStartTask()
   const selectedRepoId = useRepoStore((s) => s.selectedRepoId)
 
-  const { columns, isLoading, isError, error } = useBoardTasks({
+  const { columns, specTasksBySpecId, isLoading, isError, error } = useBoardTasks({
     repositoryId: selectedRepoId ?? undefined,
   })
 
@@ -107,7 +107,12 @@ export function BoardView() {
           ) : (
             // Actual columns
             BOARD_COLUMNS.map((col) => (
-              <BoardColumn key={col.id} config={col} tasks={columns[col.id]} />
+              <BoardColumn
+                key={col.id}
+                config={col}
+                tasks={columns[col.id]}
+                specTasksBySpecId={specTasksBySpecId}
+              />
             ))
           )}
         </div>

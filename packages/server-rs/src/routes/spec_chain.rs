@@ -36,14 +36,15 @@ use tracing::{debug, error, info, warn};
 
 use crate::agent::sdd_output::{project_commands, ProjectCommands};
 use crate::agent::sdd_prompts::{
-    build_changes_prompt, build_implement_prompt, build_verification_prompt, ChangesPromptInput,
-    DoneTask, ImplementPromptInput, VerificationPromptInput,
+    build_adversarial_review_prompt, build_changes_prompt, build_implement_prompt,
+    build_verification_prompt, AdversarialReviewPromptInput, ChangesPromptInput, DoneTask,
+    ImplementPromptInput, VerificationPromptInput,
 };
 use crate::agent::{AgentEntityContext, CLIRunnerOptions};
 use crate::error::AppError;
 use crate::models::sdd::SpecStage;
 use crate::models::spec::{Spec, SpecStatus};
-use crate::models::task::{Task, TaskKind, TaskStatus};
+use crate::models::task::{AdversarialReview, Task, TaskKind, TaskStatus};
 use crate::routes::specs::spec_agent_type;
 use crate::routes::tasks;
 use crate::services::agent_service::{
@@ -1155,6 +1156,197 @@ pub(crate) async fn run_checks_again(state: &AppState, card: &Task) -> Result<()
         Ok(())
     })
     .await
+}
+
+/// Max bytes of unified diff included verbatim in the adversarial review prompt.
+const MAX_REVIEW_DIFF_BYTES: usize = 80_000;
+
+/// Runs a read-only (`plan_only: true`) adversarial code review on a `spec_pr`
+/// card awaiting review. Optionally overrides the reviewer's `agent_type`,
+/// `agent_model`, and `agent_effort` for cross-model auditing.
+pub(crate) async fn run_adversarial_review(
+    state: &AppState,
+    card: &Task,
+    override_agent: Option<String>,
+    override_model: Option<String>,
+    override_effort: Option<String>,
+) -> Result<Task, AppError> {
+    let (state, card) = (state.clone(), card.clone());
+    tasks::detached("Starting the adversarial review", async move {
+        let spec_id = card
+            .spec_id
+            .clone()
+            .ok_or_else(|| AppError::Conflict("The PR card has no spec.".to_string()))?;
+        let chain = load_chain(&state, &spec_id).await?;
+        let recovered = unrecorded_pr_commit(&state, &chain, &card.id).await?;
+        let recovered_sha = recovered.as_ref().map(|tip| tip.commit_sha.clone());
+        let users = ensure_pr_checkout(&state, &chain, recovered_sha.as_deref()).await?;
+        let users_sha = users.as_ref().map(|tip| tip.commit_sha.clone());
+
+        let (repo, branch) = chain.workspace().map_err(AppError::Validation)?;
+        let tip_sha = checkout_git::resolve_base(repo, branch).await?;
+        let base_sha = users
+            .as_ref()
+            .and_then(|t| t.base_commit.as_deref())
+            .or(chain.spec.base_commit.as_deref())
+            .or(card.base_commit.as_deref())
+            .ok_or_else(|| AppError::Conflict("The spec has no base commit to diff against.".to_string()))?
+            .to_string();
+
+        // Validate reviewer CLI (must support read-only enforcement, same as spec stages).
+        let requested_agent = override_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(chain.spec.agent_type.as_deref());
+        let agent_type = spec_agent_type(requested_agent)?;
+        let requested_model = if override_agent.is_some() {
+            override_model.as_deref()
+        } else {
+            override_model.as_deref().or(chain.spec.agent_model.as_deref())
+        };
+        let requested_effort = if override_agent.is_some() {
+            override_effort.as_deref()
+        } else {
+            override_effort.as_deref().or(chain.spec.agent_effort.as_deref())
+        };
+        let (model, effort) = agent_validation::resolve_agent_config_for_run(
+            &state,
+            &card.id,
+            &agent_type,
+            requested_model,
+            requested_effort,
+        )
+        .await?;
+
+        let running_review = AdversarialReview {
+            status: "running".to_string(),
+            summary: String::new(),
+            findings: vec![],
+            agent_type: Some(agent_type.as_str().to_string()),
+            agent_model: model.clone(),
+            commit_sha: Some(tip_sha.clone()),
+            error: None,
+            reviewed_at: None,
+        };
+
+        let (agents, spec_clone, id, review_clone) = (
+            state.agent_service.clone(),
+            spec_id.clone(),
+            card.id.clone(),
+            running_review.clone(),
+        );
+        let running = state
+            .db
+            .call(move |conn| {
+                let commits = users.or(recovered);
+                let running = spec_chain_service::begin_pr_review(conn, &id, &review_clone, commits.as_ref())?;
+                agents.clear_stop_request(&spec_clone);
+                Ok(running)
+            })
+            .await?;
+
+        if let Some(sha) = &users_sha {
+            log_recorded_commits(&state, &running.id, sha).await;
+        }
+        match recovered_sha {
+            Some(sha) => commit_recovered(&state, &spec_id, &running.id, &sha, TaskStatus::Coding).await,
+            None => task_changed(&state, &spec_id, &running.id, "coding").await,
+        }
+
+        let launch_res = launch_adversarial_review(
+            &state,
+            &chain,
+            &running,
+            &base_sha,
+            &tip_sha,
+            agent_type,
+            model,
+            effort,
+        )
+        .await;
+        if let Err(reason) = launch_res {
+            record_review_not_started(&state, &spec_id, &running.id, running_review, &reason).await;
+        }
+        Ok(running)
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_adversarial_review(
+    state: &AppState,
+    chain: &Chain,
+    card: &Task,
+    base_sha: &str,
+    tip_sha: &str,
+    agent_type: crate::agent::AgentType,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<(), String> {
+    let (repo, _) = chain.workspace()?;
+    let spec_doc = chain
+        .spec
+        .current_spec()
+        .ok_or_else(|| "The spec has no text to review against.".to_string())?;
+    let spec_id = chain.spec.id.clone();
+    let tasks = state
+        .db
+        .call(move |conn| task_service::list_spec_tasks(conn, &spec_id))
+        .await
+        .map_err(|e| reason_text(&e))?;
+    let done = done_tasks(&tasks, i64::MAX);
+    let changed_files = checkout_git::changed_files(repo, base_sha, tip_sha)
+        .await
+        .map_err(|e| reason_text(&e))?;
+    let (diff, diff_truncated) = checkout_git::unified_diff(repo, base_sha, tip_sha, MAX_REVIEW_DIFF_BYTES)
+        .await
+        .map_err(|e| reason_text(&e))?;
+    let prompt = build_adversarial_review_prompt(&AdversarialReviewPromptInput {
+        brief: chain.spec.brief.as_deref().unwrap_or_default(),
+        spec_doc,
+        done: &done,
+        changed_files: &changed_files,
+        diff: &diff,
+        diff_truncated,
+    });
+    let options = RunnerOptions::CLI(CLIRunnerOptions {
+        entity_id: card.id.clone(),
+        agent_type,
+        prompt,
+        model,
+        effort,
+        cwd: repo.to_path_buf(),
+        env: HashMap::new(),
+        plan_only: true,
+        read_dirs: vec![],
+    });
+    start_run(state, &chain.spec.id, &card.id, options).await
+}
+
+async fn record_review_not_started(
+    state: &AppState,
+    spec_id: &str,
+    card_id: &str,
+    mut review: AdversarialReview,
+    reason: &str,
+) {
+    warn!(spec_id, task_id = card_id, reason, "Adversarial review run could not start");
+    review.status = "failed".to_string();
+    review.error = Some(reason.to_string());
+    review.reviewed_at = Some(chrono::Utc::now().to_rfc3339());
+    let id = card_id.to_string();
+    match state
+        .db
+        .call(move |conn| spec_chain_service::record_adversarial_review(conn, &id, &review))
+        .await
+    {
+        Ok(()) => {
+            state.sse_emitter.emit_log(card_id, "warn", reason, None).await;
+            task_changed(state, spec_id, card_id, "awaiting_review").await;
+        }
+        Err(e) => error!(spec_id, task_id = card_id, error = %e, "Could not record the adversarial review that did not start"),
+    }
 }
 
 /// Claims the PR card awaiting review for a run of its agent, on the user's

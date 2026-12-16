@@ -1,4 +1,4 @@
-import type { SpecPrVerification } from '@dash-agent/shared'
+import type { AdversarialReview, SpecPrVerification } from '@dash-agent/shared'
 import type { Task, TaskStatus } from '../types'
 
 /** True for the cards the server manages as part of a spec chain (spec task or spec PR). */
@@ -56,9 +56,55 @@ export function staleChecksText(verification: Pick<SpecPrVerification, 'commit_s
 }
 
 /**
- * True while the checks of a spec PR run, the first time or again: the server clears the old
- * result when they start. A change request also runs as `coding`, but keeps the result.
+ * True while a read-only adversarial code review holds this spec PR card.
  */
-export function areChecksRunning(task: Pick<Task, 'kind' | 'status' | 'verification'>): boolean {
-  return task.kind === 'spec_pr' && task.status === 'coding' && !task.verification
+export function isAdversarialReviewRunning(
+  task: Pick<Task, 'kind' | 'status' | 'adversarial_review'>,
+): boolean {
+  return (
+    task.kind === 'spec_pr' &&
+    task.status === 'coding' &&
+    task.adversarial_review?.status === 'running'
+  )
+}
+
+/**
+ * True when the spec PR got commits after its completed adversarial review ran.
+ */
+export function isAdversarialReviewStale(
+  task: Pick<Task, 'commit_sha' | 'adversarial_review'>,
+): boolean {
+  return (
+    task.adversarial_review?.status === 'completed' &&
+    !!task.commit_sha &&
+    task.adversarial_review.commit_sha !== task.commit_sha
+  )
+}
+
+/** Count of unresolved blocker + warning findings in a completed adversarial review. */
+export function openAdversarialIssuesCount(review: AdversarialReview | null | undefined): number {
+  if (!review || review.status !== 'completed') return 0
+  return review.findings.filter((f) => !f.resolved && f.severity !== 'nit').length
+}
+
+/** Count of unresolved blocker findings in a completed adversarial review. */
+export function openAdversarialBlockersCount(review: AdversarialReview | null | undefined): number {
+  if (!review || review.status !== 'completed') return 0
+  return review.findings.filter((f) => !f.resolved && f.severity === 'blocker').length
+}
+
+/**
+ * True while the checks of a spec PR run, the first time or again: the server clears the old
+ * result when they start. A change request or adversarial review also runs as `coding`,
+ * but keeps the verification result (or marks adversarial_review as `running`).
+ */
+export function areChecksRunning(
+  task: Pick<Task, 'kind' | 'status' | 'verification' | 'adversarial_review'>,
+): boolean {
+  return (
+    task.kind === 'spec_pr' &&
+    task.status === 'coding' &&
+    !task.verification &&
+    !isAdversarialReviewRunning(task)
+  )
 }
