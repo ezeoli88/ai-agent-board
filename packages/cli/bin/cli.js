@@ -4,7 +4,7 @@
  * agent-board CLI
  *
  * Lightweight wrapper that downloads, verifies, extracts, and runs
- * the agent-board binary from Cloudflare R2.
+ * the agent-board binary from GitHub Releases.
  *
  * Usage: npx ai-agent-board [--port <number>] [--no-open]
  */
@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, rmSync, chmodSync, readFileSync, unlinkSync } fr
 import { join } from 'node:path';
 import { homedir, platform, arch } from 'node:os';
 import { spawn } from 'node:child_process';
-import { R2_BASE_URL, fetchJSON, downloadFile, verifySHA256 } from './download.js';
+import { LATEST_MANIFEST_URL, releaseAssetUrl, fetchJSON, downloadFile, verifySHA256 } from './download.js';
 
 // ── Read version from package.json ─────────────────────────────────
 const pkg = JSON.parse(
@@ -66,8 +66,7 @@ async function extractZip(zipPath, destDir) {
 // ── Download, verify, and extract ──────────────────────────────────
 async function downloadAndExtract(platformId, cacheDir) {
   const tag = `v${VERSION}`;
-  const manifestUrl = `${R2_BASE_URL}/binaries/${tag}/manifest.json`;
-  const zipUrl = `${R2_BASE_URL}/binaries/${tag}/${platformId}/agent-board.zip`;
+  const manifestUrl = releaseAssetUrl(VERSION, 'manifest.json');
   const zipDest = join(cacheDir, 'agent-board.zip');
 
   mkdirSync(cacheDir, { recursive: true });
@@ -87,12 +86,13 @@ async function downloadAndExtract(platformId, cacheDir) {
   }
 
   const entry = manifest.platforms && manifest.platforms[platformId];
-  if (!entry || !entry.sha256) {
-    console.error(`  No checksum found for platform "${platformId}" in manifest.\n`);
+  if (!entry || !entry.zip || !entry.sha256) {
+    console.error(`  No ZIP with a checksum found for platform "${platformId}" in manifest.\n`);
     process.exit(1);
   }
 
   // 2. Download ZIP
+  const zipUrl = releaseAssetUrl(VERSION, entry.zip);
   try {
     await downloadFile(zipUrl, zipDest, (downloaded, total) => {
       if (total > 0) {
@@ -155,9 +155,7 @@ function cleanup(filePath) {
 
 // ── Auto-update check (non-blocking) ──────────────────────────────
 function checkForUpdates() {
-  const latestUrl = `${R2_BASE_URL}/latest.json`;
-
-  fetchJSON(latestUrl)
+  fetchJSON(LATEST_MANIFEST_URL)
     .then((data) => {
       if (data && data.version && data.version !== VERSION) {
         console.log(`\n  Update available: v${VERSION} -> v${data.version}`);
